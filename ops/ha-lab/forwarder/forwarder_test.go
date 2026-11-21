@@ -419,13 +419,20 @@ func TestConfigFile(t *testing.T) {
 	}
 }
 
-func TestTaggedRefusalReholdsAndCutsOtherSessions(t *testing.T) {
+func TestTaggedRefusalReholdsAndPreservesOtherSessionsUntilFence(t *testing.T) {
+	next := make(chan struct{})
 	closed := make(chan struct{})
 	a := site(t, "a", "serving", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/stream" {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprintln(w, "data: first")
 			w.(http.Flusher).Flush()
+			select {
+			case <-next:
+				fmt.Fprintln(w, "data: second")
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+			}
 			<-r.Context().Done()
 			close(closed)
 			return
@@ -442,6 +449,10 @@ func TestTaggedRefusalReholdsAndCutsOtherSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stream.Body.Close()
+	reader := bufio.NewReader(stream.Body)
+	if line, errRead := reader.ReadString('\n'); errRead != nil || line != "data: first\n" {
+		t.Fatalf("first event: %q %v", line, errRead)
+	}
 	f.mu.Lock()
 	holding := f.holdStarted
 	f.mu.Unlock()
@@ -462,15 +473,27 @@ func TestTaggedRefusalReholdsAndCutsOtherSessions(t *testing.T) {
 		done <- result{res.StatusCode, string(data), errRead}
 	}()
 	await(t, holding)
-	await(t, closed)
+	if state := probeState(f); state != "draining" {
+		t.Fatal(state)
+	}
 	if b.calls.Load() != 0 {
 		t.Fatal("dispatched during hold")
+	}
+	close(next)
+	if line, errRead := reader.ReadString('\n'); errRead != nil || line != "data: second\n" {
+		t.Fatalf("event after tagged refusal: %q %v", line, errRead)
 	}
 	b.state.Store("serving")
 	sample(t, f, 1)
 	got := <-done
 	if got.err != nil || got.status != 200 || got.body != "retained fixture" || a.calls.Load() != 2 || b.calls.Load() != 1 {
 		t.Fatal(got, a.calls.Load(), b.calls.Load())
+	}
+	a.state.Store("fenced")
+	sample(t, f, 0)
+	await(t, closed)
+	if _, errRead := reader.ReadByte(); errRead == nil {
+		t.Fatal("stream survived fence")
 	}
 }
 

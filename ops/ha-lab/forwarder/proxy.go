@@ -40,7 +40,7 @@ func (f *forwarder) acquire(ctx context.Context, until *time.Time, register bool
 				return b, nil
 			}
 			sessionCtx, cancel := context.WithCancel(ctx)
-			s := &session{ctx: sessionCtx, cancel: cancel}
+			s := &session{ctx: sessionCtx, cancel: cancel, incarnation: b.incarnation}
 			b.sessions[s] = struct{}{}
 			return b, s
 		}
@@ -223,7 +223,7 @@ func (f *forwarder) attempt(w http.ResponseWriter, r *http.Request, body *reques
 		Rewrite: func(p *httputil.ProxyRequest) { p.SetURL(b.base) },
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("X-CLIProxy-Not-Admitted") == "1" {
-				f.failed(b, s, "not_admitted")
+				f.refusedAdmission(b, s)
 				if body.once == nil {
 					retry = true
 					return errNotAdmitted

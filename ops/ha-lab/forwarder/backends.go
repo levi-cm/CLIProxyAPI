@@ -20,15 +20,16 @@ type backend struct {
 	incarnation int64
 	lastProbe   time.Time
 	markDowns   int64
-	// Reject a readiness result begun before a data-plane failure.
+	// Reject a readiness result begun before a data-plane failure or refusal.
 	generation  uint64
 	probeCancel context.CancelFunc
 	sessions    map[*session]struct{}
 }
 
 type session struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx         context.Context
+	cancel      context.CancelFunc
+	incarnation int64
 	// Once response headers are committed, close even a backpressured client.
 	downstream net.Conn
 }
@@ -185,6 +186,16 @@ func (f *forwarder) failed(b *backend, s *session, reason string) {
 	delete(b.sessions, s)
 	b.generation++
 	f.transitionLocked(b, "down", 0, reason)
+}
+
+func (f *forwarder) refusedAdmission(b *backend, s *session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s.ctx.Err() != nil || b.state != "serving" || b.incarnation != s.incarnation {
+		return
+	}
+	b.generation++
+	f.transitionLocked(b, "draining", b.incarnation, "not_admitted")
 }
 
 func (f *forwarder) status(w http.ResponseWriter) {
