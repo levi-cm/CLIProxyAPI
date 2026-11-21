@@ -1,0 +1,214 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cliproxy-proxy-$SITE
+  namespace: cliproxy-lab
+data:
+  config.yaml: |
+    config-version: 8
+    server:
+      host: "0.0.0.0"
+      port: 8317
+    oauth:
+      auth-dir: "/var/lib/cliproxy/auth"
+    access:
+      api-keys: ["$LAB_CLIENT_KEY"]
+    observability:
+      logs:
+        request-log: false
+        logging-to-file: false
+    management:
+      disable-control-panel: true
+    requests:
+      proxy-url: "http://127.0.0.1:18080"
+    api-keys:
+      openai-compatibility:
+        - name: "fake-fixture"
+          base-url: "$FAKE_PROVIDER_URL/v1"
+          keys:
+            - api-key: "$LAB_PROVIDER_KEY"
+          headers:
+            X-Fake-Delay-Ms: "$$X-Fake-Delay-Ms"
+          models:
+            - name: "fake-small"
+              alias: "lab-small"
+            - name: "fake-large"
+              alias: "lab-large"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cliproxy-agent-$SITE
+  namespace: cliproxy-lab
+data:
+  agent.yaml: |
+    node: $SITE
+    prefix: /cliproxy-ha/v1/
+    etcd:
+      endpoints: ["$ETCD_A_POD_URL", "$ETCD_B_POD_URL", "$ETCD_W_POD_URL"]
+      ca: /etc/cliproxy-ha/pki/ca.crt
+      cert: /etc/cliproxy-ha/pki/client.crt
+      key: /etc/cliproxy-ha/pki/client.key
+      username: ""
+      password_file: ""
+    lease_ttl_seconds: 5
+    renew_interval: 500ms
+    call_timeout: 400ms
+    self_fence: 4s
+    proxy:
+      livez_url: http://127.0.0.1:8317/livez
+      startupz_url: http://127.0.0.1:8317/startupz
+      hang_threshold: 5s
+    socket: /run/cliproxy-ha/agent.sock
+    status:
+      listen: 0.0.0.0:8318
+      token_file: /etc/cliproxy-ha/admin-token
+    gateway:
+      listen: 127.0.0.1:18080
+      standby_allow: []
+    config_hash: lab-v1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cliproxy-$SITE
+  namespace: cliproxy-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cliproxy-$SITE
+  template:
+    metadata:
+      labels:
+        app: cliproxy-$SITE
+    spec:
+      nodeSelector:
+        cliproxy.lab/site: "$SITE"
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      shareProcessNamespace: true
+      automountServiceAccountToken: false
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: cliproxy-lab/proxy-ha:dev
+          imagePullPolicy: Never
+          command: ["/CLIProxyAPI/CLIProxyAPI"]
+          args: ["--config", "/CLIProxyAPI/config.yaml", "--local-model"]
+          env:
+            - name: CLIPROXY_HA_SOCKET
+              value: /run/cliproxy-ha/agent.sock
+            - name: CLIPROXY_HA_MODE
+              value: "$HA_MODE"
+            - name: HTTP_PROXY
+              value: http://127.0.0.1:18080
+            - name: HTTPS_PROXY
+              value: http://127.0.0.1:18080
+          ports:
+            - name: proxy-http
+              containerPort: 8317
+          startupProbe:
+            httpGet:
+              path: /startupz
+              port: proxy-http
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: proxy-http
+            periodSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready-k8s
+              port: proxy-http
+            periodSeconds: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: socket
+              mountPath: /run/cliproxy-ha
+            - name: auth
+              mountPath: /var/lib/cliproxy/auth
+            - name: proxy-config
+              mountPath: /CLIProxyAPI/config.yaml
+              subPath: config.yaml
+              readOnly: true
+        - name: agent
+          image: cliproxy-lab/proxy-ha:dev
+          imagePullPolicy: Never
+          command: ["/usr/local/bin/cliproxy-ha-agent"]
+          args: ["--config", "/etc/cliproxy-ha/agent.yaml"]
+          env:
+            - name: CLIPROXY_HA_MODE
+              value: "$HA_MODE"
+          ports:
+            - name: agent-http
+              containerPort: 8318
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: agent-http
+            periodSeconds: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: socket
+              mountPath: /run/cliproxy-ha
+            - name: agent-config
+              mountPath: /etc/cliproxy-ha/agent.yaml
+              subPath: agent.yaml
+              readOnly: true
+            - name: agent-secret
+              mountPath: /etc/cliproxy-ha/pki
+              readOnly: true
+            - name: agent-token
+              mountPath: /etc/cliproxy-ha/admin-token
+              subPath: admin-token
+              readOnly: true
+      volumes:
+        - name: socket
+          emptyDir: {}
+        - name: auth
+          emptyDir: {}
+        - name: proxy-config
+          configMap:
+            name: cliproxy-proxy-$SITE
+        - name: agent-config
+          configMap:
+            name: cliproxy-agent-$SITE
+        - name: agent-secret
+          secret:
+            secretName: cliproxy-ha-agent
+            defaultMode: 0440
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: client.crt, path: client.crt}
+              - {key: client.key, path: client.key}
+        - name: agent-token
+          secret:
+            secretName: cliproxy-ha-agent
+            defaultMode: 0440
+            items:
+              - {key: admin-token, path: admin-token}
