@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fakeprovider
+  namespace: cliproxy-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fakeprovider
+  template:
+    metadata:
+      labels:
+        app: fakeprovider
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: "$FAKE_NODE"
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fakeprovider
+          image: cliproxy-lab/tools:dev
+          imagePullPolicy: Never
+          command: ["/usr/local/bin/fakeprovider"]
+          args: ["--listen", ":8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /_fake/counters
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fakeprovider
+  namespace: cliproxy-lab
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: fakeprovider
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      nodePort: $FAKE_NODE_PORT

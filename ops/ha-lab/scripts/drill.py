@@ -1,0 +1,427 @@
+"""Run Increment 1 fixture faults and retain the client, agent and etcd evidence."""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+from urllib.parse import quote
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+
+from traffic import boottime_ns, csv_writer, http, load_request, timestamp
+
+LAB = Path(os.environ["LAB"])
+SCRIPTS = Path(__file__).resolve().parent
+SITES = {site: os.environ[f"NODE_{site.upper()}_IP"] for site in ("a", "b")}
+FAULTS = {"proxy-crash": 2, "proxy-hang": 7, "node-pause": 10, "node-isolate": 10, "handover": None}
+AUTHORITY = "/cliproxy-ha/v1/authority"
+
+KUBECTL = [str(LAB / ".tools/bin/kubectl"), "--kubeconfig", os.environ["LAB_KUBECONFIG"],
+           "--context", os.environ["LAB_KUBE_CONTEXT"], "-n", "cliproxy-lab"]
+ETCDCTL = [str(LAB / ".tools/bin/etcdctl"), "--cacert", os.environ["ETCD_CA"],
+           "--cert", os.environ["ETCD_CLIENT_CERT"], "--key", os.environ["ETCD_CLIENT_KEY"],
+           "--endpoints", os.environ["ETCD_HOST_ENDPOINTS"], "--dial-timeout=1s",
+           "--command-timeout=2s", "-w", "json"]
+
+
+def run(argv, *, timeout=8, stdin=None, env=None):
+    result = subprocess.run(argv, input=stdin, text=True, capture_output=True, timeout=timeout, env=env)
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"{Path(argv[0]).name}: {detail}")
+    return result.stdout
+
+
+def wait_for(predicate, maximum, description):
+    end = time.monotonic() + maximum
+    while time.monotonic() < end:
+        if value := predicate():
+            return value
+        time.sleep(0.1)
+    raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def decoded(data):
+    try:
+        value = json.loads(data)
+        return value if isinstance(value, dict) else {}
+    except (UnicodeDecodeError, ValueError):
+        return {}
+
+
+def agent(site, path="/v1/status", data=None):
+    start = boottime_ns()
+    code, body = http(f"http://{SITES[site]}:8318{path}", key=ADMIN, data=data)
+    return {"status": code, "start_ns": start, "end_ns": boottime_ns(), "body": decoded(body)}
+
+
+def provider():
+    code, body = http(os.environ["FAKE_PROVIDER_URL"] + "/_fake/counters")
+    if code != 200:
+        raise RuntimeError("Fake-provider counters unreachable")
+    return decoded(body)
+
+
+def ready(site, path="/readyz"):
+    code, body = http(f"http://{SITES[site]}:8317{path}")
+    return code, decoded(body)
+
+
+def serving(site):
+    code, body = ready(site)
+    return code == 200 and body.get("state") == "serving" and body.get("incarnation", 0) > 0
+
+
+def status_writer(sample):
+    return sample["status"] == 200 and sample["body"].get("role") == "writer"
+
+
+def handover(source, target):
+    response = agent(source, "/v1/handover", {"to": target})
+    attempt = response["body"].get("attempt_id")
+    if response["status"] not in (200, 201, 202) or not isinstance(attempt, str) or not attempt:
+        raise RuntimeError(f"Handover {source} -> {target} rejected (HTTP {response['status']})")
+    return attempt
+
+
+def authority(revision=None):
+    args = ["get", AUTHORITY]
+    if revision is not None:
+        args.append(f"--rev={revision}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ETCDCTL_")}
+    raw = json.loads(run(ETCDCTL + args, env=env))
+    rows = raw.get("kvs", [])
+    if len(rows) > 1:
+        raise RuntimeError("Authority read returned more than one key")
+    entry = None
+    if rows:
+        kv = rows[0]
+        value = json.loads(base64.b64decode(kv["value"]))
+        entry = {"holder": value["holder"], "incarnation": int(kv["create_revision"]),
+                 "mod_revision": int(kv["mod_revision"]), "lease": int(kv.get("lease", 0))}
+    return {"revision": int(raw["header"]["revision"] if revision is None else revision), "entry": entry}
+
+
+def signal_proxy(sig, pod):
+    run(KUBECTL + ["exec", "-i", pod, "-c", "agent", "--", "/bin/sh", "-s", "--", sig],
+        stdin=(SCRIPTS / "proxy-signal.sh").read_text())
+
+
+def proxy_pod():
+    raw = json.loads(run(KUBECTL + ["get", "pods", "-l", "app=cliproxy-a", "-o", "json"]))
+    pods = [p for p in raw["items"] if not p["metadata"].get("deletionTimestamp")
+            and p["status"].get("phase") == "Running" and p["spec"]["nodeName"] == os.environ["NODE_A"]]
+    if len(pods) != 1:
+        raise RuntimeError("Expected one running site A proxy pod")
+    return pods[0]["metadata"]["name"]
+
+
+def undo_node(action):
+    run([str(SCRIPTS / "node-fault.sh"), action], timeout=20)
+
+
+def fault_actions(fault):
+    if fault == "proxy-crash":
+        pod = proxy_pod()
+        return lambda: signal_proxy("KILL", pod), lambda: None
+    if fault == "proxy-hang":
+        pod = proxy_pod()
+        return lambda: signal_proxy("STOP", pod), lambda: signal_proxy("CONT", pod)
+    if fault == "node-pause":
+        return lambda: undo_node("pause"), lambda: undo_node("unpause")
+    if fault == "node-isolate":
+        return lambda: undo_node("disconnect"), lambda: undo_node("reconnect")
+    return lambda: handover("a", "b"), lambda: None
+
+
+def restore_a():
+    wait_for(lambda: ready("a", "/startupz")[0] == 200 and ready("b", "/startupz")[0] == 200,
+             75, "both proxies to start")
+    writer = wait_for(lambda: next((s for s in SITES if serving(s)), None), 30, "a serving proxy")
+    wait_for(lambda: all(ready(site, "/ready-k8s")[0] == 200 for site in SITES),
+             75, "both proxy readiness probes")
+    if writer == "b" and not serving("a"):
+        def eligible_a():
+            sample = agent("a")
+            return sample["status"] == 200 and sample["body"].get("eligibility_reasons") == []
+
+        wait_for(eligible_a, 75, "A's campaign eligibility after recovery")
+        handover("b", "a")
+    wait_for(lambda: serving("a") and not serving("b"), 20, "only A serving")
+    wait_for(lambda: all(ready(site, "/ready-k8s")[0] == 200 for site in SITES),
+             20, "both proxies ready")
+    current = authority()["entry"]
+    status_a, status_b = agent("a"), agent("b")
+    if (not current or current["holder"] != "a" or not status_writer(status_a) or
+            status_a["body"].get("incarnation") != current["incarnation"] or
+            status_b["status"] != 200 or status_writer(status_b)):
+        raise RuntimeError("Restored serving state disagrees with etcd or agent status")
+
+
+def observed_deadline(sample):
+    raw = sample["body"]
+    time_ns = raw.get("valid_until_boottime_ns")
+    if type(time_ns) is int and time_ns > 0:
+        return time_ns
+    for field, ns_per_unit in (("valid_until_margin_ns", 1), ("valid_until_margin_ms", 1_000_000)):
+        margin = raw.get(field)
+        if type(margin) in (float, int) and margin > 0:
+            # Request start bounds the earliest instant at which the agent measured its margin.
+            return sample["start_ns"] + int(margin * ns_per_unit)
+    return None
+
+
+def verify(result, before, after, history, samples, traffic):
+    def require(condition, problem):
+        if not condition and problem not in result["errors"]:
+            result["errors"].append(problem)
+
+    transitions = []
+    previous = None
+    for row in history:
+        entry = row["entry"]
+        if entry != previous:
+            transitions.append(entry)
+            previous = entry
+    history_ok = (
+        len(transitions) == 3 and transitions[0] and transitions[0]["holder"] == "a" and
+        transitions[1] is None and transitions[2] and transitions[2]["holder"] == "b" and
+        transitions[2]["incarnation"] > transitions[0]["incarnation"] and
+        all(e["lease"] != 0 and e["mod_revision"] == e["incarnation"] for e in (transitions[0], transitions[2]))
+    )
+    require(history_ok, "etcd history does not show lease-backed A, deletion, then a fresh lease-backed B")
+    incarnations = {"a": transitions[0]["incarnation"], "b": transitions[2]["incarnation"]} if history_ok else {}
+    # A and B requests are issued concurrently. Compare only reported writers with valid deadlines.
+    saw_writer = set()
+    deadlines_a = []
+    for pair in samples:
+        active = set()
+        for site, sample in pair.items():
+            if not status_writer(sample):
+                continue
+            incarnation = sample["body"].get("incarnation")
+            if history_ok:
+                require(incarnation == incarnations[site], f"Site {site} claimed an unexpected incarnation")
+            deadline = observed_deadline(sample)
+            require(deadline is not None, f"Site {site} reported writer without a deadline")
+            if deadline is not None and deadline > sample["end_ns"]:
+                active.add(site)
+                saw_writer.add(site)
+                if site == "a":
+                    deadlines_a.append(deadline)
+        require(len(active) <= 1, "One status sampling round observed two valid writers")
+    require(saw_writer == {"a", "b"}, "Missing valid writer status/deadline evidence for A or B")
+
+    def counts(snapshot, site):
+        return snapshot["by_source_ip"].get(SITES[site], {})
+
+    a_before, a_after = counts(before, "a"), counts(after, "a")
+    b_before, b_after = counts(before, "b"), counts(after, "b")
+    require(before["epoch"] == after["epoch"], "Provider counters were reset during the drill")
+    require(b_after.get("requests", 0) > b_before.get("requests", 0), "Missing provider traffic from B")
+    if deadlines_a:
+        # An unseen renewal may extend the actual deadline. The observed bound is stricter.
+        cutoff = min(max(deadlines_a), result.get("first_success_ns", max(deadlines_a)))
+        latest = a_after.get("last", {})
+        offset = result["boottime_offset_ns"]
+        result["a_deadline_bound_unix_ns"] = cutoff + offset
+        require(a_after.get("requests", 0) >= a_before.get("requests", 0), "A provider counter went backwards")
+        if a_after.get("requests", 0) > a_before.get("requests", 0):
+            require(0 < latest.get("at_unix_ns", 0) <= cutoff + offset,
+                    "Provider saw A traffic after the last observed deadline bound or B recovery")
+    if result["fault"] == "handover":
+        failures = [row for row in traffic if row["ended_ns"] >= result["fault_ns"] and
+                    (row["status"] != 200 or not row["backend"])]
+        require(not failures, f"Handover client loop recorded {len(failures)} failed or unattributed requests")
+
+
+class Sampler:
+    def __init__(self, executor, folder):
+        self.stop = threading.Event()
+        self.traffic = []
+        self.status = []
+        self.jobs = [executor.submit(self.load, folder / "load.csv"), executor.submit(self.monitor, executor)]
+
+    def load(self, path):
+        with path.open("x", newline="") as file:
+            writer = csv_writer(file)
+            while not self.stop.is_set():
+                row = load_request()
+                writer.writerow(row)
+                file.flush()
+                self.traffic.append(row)
+                self.stop.wait(0.05)
+
+    def monitor(self, executor):
+        while not self.stop.is_set():
+            checks = {site: executor.submit(agent, site) for site in SITES}
+            self.status.append({site: check.result() for site, check in checks.items()})
+            self.stop.wait(0.075)
+
+    def close(self):
+        self.stop.set()
+        for job in self.jobs:
+            job.result()
+
+
+def trial(fault, folder):
+    folder.mkdir()
+    result = {"fault": fault, "errors": [], "clean": False}
+    before = after = None
+    history = []
+    interrupted = False
+    prepared = False
+    injected = False
+    undone = False
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        sampler = None
+        try:
+            restore_a()
+            prepared = True
+            inject, undo = fault_actions(fault)
+            sampler = Sampler(executor, folder)
+            wait_for(lambda: any(row["status"] == 200 and row["backend"] == "a" for row in sampler.traffic),
+                     20, "fixture-confirmed client traffic through A")
+            wait_for(lambda: sampler.status and status_writer(sampler.status[-1]["a"]) and
+                     sampler.status[-1]["b"]["status"] == 200 and not status_writer(sampler.status[-1]["b"]),
+                     10, "A writer and B non-writer status")
+            initial = authority()
+            if not initial["entry"] or initial["entry"]["holder"] != "a":
+                raise RuntimeError("Authority changed before injection")
+            before = provider()
+            if not before["by_source_ip"].get(SITES["a"], {}).get("requests"):
+                raise RuntimeError("Missing provider evidence from A before injection")
+
+            result["boottime_offset_ns"] = time.time_ns() - boottime_ns()
+            fault_ns = boottime_ns()
+            result["fault_ns"] = fault_ns
+            result["fault_time"] = timestamp(fault_ns + result["boottime_offset_ns"])
+            print(f"{fault} fault {result['fault_time']}", flush=True)
+            injected = True
+            result["attempt_id"] = inject()
+            result["fault_ack_ns"] = boottime_ns()
+
+            success = wait_for(lambda: next((row for row in sampler.traffic
+                                             if row["ended_ns"] >= fault_ns and row["status"] == 200 and
+                                             row["backend"] == "b"), None), 25,
+                               "first successful request from B through the forwarder")
+            gap = (success["ended_ns"] - fault_ns) / 1_000_000_000
+            result.update(first_success=success["timestamp"], first_success_ns=success["ended_ns"], gap_s=gap)
+            print(f"{fault} first success {success['timestamp']} gap {gap:.3f} s", flush=True)
+            if FAULTS[fault] is not None and gap > FAULTS[fault]:
+                result["errors"].append(f"Recovery exceeded {FAULTS[fault]} s")
+
+        except KeyboardInterrupt:
+            result["errors"].append("Interrupted")
+            interrupted = True
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            result["errors"].append(str(error))
+        finally:
+            if injected:
+                # Release the injected fault before collecting final evidence or handing authority back.
+                try:
+                    undo()
+                    undone = True
+                    wait_for(lambda: ready("a", "/startupz")[0] == 200 and agent("a")["status"] == 200,
+                             75, "A to come back after fault removal")
+                    time.sleep(0.6)
+                except (Exception, KeyboardInterrupt) as error:
+                    result["errors"].append(f"Fault removal or A restart check failed: {error or type(error).__name__}")
+            if sampler:
+                try:
+                    sampler.close()
+                except (Exception, KeyboardInterrupt) as error:
+                    result["errors"].append(f"Evidence collector failed: {error or type(error).__name__}")
+            if injected:
+                try:
+                    if result.get("attempt_id"):
+                        attempt = agent("a", "/v1/handover/" + quote(result["attempt_id"], safe=""))
+                        result["handover_status"] = attempt["body"]
+                        if attempt["status"] != 200:
+                            result["errors"].append("Handover attempt status unavailable")
+                    after = provider()
+                    end = authority()
+                    if end["revision"] - initial["revision"] > 256:
+                        raise RuntimeError("Authority history window spans more than 256 etcd revisions")
+                    history = [initial]
+                    for revision in range(initial["revision"] + 1, end["revision"] + 1):
+                        history.append(authority(revision))
+                    if abs(time.time_ns() - boottime_ns() - result["boottime_offset_ns"]) > 2_000_000:
+                        raise RuntimeError("Wall/boottime offset changed during provider evidence capture")
+                    verify(result, before, after, history, sampler.status, sampler.traffic)
+                except (Exception, KeyboardInterrupt) as error:
+                    result["errors"].append(f"Safety evidence incomplete: {error or type(error).__name__}")
+
+            try:
+                if injected:
+                    if not undone:
+                        undo()
+                    restore_a()
+                result["clean"] = prepared
+            except (Exception, KeyboardInterrupt) as error:
+                result["errors"].append(f"Cleanup failed: {error or type(error).__name__}")
+
+    (folder / "evidence.json").write_text(json.dumps({
+        "result": result, "provider_before": before, "provider_after": after, "authority_history": history,
+        "agent_status": sampler.status if sampler else [], "traffic": sampler.traffic if sampler else [],
+    }, indent=2) + "\n")
+    for error in result["errors"]:
+        print(f"{fault}: {error}", file=sys.stderr)
+    return result, interrupted
+
+
+def write_report(path, results):
+    lines = ["# Increment 1 failover drills", "", "| Fault | Started | First B success | Gap (s) | Result |",
+             "| --- | --- | --- | ---: | --- |"]
+    for row in results:
+        gap = f"{row['gap_s']:.3f}" if "gap_s" in row else "—"
+        outcome = "<br>".join(e.replace("|", "&#124;").replace("\n", " ") for e in row["errors"]) or "PASS"
+        lines.append(f"| {row['fault']} | {row.get('fault_time', '—')} | {row.get('first_success', '—')} | {gap} | {outcome} |")
+    lines += ["", "| Fault | Completed measurements | Min (s) | Median (s) | Max (s) |",
+              "| --- | ---: | ---: | ---: | ---: |"]
+    for fault in FAULTS:
+        values = [row["gap_s"] for row in results if row["fault"] == fault and "gap_s" in row]
+        if values:
+            lines.append(f"| {fault} | {len(values)} | {min(values):.3f} | {statistics.median(values):.3f} | {max(values):.3f} |")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("drill", choices=(*FAULTS, "all"))
+    parser.add_argument("runs", nargs="?", type=int)
+    args = parser.parse_args()
+    runs = args.runs if args.runs is not None else (10 if args.drill == "all" else 1)
+    if runs < 1:
+        parser.error("runs must be positive")
+
+    global ADMIN
+    ADMIN = (Path(os.environ["LAB_FIXTURES"]) / "admin-token").read_text().strip()
+    if len(ADMIN) != 52 or not ADMIN.startswith("lab-") or any(c not in "0123456789abcdef" for c in ADMIN[4:]):
+        parser.error("expected a generated lab admin token")
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    root = LAB / "results" / f"increment1-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+    root.mkdir(parents=True)
+    report = root.with_suffix(".md")
+    results = []
+    try:
+        for fault in FAULTS if args.drill == "all" else (args.drill,):
+            for i in range(1, runs + 1):
+                result, interrupted = trial(fault, root / f"{fault}-{i:02d}")
+                results.append(result)
+                write_report(report, results)
+                if interrupted or not result["clean"]:
+                    return 1
+        return int(any(row["errors"] for row in results))
+    finally:
+        print(f"Results {report}", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
