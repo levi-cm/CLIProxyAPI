@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -100,10 +101,12 @@ func (l *authAutoRefreshLoop) worker(ctx context.Context) {
 			if job == nil {
 				continue
 			}
+			retryAt := time.Time{}
 			if l.manager.beginRefreshJob(ctx, job) {
-				_, _ = l.manager.refreshAuthForRequestAtEpoch(ctx, job.id, "", job.registrationEpoch)
+				_, errRefresh := l.manager.refreshAuthForRequestAtEpoch(ctx, job.id, "", job.registrationEpoch)
+				retryAt = ha.RefreshRetryAt(errRefresh)
 			}
-			l.manager.finishRefreshJob(job, time.Time{}, false)
+			l.manager.finishRefreshJob(job, retryAt, false)
 		}
 	}
 }
