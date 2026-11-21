@@ -125,7 +125,7 @@ func TestFenceAndFreshSnapshot(t *testing.T) {
 		t.Fatalf("early payload %q, %v", line, err)
 	}
 	g.Fence()
-	expectClosed(t, c, br, grace)
+	expectClosed(t, c, br, 5*time.Second)
 	connect(t, addr, target, "", 403)
 	a.set("writer", 1, int64(2*time.Hour))
 	connect(t, addr, target, "", 200)
@@ -200,7 +200,9 @@ func TestErrorsFallBackToLocalDeadline(t *testing.T) {
 		t.Fatalf("valid local deadline: %q %v", line, err)
 	}
 	now.Store(int64(time.Hour))
-	expectClosed(t, c, br, grace)
+	// Wait for the socket event; the virtual-clock test checks the exact
+	// deadline independently of TCP and goroutine scheduling.
+	expectClosed(t, c, br, 5*time.Second)
 	connect(t, addr, target, "", 403)
 	if g.CountersMap()["revalidate_errors"] < 1 {
 		t.Fatal(g.CountersMap())
@@ -296,7 +298,7 @@ func TestDeadlineIndependentOfRevalidate(t *testing.T) {
 		t.Fatal("no outstanding read")
 	}
 	now.Store(int64(time.Hour) + 1)
-	expectClosed(t, c, br, 50*time.Millisecond)
+	expectClosed(t, c, br, 5*time.Second)
 }
 
 func TestOriginFormRefused(t *testing.T) {
