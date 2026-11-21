@@ -1,0 +1,114 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/authority"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/clock"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/handover"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/status"
+)
+
+type gatewayAuthority interface {
+	Snapshot() (role string, incarnation int64, validUntilBoottimeNs int64)
+	Revalidate(ctx context.Context) (incarnation int64, err error)
+}
+
+type gatewayHandle interface {
+	Fence()
+	CountersMap() map[string]int64
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		slog.Error("HA agent stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	cfg, err := config.Load(args)
+	if err != nil {
+		return fmt.Errorf("load agent configuration: %w", err)
+	}
+	store, err := authority.NewStore(cfg)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	proxy, err := ipc.Listen(cfg.Socket, cfg.Mode, cfg.CallTimeout)
+	if err != nil {
+		return err
+	}
+	defer proxy.Close()
+
+	// Keep IPC available until the shutdown fence has been acknowledged.
+	services, stopServices := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopServices()
+	runtime, stopRuntime := context.WithCancel(ctx)
+	defer stopRuntime()
+	c := clock.System{}
+	var gateway gatewayHandle
+	agent := authority.NewAgent(cfg, store, c, proxy, func() { gateway.Fence() })
+	handovers := handover.New(runtime, cfg.Node, store, agent, proxy, c)
+	defer func() {
+		stopRuntime()
+		handovers.Wait()
+	}()
+	handler, err := status.New(cfg.Status.TokenFile, agent, handovers, func() map[string]int64 { return gateway.CountersMap() })
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", cfg.Status.Listen)
+	if err != nil {
+		return fmt.Errorf("listen for agent status: %w", err)
+	}
+	defer ln.Close()
+	gateway, err = startGateway(services, cfg.Gateway, agent, c.Now)
+	if err != nil {
+		return fmt.Errorf("start agent gateway: %w", err)
+	}
+
+	server := &http.Server{Handler: handler}
+	failures := make(chan error, 2)
+	go func() { failures <- proxy.Serve(services) }()
+	go func() {
+		errServe := server.Serve(ln)
+		if errors.Is(errServe, http.ErrServerClosed) {
+			errServe = nil
+		}
+		failures <- errServe
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		agent.Run(runtime)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case err = <-failures:
+	}
+	stopRuntime()
+	shutdown, cancel := context.WithTimeout(services, 2*cfg.CallTimeout+time.Second)
+	defer cancel()
+	errFence := agent.Shutdown(shutdown)
+	stopServices()
+	errHTTP := server.Shutdown(shutdown)
+	<-done
+	return errors.Join(err, errFence, errHTTP)
+}
