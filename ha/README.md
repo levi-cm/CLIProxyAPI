@@ -21,5 +21,5 @@ The status listener exposes `GET /healthz`. Supply the bearer token from
 `{"to":"b"}`, and `GET /v1/handover/<id>`. The source agent keeps the latest
 64 attempt results and their observed timestamps in memory.
 
-The gateway hook is a no-op for WP1. Integration supplies the gateway
-implementation through that hook.
+The agent binds the gateway listener before campaigning. A local fence closes
+writer tunnels before the agent revokes the lease or completes a transfer.

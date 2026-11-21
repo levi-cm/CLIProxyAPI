@@ -1,9 +1,12 @@
 package authority
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +23,7 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/gateway"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
 )
 
@@ -254,6 +258,59 @@ func TestAuthority(t *testing.T) {
 			t.Fatalf("did not fence at the exact deadline: %s %d %d", role, until, f.fences.Load())
 		}
 		f.assertOwner(t, inc) // self-fence by itself does not revoke a lease
+	})
+	t.Run("SelfFenceClosesGatewayTunnel", func(t *testing.T) {
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		f.arm(t)
+		const grace = 500 * time.Millisecond
+		g := gateway.New(gateway.Config{FenceGrace: grace}, f.agent, f.clock.Now)
+		f.agent.fence = g.Fence
+
+		ctx, cancel := context.WithCancel(t.Context())
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- g.Serve(ctx, ln) }()
+		defer func() {
+			cancel()
+			if errServe := <-done; errServe != nil {
+				t.Error(errServe)
+			}
+		}()
+		upstream, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer upstream.Close()
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		target := upstream.Addr()
+		if _, errWrite := fmt.Fprintf(client, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		reader := bufio.NewReader(client)
+		response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+		if err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT: %v %v", response, err)
+		}
+
+		// A real agent expiry calls back into Snapshot through the gateway.
+		start := time.Now()
+		f.clock.advance(f.agent.cfg.SelfFence)
+		f.agent.publish()
+		if got := g.CountersMap()["open"]; got != 0 {
+			t.Fatalf("publish returned with %d open tunnels", got)
+		}
+		_ = client.SetReadDeadline(start.Add(grace))
+		if _, errRead := reader.ReadByte(); errRead != io.EOF {
+			t.Fatalf("tunnel did not close within FenceGrace: %v", errRead)
+		}
 	})
 	t.Run("PollBeforeAcquire", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())

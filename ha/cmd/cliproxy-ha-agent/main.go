@@ -78,13 +78,13 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("listen for agent status: %w", err)
 	}
 	defer ln.Close()
-	gateway, err = startGateway(services, cfg.Gateway, agent, c.Now)
+	failures := make(chan error, 3)
+	gateway, err = startGateway(services, cfg.Gateway, agent, c.Now, failures)
 	if err != nil {
 		return fmt.Errorf("start agent gateway: %w", err)
 	}
 
 	server := &http.Server{Handler: handler}
-	failures := make(chan error, 2)
 	go func() { failures <- proxy.Serve(services) }()
 	go func() {
 		errServe := server.Serve(ln)
