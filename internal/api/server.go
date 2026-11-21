@@ -250,10 +250,12 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	// Home heartbeat gate: when home is enabled, block all endpoints with 503 until the
 	// subscribe-config heartbeat connection is healthy.
 	engine.Use(s.homeHeartbeatMiddleware())
+	engine.Use(s.haGateMiddlewares()...)
 	engine.Use(s.exampleAPIKeySafeModeMiddleware())
 
 	// Setup routes
 	s.setupRoutes()
+	s.registerHAProbeRoutes()
 	s.registerAccountPolicyPanelRoutes()
 	s.registerAccountPolicyClientRoutes(optionState.accountPolicy)
 
