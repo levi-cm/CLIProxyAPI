@@ -116,7 +116,8 @@ func haGateMiddleware(client *ha.Client) gin.HandlerFunc {
 		}
 		if haRefusedManagementRoute(c.Request.Method, c.FullPath()) {
 			if !client.Observe() {
-				haRefuse(c, "management_write_refused")
+				closeUnconsumedRequestOnAbort(c)
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "refused_in_ha_mode"})
 				return
 			}
 			client.ObserveLog("ha observe: would refuse management route", log.Fields{"method": c.Request.Method, "route": c.FullPath()})

@@ -224,12 +224,21 @@ func TestHARefusedManagementRoutes(t *testing.T) {
 		}
 	}
 
-	// A refused route answers 503 with the marker even on the writer, before management auth.
+	// A permanent policy denial must never ask the forwarder to replay.
 	request := httptest.NewRequest(http.MethodPost, "/v8/management/credentials", strings.NewReader(`{}`))
 	request.RemoteAddr = "127.0.0.1:1234"
 	recorder := httptest.NewRecorder()
 	server.engine.ServeHTTP(recorder, request)
-	assertNotAdmitted(t, recorder, "management_write_refused")
+	for _, role := range []string{"writer", "standby"} {
+		if role == "standby" {
+			client.ApplyAuthority(ha.Authority{Seq: 2, Role: ha.RoleStandby})
+			recorder = serveHA(server.engine, http.MethodPost, "/v8/management/credentials")
+		}
+		if recorder.Code != http.StatusForbidden || recorder.Header().Get(ha.NotAdmittedHeader) != "" || recorder.Header().Get("Retry-After") != "" || recorder.Body.String() != `{"error":"refused_in_ha_mode"}` {
+			t.Fatalf("%s policy denial = %d %v %s", role, recorder.Code, recorder.Header(), recorder.Body)
+		}
+	}
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 3, 2, time.Hour))
 
 	// An allowed management route passes Gate H (and then fails management auth instead).
 	recorder = serveHA(server.engine, http.MethodGet, "/v8/management/config")
