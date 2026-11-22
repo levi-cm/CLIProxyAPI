@@ -689,6 +689,9 @@ func Default() *Client { return defaultClient.Load() }
 // SetDefault installs (or, with nil, removes) the process HA client.
 func SetDefault(c *Client) { defaultClient.Store(c) }
 
+// ClearDefaultIf removes only the client owned by the stopping service.
+func ClearDefaultIf(c *Client) { defaultClient.CompareAndSwap(c, nil) }
+
 // RefreshGate applies Gate R with the process client; nil when HA mode is off.
 func RefreshGate() error {
 	if c := Default(); c != nil {
