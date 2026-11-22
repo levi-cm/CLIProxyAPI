@@ -556,3 +556,23 @@ func TestHAProbesBeforeHomeHeartbeat(t *testing.T) {
 		t.Fatal("fixture business route bypassed Home")
 	}
 }
+
+func TestHAFrozenHijackReturnsNoBufferedReader(t *testing.T) {
+	client, clock := newHAClient(ha.ModeEnforce)
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	engine := gin.New()
+	engine.Use(haGateMiddleware(client))
+	engine.GET("/v1/ws", func(c *gin.Context) {
+		if err := client.ApplyCommand("freeze_reads"); err != nil {
+			t.Fatal(err)
+		}
+		conn, rw, err := c.Writer.Hijack()
+		if err == nil || rw != nil || conn != nil {
+			t.Error("frozen handler received the hijacked connection or its buffered reader")
+		}
+	})
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	engine.ServeHTTP(&haHijackRecorder{httptest.NewRecorder(), raw}, httptest.NewRequest(http.MethodGet, "/v1/ws", nil))
+}

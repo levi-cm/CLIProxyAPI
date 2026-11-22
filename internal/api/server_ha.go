@@ -188,6 +188,9 @@ func (w *haResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, errHijack := w.ResponseWriter.Hijack()
 	if errHijack == nil {
 		conn = w.admission.RegisterHijacked(conn)
+		if conn == nil {
+			return nil, nil, net.ErrClosed
+		}
 	}
 	return conn, rw, errHijack
 }

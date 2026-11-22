@@ -415,13 +415,16 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 func (a *Admission) Context() context.Context { return a.ctx }
 
 // RegisterHijacked records an upgraded connection so a fence closes it. The
-// request leaves the admitted count once it is upgraded.
+// request leaves the admitted count once it is upgraded. A nil result rejects
+// the upgrade; the caller must also discard any buffered bytes from Hijack.
 func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 	if a == nil || conn == nil {
 		return conn
 	}
 	c := a.c
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evaluateLocked(c.clock.NowBoottimeNs())
 	if a.counted {
 		a.counted = false
 		c.admitted.Add(-1)
@@ -433,8 +436,8 @@ func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 		if errClose := tracked.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
 			log.WithError(errClose).Warn("ha: close refused upgrade")
 		}
+		return nil
 	}
-	c.mu.Unlock()
 	return tracked
 }
 
