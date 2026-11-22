@@ -226,10 +226,7 @@ func (c *Client) AdmissionOpen() bool {
 
 // MayRefresh reports writer with at least MinRefreshMargin of authority left.
 func (c *Client) MayRefresh() bool {
-	c.mu.Lock()
-	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
-	ok := writer && c.auth.ValidUntilBoottimeNs-c.clock.NowBoottimeNs() >= int64(MinRefreshMargin)
-	c.mu.Unlock()
+	_, ok := c.refreshGrant()
 	return ok
 }
 
@@ -270,17 +267,56 @@ func (c *Client) ReadyState() (string, int64) {
 	return state, incarnation
 }
 
-// RefreshGate is Gate R: it returns ErrNotWriter when this node may not refresh credentials.
-// In observe mode it only logs.
-func (c *Client) RefreshGate() error {
-	if c.MayRefresh() {
-		return nil
+// RefreshGrant binds a queued refresh to the client and uninterrupted grant
+// that admitted it. A late renewal may reuse the incarnation after a fence.
+type RefreshGrant struct {
+	client      *Client
+	incarnation int64
+	fences      int64
+}
+
+func (c *Client) refreshGrant() (RefreshGrant, bool) {
+	if c == nil {
+		return RefreshGrant{}, true
 	}
-	if c.mode == ModeObserve {
-		c.ObserveLog("ha observe: would refuse credential refresh (not writer)")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.clock.NowBoottimeNs()
+	ok := c.evaluateLocked(now) && c.auth.ValidUntilBoottimeNs-now >= int64(MinRefreshMargin)
+	return RefreshGrant{c, c.auth.Incarnation, c.fences.Load()}, ok
+}
+
+func (c *Client) refreshRefusal() error {
+	if c != nil && c.Observe() {
+		c.ObserveLog("ha observe: would refuse credential refresh")
 		return nil
 	}
 	return ErrNotWriter
+}
+
+// BeginRefresh checks Gate R and captures the grant before waiting for a credential.
+func BeginRefresh() (RefreshGrant, error) {
+	grant, ok := Default().refreshGrant()
+	if !ok {
+		return grant, grant.client.refreshRefusal()
+	}
+	return grant, nil
+}
+
+// Recheck validates Gate R after serialization and immediately before the issuer call.
+func (g RefreshGrant) Recheck() error {
+	current, ok := Default().refreshGrant()
+	if current != g || !ok {
+		return current.client.refreshRefusal()
+	}
+	return nil
+}
+
+func (c *Client) RefreshGate() error {
+	if !c.MayRefresh() {
+		return c.refreshRefusal()
+	}
+	return nil
 }
 
 // Counters returns the drain counters.

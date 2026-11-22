@@ -26,7 +26,8 @@ func installHADefaultForTest(t *testing.T, client *ha.Client) {
 }
 
 type haRefreshExecutor struct {
-	refreshCalls atomic.Int64
+	refreshCalls  atomic.Int64
+	beforeRefresh func()
 }
 
 func (e *haRefreshExecutor) Identifier() string { return "ha-test" }
@@ -41,6 +42,9 @@ func (e *haRefreshExecutor) ExecuteStream(context.Context, *coreauth.Auth, clipr
 
 func (e *haRefreshExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
 	e.refreshCalls.Add(1)
+	if e.beforeRefresh != nil {
+		e.beforeRefresh()
+	}
 	updated := auth.Clone()
 	updated.Metadata = map[string]any{"access_token": "fixture-new-access", "refresh_token": "fixture-refresh"}
 	return updated, nil
@@ -256,5 +260,69 @@ func TestStartHAFromEnvConnectsToAgent(t *testing.T) {
 	(&Service{}).markHAStarted()
 	if !client.Started() {
 		t.Fatal("markHAStarted did not mark the client")
+	}
+}
+
+type observedHAClock struct {
+	*hatest.FakeClock
+	read  chan struct{}
+	armed atomic.Bool
+}
+
+func (c *observedHAClock) NowBoottimeNs() int64 {
+	now := c.FakeClock.NowBoottimeNs()
+	if c.armed.Swap(false) {
+		close(c.read)
+	}
+	return now
+}
+
+func TestGateRRechecksQueuedRefresh(t *testing.T) {
+	for _, change := range []string{"deadline", "margin", "incarnation"} {
+		t.Run(change, func(t *testing.T) {
+			clock := &observedHAClock{FakeClock: hatest.NewFakeClock(), read: make(chan struct{})}
+			client := ha.New(ha.Options{Clock: clock})
+			client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, 10*time.Second))
+			installHADefaultForTest(t, client)
+			f := newHARefreshFixture(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			f.executor.beforeRefresh = func() {
+				if f.executor.refreshCalls.Load() == 1 {
+					close(entered)
+					<-release
+				}
+			}
+			first, second := make(chan error, 1), make(chan error, 1)
+			refresh := func(result chan<- error) {
+				_, err := f.manager.ForceRefreshAuth(context.Background(), f.id)
+				result <- err
+			}
+			go refresh(first)
+			<-entered // first caller holds the per-credential lock
+			before := f.state(t)
+			clock.armed.Store(true)
+			go refresh(second)
+			<-clock.read          // second caller sampled the original writer while the lock was held
+			_ = client.Snapshot() // synchronize with the completed Gate R check
+			switch change {
+			case "deadline":
+				clock.Advance(10 * time.Second)
+			case "margin":
+				clock.Advance(9 * time.Second)
+			case "incarnation":
+				client.ApplyAuthority(hatest.WriterAuthority(clock, 2, 2, 10*time.Second))
+			}
+			close(release)
+			if err := <-first; err != nil {
+				t.Fatalf("first refresh: %v", err)
+			}
+			if err := <-second; !errors.Is(err, ha.ErrNotWriter) {
+				t.Fatalf("queued refresh = %v, want quiet refusal", err)
+			}
+			after := f.state(t)
+			if f.executor.refreshCalls.Load() != 1 || after.Saves != before.Saves+1 || after.RefreshFailures != 0 || after.LastError != nil || after.RequiresSignIn {
+				t.Fatalf("extra executor call or credential mutation: calls=%d, state=%+v", f.executor.refreshCalls.Load(), after)
+			}
+		})
 	}
 }
