@@ -138,12 +138,16 @@ def signal_proxy(sig, pod):
 
 
 def proxy_pod():
-    raw = json.loads(run(KUBECTL + ["get", "pods", "-l", "app=cliproxy-a", "-o", "json"]))
-    pods = [p for p in raw["items"] if not p["metadata"].get("deletionTimestamp")
-            and p["status"].get("phase") == "Running" and p["spec"]["nodeName"] == os.environ["NODE_A"]]
-    if len(pods) != 1:
-        raise RuntimeError("Expected one running site A proxy pod")
-    return pods[0]["metadata"]["name"]
+    def running_pod():
+        raw = json.loads(run(KUBECTL + ["get", "pods", "-l", "app=cliproxy-a", "-o", "json"]))
+        pods = [p for p in raw["items"] if not p["metadata"].get("deletionTimestamp")
+                and p["status"].get("phase") == "Running"
+                and p["spec"].get("nodeName") == os.environ["NODE_A"]]
+        return pods[0]["metadata"]["name"] if len(pods) == 1 else None
+
+    # The host-network listeners can start before the replacement Pod reaches
+    # Running in the apiserver. Wait for a unique target before injecting.
+    return wait_for(running_pod, 20, "one running site A proxy pod")
 
 
 def undo_node(action):
