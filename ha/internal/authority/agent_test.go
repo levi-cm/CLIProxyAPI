@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -402,6 +403,25 @@ func TestAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.assertOwner(t, 0)
+	})
+
+	t.Run("DisconnectedIPCHang", func(t *testing.T) {
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		f.arm(t)
+		_, inc, _ := f.agent.Snapshot()
+		_ = f.conn.Close()
+		waitDisconnected(t, f.agent.proxy)
+		f.agent.sampleProxy(t.Context())
+		f.clock.advance(f.agent.cfg.Proxy.HangThreshold - time.Nanosecond)
+		f.agent.sampleProxy(t.Context())
+		f.assertOwner(t, inc)
+
+		f.clock.advance(time.Nanosecond)
+		f.agent.sampleProxy(t.Context())
+		f.assertOwner(t, 0)
+		if got := f.agent.Status(); !slices.Contains(got.EligibilityReasons, "proxy_hang_cooldown") {
+			t.Fatalf("disconnected holder missed cooldown: %+v", got)
+		}
 	})
 
 	t.Run("ProxyHang", func(t *testing.T) {

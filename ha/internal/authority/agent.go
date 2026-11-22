@@ -49,13 +49,14 @@ type Agent struct {
 	fencing     int
 	frozen      bool
 
-	probedPeer   uint64
-	live         bool
-	started      bool
-	gone         bool
-	failedSince  int64
-	healthySince int64
-	cooldown     bool
+	probedPeer        uint64
+	live              bool
+	started           bool
+	gone              bool
+	failedSince       int64
+	disconnectedSince int64
+	healthySince      int64
+	cooldown          bool
 
 	lastFrame      ipc.Authority
 	lastPublished  int64
@@ -457,7 +458,16 @@ func (a *Agent) sampleProxy(ctx context.Context) {
 func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live, started, gone bool) {
 	now := a.clock.Now()
 	a.mu.Lock()
+	if a.stopped || peer != a.proxy.Peer() {
+		a.mu.Unlock()
+		return
+	}
 	changed := a.live != live || a.started != started || a.probedPeer != peer.ID
+	if peer.Connected || a.incarnation == 0 {
+		a.disconnectedSince = 0
+	} else if a.disconnectedSince == 0 || a.probedPeer != peer.ID {
+		a.disconnectedSince = now
+	}
 	if a.probedPeer != peer.ID {
 		a.healthySince = 0
 	}
@@ -478,15 +488,20 @@ func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live,
 	} else {
 		a.healthySince = 0
 	}
-	hung := !responsive && a.failedSince > 0 && now-a.failedSince >= int64(a.cfg.Proxy.HangThreshold)
+	threshold := int64(a.cfg.Proxy.HangThreshold)
+	hung := !responsive && a.failedSince > 0 && now-a.failedSince >= threshold
+	ipcHung := a.disconnectedSince > 0 && now-a.disconnectedSince >= threshold
 	var revoke clientv3.LeaseID
-	if a.incarnation != 0 && (gone || hung) {
+	if a.incarnation != 0 && (gone || hung || ipcHung) {
 		revoke = a.lease
 		a.lease, a.pending = 0, nil
 		reason := "proxy_gone"
 		if !gone {
 			a.cooldown = true
 			reason = "proxy_hung"
+			if ipcHung && !hung {
+				reason = "proxy_ipc_hung"
+			}
 		}
 		a.clearEpochLocked(reason)
 		a.fenceLocked()
