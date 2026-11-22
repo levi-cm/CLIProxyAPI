@@ -140,6 +140,7 @@ type Client struct {
 	cmdFreezeReads     bool
 	backgroundPaused   bool
 	wasWriter          bool
+	fencePending       bool
 	terminating        bool
 	runCtx             context.Context
 	modeMismatchLogged bool
@@ -484,7 +485,7 @@ func (a *Admission) Done() {
 }
 
 func (c *Client) writerLocked(now int64) bool {
-	return !c.terminatingLocked() && now > 0 && c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
+	return !c.terminatingLocked() && !c.fencePending && now > 0 && c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
 }
 
 func (c *Client) terminatingLocked() bool {
@@ -569,7 +570,9 @@ func (c *Client) fenceLocked(reason string) error {
 		a.fenced = true
 		a.cancel()
 	}
-	if errClose := c.closeUpgradesLocked(); errClose != nil {
+	errClose := c.closeUpgradesLocked()
+	c.fencePending = errClose != nil
+	if errClose != nil {
 		log.WithError(errClose).Warn("ha: fence hijacked connections")
 		return errClose
 	}
@@ -620,12 +623,24 @@ func (c *Client) ApplyAuthority(msg Authority) {
 		log.WithFields(log.Fields{"component": "ha", "seq": msg.Seq, "current": current}).Debug("ha: ignoring stale authority")
 		return
 	}
+	// A failed close keeps the old grant fenced. A later frame may retry.
+	if c.fencePending {
+		if errClose := c.closeUpgradesLocked(); errClose != nil {
+			c.mu.Unlock()
+			return
+		}
+		c.fencePending = false
+	}
 	// A delayed timer or a coalesced role change must not carry old work
 	// into a renewed or replaced grant.
 	now := c.clock.NowBoottimeNs()
 	if c.wasWriter && (!c.writerLocked(now) || msg.Incarnation != c.auth.Incarnation) {
-		c.fenceLocked("outgoing grant ended")
 		c.wasWriter = false
+		if errFence := c.fenceLocked("outgoing grant ended"); errFence != nil {
+			c.armTimerLocked(false, 0)
+			c.mu.Unlock()
+			return
+		}
 	}
 	c.sessionFresh = false
 	c.lastFrameBoottime = now

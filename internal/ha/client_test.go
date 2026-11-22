@@ -639,3 +639,39 @@ func TestTerminationLatch(t *testing.T) {
 		}
 	})
 }
+
+type retryCloseConn struct {
+	net.Conn
+	fail bool
+}
+
+func (conn *retryCloseConn) Close() error {
+	if conn.fail {
+		return errors.New("fixture close failed")
+	}
+	return conn.Conn.Close()
+}
+
+func TestReplacementWaitsForOutgoingSocketClose(t *testing.T) {
+	clock := hatest.NewFakeClock()
+	client := ha.New(ha.Options{Clock: clock})
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 5, time.Hour))
+	a, err := client.Admit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, peer := pipeConn(t)
+	conn := &retryCloseConn{Conn: raw, fail: true}
+	a.RegisterHijacked(conn)
+	a.Done()
+	next := hatest.WriterAuthority(clock, 2, 6, time.Hour)
+	client.ApplyAuthority(next)
+	if client.Writer() || client.AdmissionOpen() {
+		t.Fatal("replacement published while an outgoing socket remained open")
+	}
+	conn.fail = false
+	client.ApplyAuthority(next)
+	if !connClosed(peer) || !client.AdmissionOpen() {
+		t.Fatal("replacement did not retry the close before opening")
+	}
+}
