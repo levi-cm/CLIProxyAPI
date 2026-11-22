@@ -30,7 +30,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def http(url, *, key=None, data=None, timeout=0.5, headers=None):
+def http(url, *, key=None, data=None, timeout=0.5, headers=None, include_errors=False):
     request_headers = dict(headers or {})
     if key:
         request_headers["Authorization"] = f"Bearer {key}"
@@ -42,8 +42,8 @@ def http(url, *, key=None, data=None, timeout=0.5, headers=None):
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
             return response.status, response.read()
     except HTTPError as error:
-        error.close()
-        return error.code, b""
+        with error:
+            return error.code, error.read(4096) if include_errors else b""
     except (OSError, URLError, HTTPException):
         return 0, b""
 

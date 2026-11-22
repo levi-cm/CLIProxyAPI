@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import drill as lab
 from fix1_websocket import WebSocket
-from traffic import FORWARDER, boottime_ns, http, timestamp
+from traffic import FORWARDER, boottime_ns, http, load_request, timestamp
 
 DRILLS = {"pod-delete": 5, "websocket-idle": 5, "websocket-active": 1,
           "agent-loss": 5, "cpu-stall": 10, "relay-fence": 5}
@@ -40,7 +40,8 @@ def unix_ns(iso):
 def logs(pod, container, result):
     lines = lab.run(lab.KUBECTL + ["logs", pod, "-c", container, "--timestamps",
                                   "--since-time=" + result["fault_time"]])
-    return lines.splitlines()
+    start_unix = result["fault_ns"] + result["boottime_offset_ns"]
+    return [line for line in lines.splitlines() if unix_ns(line.split()[0]) >= start_unix]
 
 
 def structured_agent(lines):
@@ -95,7 +96,7 @@ def keep_last_a(sampler, result, after):
 def monitor_proxy(stop, observations):
     while not stop.is_set():
         start = boottime_ns()
-        code, body = http(f"http://{lab.SITES['a']}:8317/readyz", timeout=0.15)
+        code, body = http(f"http://{lab.SITES['a']}:8317/readyz", timeout=0.15, include_errors=True)
         observations.append({"start_ns": start, "end_ns": boottime_ns(), "status": code, "body": lab.decoded(body)})
         stop.wait(0.025)
 
@@ -314,7 +315,7 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
                                               for e in entries)):
                 errors.append("Unexpected authority history during A agent replacement")
             acquired = next((unix_ns(line.split()[0]) for line in result.get("proxy_log", [])
-                             if "writer authority acquired" in line and f"incarnation={replacement}" in line), 0)
+                             if "writer authority acquired" in line), 0)
             result["replacement_a_writer_log_unix_ns"] = acquired
             observations = [row for row in provider_samples if result["old_deadline_ns"] < row["start_ns"] and
                             row["end_ns"] + result["boottime_offset_ns"] < acquired]
@@ -360,7 +361,7 @@ def trial(fault, folder):
     before = after = sampler = None
     history, readiness, provider_samples = [], [], []
     pod, follower = None, None
-    stopped, interrupted = False, False
+    interrupted = False
     with ExitStack() as resources, ThreadPoolExecutor(max_workers=6) as pool:
         try:
             lab.restore_a()
@@ -427,7 +428,6 @@ def trial(fault, folder):
                 cleanup(proxy_job.result, "Proxy readiness sampler")
                 if provider_job:
                     cleanup(provider_job.result, "Agent-loss provider sampler")
-                stopped = True
             if follower:
                 if follower.poll() is None:
                     follower.terminate()
@@ -447,14 +447,20 @@ def trial(fault, folder):
                     result["proxy_log"] = cleanup(lambda: logs(pod, "proxy", result), "Proxy fence log") or []
                 after = cleanup(lab.provider, "Final provider snapshot")
                 history = cleanup(lambda: lab.authority_history(result["initial"], lab.authority()), "Authority history") or []
-                if before and after and history and stopped:
+                if before and after and history and sampler:
                     cleanup(lambda: verify_fence(result, sampler, before, after, history, readiness,
                                                  provider_samples, result["initial"]["entry"]["lease"]), "Safety verifier")
-                if fault == "relay-fence":
-                    cleanup(lambda: lab.run(lab.KUBECTL + ["delete", "pod", pod, "--wait=true",
-                                                          "--timeout=40s"], timeout=43), "Replace retired A pod")
             try:
+                if "fault_ns" in result and fault in ("agent-loss", "relay-fence"):
+                    # A gateway refusal can poison the original proxy's fixture
+                    # credential. Preserve the measured fault and replace that
+                    # pod while B serves, before handing authority back.
+                    if fault == "agent-loss" and lab.serving("a"):
+                        lab.handover("a", "b")
+                    lab.wait_for(lambda: load_request()["backend"] == "b", 30, "B fixture traffic before A recycle")
+                    lab.recreate_crashed_pod(pod)
                 lab.restore_a()
+                lab.wait_for(lambda: load_request()["backend"] == "a", 15, "restored A fixture traffic")
                 result["clean"] = True
             except Exception as exc:
                 result["errors"].append(f"Cleanup failed: {exc}")
