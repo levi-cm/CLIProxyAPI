@@ -135,6 +135,7 @@ type Client struct {
 	auth               Authority
 	connected          bool
 	sessionFresh       bool
+	lastFrameBoottime  int64
 	cmdAdmissionClosed bool
 	cmdFreezeReads     bool
 	backgroundPaused   bool
@@ -247,7 +248,8 @@ func (c *Client) BackgroundPaused() bool {
 // ReadyState returns the /readyz state and incarnation.
 func (c *Client) ReadyState() (string, int64) {
 	c.mu.Lock()
-	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
+	now := c.clock.NowBoottimeNs()
+	writer := c.evaluateLocked(now)
 	incarnation := c.auth.Incarnation
 	state := StateFenced
 	switch {
@@ -260,7 +262,9 @@ func (c *Client) ReadyState() (string, int64) {
 		state = StateServing
 	case writer:
 		state = StateDraining
-	case c.auth.Role == RoleStandby:
+	// Standby needs a fresh frame on this session. A disconnected writer
+	// retains its existing deadline because self-fence D is shorter than lease TTL.
+	case c.auth.Role == RoleStandby && c.connected && !c.sessionFresh && c.lastFrameBoottime > 0 && now >= c.lastFrameBoottime && now-c.lastFrameBoottime < int64(time.Second):
 		state = StateStandby
 	}
 	c.mu.Unlock()
@@ -599,6 +603,7 @@ func (c *Client) ApplyAuthority(msg Authority) {
 		c.wasWriter = false
 	}
 	c.sessionFresh = false
+	c.lastFrameBoottime = now
 	if msg.Incarnation != c.auth.Incarnation {
 		// A new incarnation starts with no handover overrides.
 		c.cmdAdmissionClosed = false

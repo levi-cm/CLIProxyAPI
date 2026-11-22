@@ -389,7 +389,7 @@ func TestHAProbeStates(t *testing.T) {
 		return engine
 	}
 
-	client, clock := newHAClient(ha.ModeEnforce)
+	client, agent, clock := startHAWithAgent(t)
 	engine := newProbeEngine(client)
 	check(t, engine, want{http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable, ha.StateStarting}, 0)
 
@@ -404,7 +404,8 @@ func TestHAProbeStates(t *testing.T) {
 
 	standby := hatest.WriterAuthority(clock, 2, 5, time.Hour)
 	standby.Role = ha.RoleStandby
-	client.ApplyAuthority(standby)
+	agent.SendAuthority(standby)
+	agent.Drain()
 	check(t, engine, want{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK, ha.StateStandby}, 5)
 
 	_ = client.ApplyCommand("fence_now")
@@ -481,4 +482,40 @@ func TestHAFenceClosesUpgradeAfterHandlerReturns(t *testing.T) {
 	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("relay still open after fence: %v", err)
 	}
+}
+
+func TestHAStandbyReadinessNeedsFreshSession(t *testing.T) {
+	client, agent, clock := startHAWithAgent(t)
+	client.MarkStarted()
+	engine := gin.New()
+	registerHAProbes(engine, client)
+	check := func(want int) {
+		t.Helper()
+		r := serveHA(engine, http.MethodGet, "/ready-k8s")
+		if r.Code != want {
+			t.Fatalf("/ready-k8s = %d %s, want %d", r.Code, r.Body.String(), want)
+		}
+	}
+	frame := ha.Authority{Seq: 1, Role: ha.RoleStandby}
+	agent.SendAuthority(frame)
+	agent.Drain()
+	check(200)
+	clock.Advance(time.Second)
+	check(503)
+	agent.SendAuthority(frame)
+	agent.Drain()
+	check(200)
+	agent.CloseConn()
+	hatest.WaitFor(t, "standby disconnect", func() bool { return !client.Connected() })
+	check(503)
+	agent.Accept()
+	check(503)
+	agent.SendAuthority(hatest.WriterAuthority(clock, 2, 1, 4*time.Second))
+	agent.Drain()
+	agent.CloseConn()
+	hatest.WaitFor(t, "writer disconnect", func() bool { return !client.Connected() })
+	clock.Advance(2 * time.Second)
+	check(200)
+	clock.Advance(2 * time.Second)
+	check(503)
 }
