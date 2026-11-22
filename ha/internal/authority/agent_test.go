@@ -2,10 +2,12 @@ package authority
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -403,6 +405,52 @@ func TestAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.assertOwner(t, 0)
+	})
+
+	t.Run("AuthorityTransitionsAndRevokeErrorsAreLogged", func(t *testing.T) {
+		var output bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+		t.Cleanup(func() { slog.SetDefault(previous) })
+
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		f.arm(t)
+		_, _, deadline := f.agent.Snapshot()
+		f.clock.now.Store(0)
+		f.agent.renewLease(t.Context())
+		f.agent.renewLease(t.Context())
+
+		f.clock.now.Store(deadline)
+		f.agent.publish()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := f.agent.Shutdown(ctx); err == nil {
+			t.Fatal("expected canceled revoke")
+		}
+		if err := f.agent.Shutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		counts := make(map[string]int)
+		for lines := bufio.NewScanner(&output); lines.Scan(); {
+			var entry struct{ Msg, Node, Reason string }
+			if err := json.Unmarshal(lines.Bytes(), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Node != "a" {
+				t.Fatalf("node missing from transition: %s", lines.Text())
+			}
+			if entry.Msg == "authority_transition" {
+				counts[entry.Reason]++
+			} else {
+				counts[entry.Msg]++
+			}
+		}
+		for _, event := range []string{"authority_acquired", "local_deadline", "authority_renew_lost", "authority_revoke_failed", "authority_revoked"} {
+			if counts[event] != 1 {
+				t.Fatalf("want one %s event, got %d", event, counts[event])
+			}
+		}
 	})
 
 	t.Run("DisconnectedIPCHang", func(t *testing.T) {

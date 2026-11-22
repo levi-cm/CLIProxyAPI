@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -125,11 +126,17 @@ func (m *Manager) save(result Result) {
 	m.saveLocked(result)
 }
 
+func (m *Manager) logState(attempt authority.Attempt, state, reason string) {
+	slog.Info("handover_transition", "node", m.node, "attempt", attempt.ID, "incarnation", attempt.FromIncarnation,
+		"target", attempt.To, "state", state, "reason", reason)
+}
+
 func (m *Manager) finish(result Result, outcome, reason string) {
 	m.agent.EndDrain(result.ID)
 	now := time.Now().UTC()
 	result.FinishedAt = &now
 	result.Outcome, result.Error = outcome, reason
+	m.logState(result.Attempt, outcome, reason)
 	m.save(result)
 }
 
@@ -163,6 +170,7 @@ func (m *Manager) run(result Result) {
 		return
 	}
 	result.Attempt = prepared.Value
+	m.logState(result.Attempt, "prepared", "")
 	m.save(result)
 	closed := time.Now().UTC()
 	start := m.clock.Now()
@@ -171,6 +179,7 @@ func (m *Manager) run(result Result) {
 	reason := "source_not_serving"
 	if ok {
 		result.ClosedAt = &closed
+		m.logState(result.Attempt, "draining", "")
 		m.save(result)
 		reason = m.drain(ctx, start, peer, &result)
 	}
@@ -294,6 +303,7 @@ func (m *Manager) awaitTarget(result Result, committed authority.Key[authority.A
 	result.Attempt = committed.Value
 	now := time.Now().UTC()
 	result.CommittedAt = &now
+	m.logState(result.Attempt, "committed", "")
 	m.save(result)
 	for m.ctx.Err() == nil {
 		view, err := m.store.Transfer(m.ctx)
@@ -356,6 +366,7 @@ func (m *Manager) recoverCommitted() {
 		}
 		if past(now, observedAt, targetLimit) {
 			if _, errCancel := m.store.CancelCommitted(m.ctx, view.Attempt); errCancel == nil {
+				m.logState(attempt, "cancelled", "target_timeout")
 				m.agent.CampaignNow()
 			}
 		}

@@ -3,6 +3,7 @@ package authority
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sync"
 	"syscall"
@@ -44,6 +45,7 @@ type Agent struct {
 	generation  uint64
 	deadline    int64
 	lastSend    int64
+	renewFailed bool
 	attempt     string
 	paused      bool
 	fencing     int
@@ -198,10 +200,13 @@ func (a *Agent) expireLocked(now int64) bool {
 }
 
 func (a *Agent) transitionLocked(role, reason string) {
-	if a.role == role && a.transitions[len(a.transitions)-1].Incarnation == a.incarnation {
+	previous := a.transitions[len(a.transitions)-1]
+	if previous.Role == role && previous.Incarnation == a.incarnation && previous.Reason == reason {
 		return
 	}
 	a.role = role
+	slog.Info("authority_transition", "node", a.cfg.Node, "role", role, "incarnation", a.incarnation,
+		"previous_role", previous.Role, "previous_incarnation", previous.Incarnation, "reason", reason)
 	if len(a.transitions) >= 16 {
 		a.transitions = a.transitions[1:]
 	}
@@ -343,6 +348,14 @@ func (a *Agent) renewLease(ctx context.Context) {
 	}
 	result := a.store.renew(ctx, lease, a.clock)
 	if result.err != nil {
+		if ctx.Err() == nil {
+			a.mu.Lock()
+			if !a.stopped && a.lease == lease && inc != 0 && inc == a.incarnation && !a.renewFailed {
+				a.renewFailed = true
+				slog.Warn("authority_renew_lost", "node", a.cfg.Node, "incarnation", inc, "error", result.err)
+			}
+			a.mu.Unlock()
+		}
 		if errors.Is(result.err, rpctypes.ErrLeaseNotFound) {
 			a.loseLease(lease)
 		}
@@ -351,6 +364,7 @@ func (a *Agent) renewLease(ctx context.Context) {
 
 	a.mu.Lock()
 	if a.lease == lease {
+		a.renewFailed = false
 		if len(a.latencies) >= 16 {
 			a.latencies = a.latencies[1:]
 		}
@@ -414,7 +428,7 @@ func (a *Agent) loseLease(lease clientv3.LeaseID) {
 func (a *Agent) clearEpochLocked(reason string) {
 	a.incarnation, a.deadline, a.lastSend, a.publishedUntil = 0, 0, 0, 0
 	a.writerPeer = ipc.Peer{}
-	a.paused = false
+	a.paused, a.renewFailed = false, false
 	a.generation++
 	a.transitionLocked("fenced", reason)
 	a.publishLocked()

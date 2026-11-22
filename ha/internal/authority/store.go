@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -173,8 +174,10 @@ func (s *Store) revoke(ctx context.Context, lease clientv3.LeaseID) error {
 	defer cancel()
 	_, err := s.client.Revoke(call, lease)
 	if err != nil && !errors.Is(err, rpctypes.ErrLeaseNotFound) {
+		slog.Error("authority_revoke_failed", "node", s.cfg.Node, "lease", lease, "error", err)
 		return fmt.Errorf("revoke private lease: %w", err)
 	}
+	slog.Info("authority_revoked", "node", s.cfg.Node, "lease", lease)
 	return nil
 }
 
