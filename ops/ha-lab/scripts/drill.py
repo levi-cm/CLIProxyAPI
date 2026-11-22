@@ -147,7 +147,7 @@ def proxy_pod():
 
 
 def undo_node(action):
-    run([str(SCRIPTS / "node-fault.sh"), action], timeout=20)
+    run([str(SCRIPTS / "node-fault.sh"), action], timeout=35)
 
 
 def fault_actions(fault):
@@ -184,7 +184,9 @@ def restore_a():
     if writer == "b" and not serving("a"):
         def eligible_a():
             sample = agent("a")
-            return sample["status"] == 200 and sample["body"].get("eligibility_reasons") == []
+            body = sample["body"]
+            return (sample["status"] == 200 and body.get("role") == "standby" and
+                    body.get("holder") == "b" and body.get("eligibility_reasons") == [])
 
         wait_for(eligible_a, 75, "A's campaign eligibility after recovery")
         handover("b", "a")

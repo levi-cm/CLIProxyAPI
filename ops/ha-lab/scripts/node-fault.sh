@@ -22,6 +22,11 @@ case $1 in
         if [[ -z $ip ]]; then
             docker network connect --ip "$NODE_A_IP" "$LAB_NETWORK" "$container"
             [[ $(node_bridge_ip "$container") == "$NODE_A_IP" ]]
+            # Replacing the Docker interface drops flannel's overlay routes.
+            # Reinitialize the lab node after measuring recovery so a fresh
+            # sidecar can resolve the etcd headless Services again.
+            docker restart --timeout 10 "$container" >/dev/null
+            [[ $(node_bridge_ip "$container") == "$NODE_A_IP" ]]
         fi
         ;;
     *) die "Usage: $0 {pause|unpause|disconnect|reconnect}" ;;
