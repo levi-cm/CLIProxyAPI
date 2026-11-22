@@ -75,8 +75,7 @@ func sample(t *testing.T, f *forwarder, i int) {
 	defer cancel()
 	state, inc := f.probe(ctx, b)
 	f.mu.Lock()
-	b.lastProbe = time.Now()
-	f.transitionLocked(b, state, inc, "probe")
+	f.observeProbeLocked(b, state, inc)
 	f.mu.Unlock()
 }
 func get(t *testing.T, s *httptest.Server, path string) (int, string) {
@@ -256,7 +255,7 @@ func TestNeverReplayOtherResponsesOrConnectionErrors(t *testing.T) {
 			f.mu.Lock()
 			state := f.backends[0].state
 			f.mu.Unlock()
-			if (state == "down") != tc.wantDown {
+			if (state == "suspect") != tc.wantDown {
 				t.Fatal(state)
 			}
 		})
@@ -497,7 +496,7 @@ func TestTaggedRefusalReholdsAndPreservesOtherSessionsUntilFence(t *testing.T) {
 	}
 }
 
-func TestTLSConnectionErrorMarksDownWithoutReplay(t *testing.T) {
+func TestTLSConnectionErrorSuspendsWithoutReplay(t *testing.T) {
 	a := site(t, "a", "serving", nil)
 	b := site(t, "b", "serving", nil)
 	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") }))
@@ -509,7 +508,7 @@ func TestTLSConnectionErrorMarksDownWithoutReplay(t *testing.T) {
 	if code, _ := get(t, s, "/v1/models"); code != 502 {
 		t.Fatal(code)
 	}
-	if state := probeState(f); state != "down" || b.calls.Load() != 0 {
+	if state := probeState(f); state != "suspect" || b.calls.Load() != 0 {
 		t.Fatal(state, b.calls.Load())
 	}
 }
