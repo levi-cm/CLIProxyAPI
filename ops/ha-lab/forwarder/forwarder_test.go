@@ -20,23 +20,25 @@ import (
 )
 
 type fixture struct {
-	server *httptest.Server
-	state  atomic.Value
-	calls  atomic.Int64
-	cfg    backendConfig
+	server      *httptest.Server
+	state       atomic.Value
+	calls       atomic.Int64
+	incarnation atomic.Int64
+	cfg         backendConfig
 }
 
 func site(t *testing.T, name, state string, handler http.HandlerFunc) *fixture {
 	t.Helper()
 	b := new(fixture)
 	b.state.Store(state)
+	b.incarnation.Store(1)
 	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/readyz" {
 			state := b.state.Load().(string)
 			if state != "serving" {
 				w.WriteHeader(503)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"state": state, "incarnation": 1})
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": state, "incarnation": b.incarnation.Load()})
 			return
 		}
 		b.calls.Add(1)
@@ -127,6 +129,51 @@ func TestConfigOrderFenceAndStatus(t *testing.T) {
 	}
 	if len(status.Backends) != 2 || status.Backends[0].State != "fenced" || status.Backends[0].Count != 1 || status.Backends[0].LastProbe.IsZero() {
 		t.Fatal(body)
+	}
+}
+
+func TestNewerPeerCutsOlderAndRejectsStaleReadiness(t *testing.T) {
+	gone := make(chan struct{})
+	a := site(t, "a", "serving", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, "data: old")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(gone)
+	})
+	a.incarnation.Store(10)
+	b := site(t, "b", "serving", nil)
+	b.incarnation.Store(12)
+	f, frontend := frontend(t, a, b)
+	sample(t, f, 0)
+	resp, err := frontend.Client().Get(frontend.URL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	if line, errRead := stream.ReadString('\n'); errRead != nil || line != "data: old\n" {
+		t.Fatalf("%q: %v", line, errRead)
+	}
+
+	sample(t, f, 1)
+	select {
+	case <-gone:
+	case <-time.After(time.Second):
+		t.Fatal("newer incarnation did not cut the older stream")
+	}
+	if _, errRead := stream.ReadByte(); errRead == nil {
+		t.Fatal("older stream survived the newer peer")
+	}
+	sample(t, f, 0) // Delayed serving response for incarnation 10.
+	if code, body := get(t, frontend, "/new"); code != 200 || body != "b" {
+		t.Fatalf("stale sample overrode newer peer: %d %q", code, body)
+	}
+	b.state.Store("fenced")
+	sample(t, f, 1)
+	sample(t, f, 0)
+	if state := probeState(f); state != "down" {
+		t.Fatalf("older serving sample restored eligibility after the newer peer fenced: %s", state)
 	}
 }
 

@@ -32,17 +32,20 @@ func (f *forwarder) acquire(ctx context.Context, until *time.Time, register bool
 		}
 	}()
 	for ctx.Err() == nil && (until.IsZero() || time.Now().Before(*until)) {
+		var selected *backend
 		for _, b := range f.backends {
-			if b.state != "serving" {
-				continue
+			if b.state == "serving" && (selected == nil || b.incarnation > selected.incarnation) {
+				selected = b
 			}
+		}
+		if selected != nil {
 			if !register {
-				return b, nil
+				return selected, nil
 			}
 			sessionCtx, cancel := context.WithCancel(ctx)
-			s := &session{ctx: sessionCtx, cancel: cancel, incarnation: b.incarnation}
-			b.sessions[s] = struct{}{}
-			return b, s
+			s := &session{ctx: sessionCtx, cancel: cancel, incarnation: selected.incarnation}
+			selected.sessions[s] = struct{}{}
+			return selected, s
 		}
 		if !held {
 			if f.holding >= maxHolding {

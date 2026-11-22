@@ -46,6 +46,7 @@ type forwarder struct {
 	mu                         sync.Mutex
 	changed                    chan struct{}
 	holdStarted                chan struct{}
+	newestIncarnation          int64
 	holding                    int
 	holdOverflow, bodyOverflow int64
 	reservedBytes              int64
@@ -168,9 +169,33 @@ func (f *forwarder) observeProbeLocked(b *backend, state string, inc int64) {
 		}
 		inc = b.incarnation
 	} else {
+		if inc > 0 && inc < b.incarnation {
+			return
+		}
+		if state == "serving" && !f.acceptServingLocked(b, inc) {
+			return
+		}
 		b.failedProbes, b.firstFailure = 0, time.Time{}
 	}
-	f.transitionLocked(b, state, inc, "probe")
+	f.transitionLocked(b, state, max(inc, b.incarnation), "probe")
+}
+
+func (f *forwarder) acceptServingLocked(b *backend, inc int64) bool {
+	if inc < f.newestIncarnation {
+		if b.incarnation < f.newestIncarnation {
+			f.transitionLocked(b, "down", b.incarnation, "newer_incarnation")
+		}
+		return false
+	}
+	if inc > f.newestIncarnation {
+		f.newestIncarnation = inc
+		for _, peer := range f.backends {
+			if peer != b && peer.incarnation < inc && (peer.state == "serving" || len(peer.sessions) != 0) {
+				f.transitionLocked(peer, "down", peer.incarnation, "newer_incarnation")
+			}
+		}
+	}
+	return true
 }
 
 func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason string) {
