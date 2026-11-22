@@ -179,7 +179,7 @@ func (w *haResponseWriter) FlushError() error {
 func (w *haResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, errHijack := w.ResponseWriter.Hijack()
 	if errHijack == nil {
-		w.admission.RegisterHijacked(conn)
+		conn = w.admission.RegisterHijacked(conn)
 	}
 	return conn, rw, errHijack
 }

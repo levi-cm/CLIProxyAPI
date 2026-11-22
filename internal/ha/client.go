@@ -372,9 +372,9 @@ func (a *Admission) Context() context.Context { return a.ctx }
 
 // RegisterHijacked records an upgraded connection so a fence closes it. The
 // request leaves the admitted count once it is upgraded.
-func (a *Admission) RegisterHijacked(conn net.Conn) {
+func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 	if a == nil || conn == nil {
-		return
+		return conn
 	}
 	c := a.c
 	c.mu.Lock()
@@ -382,14 +382,32 @@ func (a *Admission) RegisterHijacked(conn net.Conn) {
 		a.counted = false
 		c.admitted.Add(-1)
 	}
-	closeNow := a.fenced && c.mode == ModeEnforce
-	if !closeNow && !a.done {
-		c.conns[a.id] = conn
+	tracked := &hijackedConn{Conn: conn, admission: a}
+	closeNow := a.done || (a.fenced && c.mode == ModeEnforce)
+	if !closeNow {
+		c.conns[a.id] = tracked
 	}
 	c.mu.Unlock()
 	if closeNow {
-		closeConn(conn)
+		closeConn(tracked)
 	}
+	return tracked
+}
+
+type hijackedConn struct {
+	net.Conn
+	admission *Admission
+}
+
+func (conn *hijackedConn) Close() error {
+	a := conn.admission
+	a.c.mu.Lock()
+	defer a.c.mu.Unlock()
+	err := conn.Conn.Close()
+	if a.c.conns[a.id] == conn {
+		delete(a.c.conns, a.id)
+	}
+	return err
 }
 
 // Done releases the admission when its handler returns.
@@ -409,7 +427,6 @@ func (a *Admission) Done() {
 		c.admitted.Add(-1)
 	}
 	delete(c.requests, a.id)
-	delete(c.conns, a.id)
 	c.mu.Unlock()
 	a.cancel()
 }
@@ -499,9 +516,8 @@ func (c *Client) fenceLocked(reason string) func() {
 		cancels = append(cancels, a.cancel)
 	}
 	conns := make([]net.Conn, 0, len(c.conns))
-	for id, conn := range c.conns {
+	for _, conn := range c.conns {
 		conns = append(conns, conn)
-		delete(c.conns, id)
 	}
 	return func() {
 		for _, cancel := range cancels {

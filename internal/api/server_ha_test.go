@@ -442,3 +442,43 @@ func TestHAOffInstallsNothing(t *testing.T) {
 		t.Fatalf("global middleware count: HA on %d, HA off %d; want exactly one more", got, offHandlers)
 	}
 }
+
+type haHijackRecorder struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (w *haHijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+func TestHAFenceClosesUpgradeAfterHandlerReturns(t *testing.T) {
+	client, agent, clock := startHAWithAgent(t)
+	agent.SendAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	agent.Drain()
+	engine := gin.New()
+	engine.Use(haGateMiddleware(client))
+	var relay net.Conn
+	engine.GET("/v1/ws", func(c *gin.Context) {
+		var err error
+		relay, _, err = c.Writer.Hijack()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	engine.ServeHTTP(&haHijackRecorder{httptest.NewRecorder(), server}, httptest.NewRequest(http.MethodGet, "/v1/ws", nil))
+	defer relay.Close()
+	if drain := agent.Drain(); drain["admitted"] != float64(0) {
+		t.Fatalf("drain = %v", drain)
+	}
+	if result := agent.Command("fence_now"); result["ok"] != true {
+		t.Fatalf("fence = %v", result)
+	}
+	_ = peer.SetReadDeadline(time.Unix(1, 0))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("relay still open after fence: %v", err)
+	}
+}
