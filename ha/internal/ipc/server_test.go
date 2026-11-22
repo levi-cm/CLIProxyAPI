@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -69,4 +70,55 @@ func TestIPCProtocol(t *testing.T) {
 	if unknown["type"] != "error" || unknown["id"] != "request-1" || unknown["error"] != "unknown_type" {
 		t.Fatalf("unexpected error response %+v", unknown)
 	}
+	server.Publish(Authority{Role: "writer", Mode: "observe", Incarnation: 12, ValidUntil: 1234,
+		Admission: "closed", FreezeReads: true, HandoverAttempt: "fixture-attempt"}, peer.ID)
+	_ = conn.Close()
+	reconnected, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reconnected.Close()
+	_ = reconnected.SetDeadline(time.Now().Add(time.Second))
+	encoder, decoder = json.NewEncoder(reconnected), json.NewDecoder(reconnected)
+	encode(map[string]any{"type": "hello", "proto": 1, "pid": os.Getpid()})
+	var reconnect frame
+	decode(&reconnect)
+	if reconnect.Role != "fenced" || reconnect.ValidUntil != 0 || reconnect.Admission != "closed" ||
+		!reconnect.FreezeReads || reconnect.HandoverAttempt != "fixture-attempt" {
+		t.Fatalf("reconnect lost the handover state: %+v", reconnect)
+	}
+}
+
+func TestDrainRequiresUpgradeCount(t *testing.T) {
+	wire := []byte(`{"admitted":0,"dispatched":0,"background_inflight":0}`)
+	if _, err := decodeResponse("drain", wire); err == nil {
+		t.Fatal("legacy drain reply was treated as proof that upgraded sockets are closed")
+	}
+}
+
+func TestFenceNowAllowsOneSecondForAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &session{
+			done: make(chan struct{}), send: make(chan outgoing),
+			pending: make(map[string]chan response),
+		}
+		s := &Server{active: p, peer: Peer{ID: 1, Connected: true}, timeout: 400 * time.Millisecond}
+		done := make(chan error, 1)
+		go func() { done <- s.Command(t.Context(), 1, "fence_now") }()
+		request := <-p.send
+		// synctest advances the clock after the command has been queued.
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		id := request.value.(map[string]string)["id"]
+		p.mu.Lock()
+		waiter := p.pending[id]
+		p.mu.Unlock()
+		if waiter == nil {
+			t.Fatal("fence_now stopped waiting before the retirement acknowledgement deadline")
+		}
+		waiter <- response{kind: "command_result", ok: true}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -20,6 +20,10 @@ const (
 
 var errNotAdmitted = errors.New("backend refused admission")
 
+type upstreamDialError struct{ error }
+
+func (e *upstreamDialError) Unwrap() error { return e.error }
+
 // A request gets one hold window across all attempts. Registration and
 // selection share the transition lock so mark-down cannot miss a new session.
 func (f *forwarder) acquire(ctx context.Context, until *time.Time, register bool) (*backend, *session) {
@@ -32,17 +36,20 @@ func (f *forwarder) acquire(ctx context.Context, until *time.Time, register bool
 		}
 	}()
 	for ctx.Err() == nil && (until.IsZero() || time.Now().Before(*until)) {
+		var selected *backend
 		for _, b := range f.backends {
-			if b.state != "serving" {
-				continue
+			if b.state == "serving" && (selected == nil || b.incarnation > selected.incarnation) {
+				selected = b
 			}
+		}
+		if selected != nil {
 			if !register {
-				return b, nil
+				return selected, nil
 			}
 			sessionCtx, cancel := context.WithCancel(ctx)
-			s := &session{ctx: sessionCtx, cancel: cancel, incarnation: b.incarnation}
-			b.sessions[s] = struct{}{}
-			return b, s
+			s := &session{ctx: sessionCtx, cancel: cancel, incarnation: selected.incarnation}
+			selected.sessions[s] = struct{}{}
+			return selected, s
 		}
 		if !held {
 			if f.holding >= maxHolding {
@@ -245,6 +252,14 @@ func (f *forwarder) attempt(w http.ResponseWriter, r *http.Request, body *reques
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			if errors.Is(err, errNotAdmitted) {
+				return
+			}
+			var errDial *upstreamDialError
+			if errors.As(err, &errDial) {
+				// TCP never connected, so the transport could not write
+				// headers or read even a streaming request body.
+				f.failed(b, s, "dial")
+				retry = true
 				return
 			}
 			if isConnectionError(err) {

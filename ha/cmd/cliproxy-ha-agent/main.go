@@ -32,6 +32,7 @@ type gatewayHandle interface {
 }
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -41,9 +42,16 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	retire := len(args) != 0 && args[0] == "retire"
+	if retire {
+		args = args[1:]
+	}
 	cfg, err := config.Load(args)
 	if err != nil {
 		return fmt.Errorf("load agent configuration: %w", err)
+	}
+	if retire {
+		return status.Retire(ctx, cfg)
 	}
 	store, err := authority.NewStore(cfg)
 	if err != nil {
@@ -104,11 +112,15 @@ func run(ctx context.Context, args []string) error {
 	case err = <-failures:
 	}
 	stopRuntime()
-	shutdown, cancel := context.WithTimeout(services, 2*cfg.CallTimeout+time.Second)
-	defer cancel()
-	errFence := agent.Shutdown(shutdown)
-	stopServices()
-	errHTTP := server.Shutdown(shutdown)
+	errShutdown := shutdownAgent(ctx, authority.ShutdownBudget(cfg), agent.Shutdown, server.Shutdown, stopServices)
 	<-done
-	return errors.Join(err, errFence, errHTTP)
+	return errors.Join(err, errShutdown)
+}
+
+func shutdownAgent(ctx context.Context, budget time.Duration, withdraw, closeHTTP func(context.Context) error, stopServices context.CancelFunc) error {
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
+	errFence := withdraw(shutdown)
+	stopServices()
+	return errors.Join(errFence, closeHTTP(shutdown))
 }

@@ -16,13 +16,9 @@ import (
 )
 
 func New(tokenFile string, agent *authority.Agent, handovers *handover.Manager, gatewayCounters func() map[string]int64) (http.Handler, error) {
-	raw, err := os.ReadFile(tokenFile)
+	token, err := readToken(tokenFile)
 	if err != nil {
-		return nil, fmt.Errorf("read admin token file: %w", err)
-	}
-	token := strings.TrimRight(string(raw), "\r\n")
-	if token == "" || strings.ContainsAny(token, " \t\r\n") {
-		return nil, errors.New("admin token must be a non-empty bearer token")
+		return nil, err
 	}
 	expected := sha256.Sum256([]byte(token))
 	auth := func(next http.Handler) http.Handler {
@@ -54,6 +50,13 @@ func New(tokenFile string, agent *authority.Agent, handovers *handover.Manager, 
 			authority.Status
 			Gateway map[string]int64 `json:"gateway_counters"`
 		}{agent.Status(), gatewayCounters()})
+	})
+	mux.HandleFunc("POST /v1/retire", func(w http.ResponseWriter, r *http.Request) {
+		if errRetire := agent.Retire(r.Context()); errRetire != nil {
+			write(w, http.StatusServiceUnavailable, map[string]string{"error": "retire_unconfirmed"})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v1/handover", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -93,4 +96,16 @@ func write(w http.ResponseWriter, code int, value any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func readToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read admin token file: %w", err)
+	}
+	token := strings.TrimRight(string(raw), "\r\n")
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return "", errors.New("admin token must be a non-empty bearer token")
+	}
+	return token, nil
 }

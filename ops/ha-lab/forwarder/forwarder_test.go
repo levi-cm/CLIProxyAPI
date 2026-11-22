@@ -20,23 +20,25 @@ import (
 )
 
 type fixture struct {
-	server *httptest.Server
-	state  atomic.Value
-	calls  atomic.Int64
-	cfg    backendConfig
+	server      *httptest.Server
+	state       atomic.Value
+	calls       atomic.Int64
+	incarnation atomic.Int64
+	cfg         backendConfig
 }
 
 func site(t *testing.T, name, state string, handler http.HandlerFunc) *fixture {
 	t.Helper()
 	b := new(fixture)
 	b.state.Store(state)
+	b.incarnation.Store(1)
 	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/readyz" {
 			state := b.state.Load().(string)
 			if state != "serving" {
 				w.WriteHeader(503)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"state": state, "incarnation": 1})
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": state, "incarnation": b.incarnation.Load()})
 			return
 		}
 		b.calls.Add(1)
@@ -75,8 +77,7 @@ func sample(t *testing.T, f *forwarder, i int) {
 	defer cancel()
 	state, inc := f.probe(ctx, b)
 	f.mu.Lock()
-	b.lastProbe = time.Now()
-	f.transitionLocked(b, state, inc, "probe")
+	f.observeProbeLocked(b, state, inc)
 	f.mu.Unlock()
 }
 func get(t *testing.T, s *httptest.Server, path string) (int, string) {
@@ -128,6 +129,51 @@ func TestConfigOrderFenceAndStatus(t *testing.T) {
 	}
 	if len(status.Backends) != 2 || status.Backends[0].State != "fenced" || status.Backends[0].Count != 1 || status.Backends[0].LastProbe.IsZero() {
 		t.Fatal(body)
+	}
+}
+
+func TestNewerPeerCutsOlderAndRejectsStaleReadiness(t *testing.T) {
+	gone := make(chan struct{})
+	a := site(t, "a", "serving", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, "data: old")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(gone)
+	})
+	a.incarnation.Store(10)
+	b := site(t, "b", "serving", nil)
+	b.incarnation.Store(12)
+	f, frontend := frontend(t, a, b)
+	sample(t, f, 0)
+	resp, err := frontend.Client().Get(frontend.URL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	if line, errRead := stream.ReadString('\n'); errRead != nil || line != "data: old\n" {
+		t.Fatalf("%q: %v", line, errRead)
+	}
+
+	sample(t, f, 1)
+	select {
+	case <-gone:
+	case <-time.After(time.Second):
+		t.Fatal("newer incarnation did not cut the older stream")
+	}
+	if _, errRead := stream.ReadByte(); errRead == nil {
+		t.Fatal("older stream survived the newer peer")
+	}
+	sample(t, f, 0) // Delayed serving response for incarnation 10.
+	if code, body := get(t, frontend, "/new"); code != 200 || body != "b" {
+		t.Fatalf("stale sample overrode newer peer: %d %q", code, body)
+	}
+	b.state.Store("fenced")
+	sample(t, f, 1)
+	sample(t, f, 0)
+	if state := probeState(f); state != "down" {
+		t.Fatalf("older serving sample restored eligibility after the newer peer fenced: %s", state)
 	}
 }
 
@@ -256,8 +302,46 @@ func TestNeverReplayOtherResponsesOrConnectionErrors(t *testing.T) {
 			f.mu.Lock()
 			state := f.backends[0].state
 			f.mu.Unlock()
-			if (state == "down") != tc.wantDown {
+			if (state == "suspect") != tc.wantDown {
 				t.Fatal(state)
+			}
+		})
+	}
+}
+
+func TestDialFailureReholdsUndispatchedBody(t *testing.T) {
+	for _, size := range []int64{12, maxReplayBody + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			a := site(t, "a", "serving", nil)
+			refusing, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = refusing.Close() })
+			a.cfg.BaseURL = "http://" + refusing.Addr().String()
+			b := site(t, "b", "serving", func(w http.ResponseWriter, r *http.Request) {
+				data, errRead := io.Copy(io.Discard, r.Body)
+				if errRead != nil || data != size {
+					t.Errorf("retry received %d bytes, want %d: %v", data, size, errRead)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			f, s := frontend(t, a, b)
+			sample(t, f, 0)
+			sample(t, f, 1)
+			_ = refusing.Close()
+			req, err := http.NewRequest(http.MethodPost, s.URL+"/v1", io.LimitReader(zeros{}, size))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = size
+			resp, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent || b.calls.Load() != 1 || probeState(f) != "suspect" {
+				t.Fatalf("dial failure returned %d, peer calls %d, first state %s", resp.StatusCode, b.calls.Load(), probeState(f))
 			}
 		})
 	}
@@ -497,7 +581,7 @@ func TestTaggedRefusalReholdsAndPreservesOtherSessionsUntilFence(t *testing.T) {
 	}
 }
 
-func TestTLSConnectionErrorMarksDownWithoutReplay(t *testing.T) {
+func TestTLSConnectionErrorSuspendsWithoutReplay(t *testing.T) {
 	a := site(t, "a", "serving", nil)
 	b := site(t, "b", "serving", nil)
 	untrusted := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") }))
@@ -509,7 +593,7 @@ func TestTLSConnectionErrorMarksDownWithoutReplay(t *testing.T) {
 	if code, _ := get(t, s, "/v1/models"); code != 502 {
 		t.Fatal(code)
 	}
-	if state := probeState(f); state != "down" || b.calls.Load() != 0 {
+	if state := probeState(f); state != "suspect" || b.calls.Load() != 0 {
 		t.Fatal(state, b.calls.Load())
 	}
 }

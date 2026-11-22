@@ -13,13 +13,15 @@ import (
 )
 
 type backend struct {
-	name        string
-	base        *url.URL
-	readyURL    string
-	state       string
-	incarnation int64
-	lastProbe   time.Time
-	markDowns   int64
+	name         string
+	base         *url.URL
+	readyURL     string
+	state        string
+	incarnation  int64
+	lastProbe    time.Time
+	markDowns    int64
+	failedProbes int
+	firstFailure time.Time
 	// Reject a readiness result begun before a data-plane failure or refusal.
 	generation  uint64
 	probeCancel context.CancelFunc
@@ -44,6 +46,7 @@ type forwarder struct {
 	mu                         sync.Mutex
 	changed                    chan struct{}
 	holdStarted                chan struct{}
+	newestIncarnation          int64
 	holding                    int
 	holdOverflow, bodyOverflow int64
 	reservedBytes              int64
@@ -56,8 +59,14 @@ func newForwarder(cfg config, log *slog.Logger) *forwarder {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	tr := &http.Transport{
-		DialContext: dialer.DialContext, Protocols: protocols,
-		DisableKeepAlives: true, DisableCompression: true,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, &upstreamDialError{err}
+			}
+			return conn, nil
+		},
+		Protocols: protocols, DisableKeepAlives: true, DisableCompression: true,
 	}
 	f := &forwarder{
 		cfg: cfg, log: log, transport: tr,
@@ -93,11 +102,10 @@ func (f *forwarder) probeLoop(ctx context.Context, b *backend) {
 		state, inc := f.probe(probeCtx, b)
 		f.mu.Lock()
 		if gen == b.generation && probeCtx.Err() != context.Canceled && ctx.Err() == nil {
-			b.lastProbe = time.Now().UTC()
 			if probeCtx.Err() == context.DeadlineExceeded {
-				state, inc = "down", 0
+				state, inc = "suspect", 0
 			}
-			f.transitionLocked(b, state, inc, "probe")
+			f.observeProbeLocked(b, state, inc)
 		}
 		cancel()
 		b.probeCancel = nil
@@ -123,7 +131,7 @@ func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 	}
 	resp, errDo := f.probeClient.Do(r)
 	if errDo != nil {
-		return "down", 0
+		return "suspect", 0
 	}
 	defer resp.Body.Close()
 	const maxReadyBody = 4096
@@ -133,7 +141,7 @@ func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 		Incarnation int64
 	}
 	if isConnectionError(errRead) {
-		return "down", 0
+		return "suspect", 0
 	}
 	if errRead != nil || len(data) > maxReadyBody || json.Unmarshal(data, &ready) != nil {
 		return "unknown", 0
@@ -151,10 +159,55 @@ func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 	return "unknown", 0
 }
 
+func (f *forwarder) observeProbeLocked(b *backend, state string, inc int64) {
+	now := time.Now()
+	b.lastProbe = now.UTC()
+	if state == "suspect" || state == "unknown" {
+		if b.failedProbes == 0 {
+			b.firstFailure = now
+		}
+		b.failedProbes++
+		switch {
+		case b.state == "down" || b.state == "fenced":
+			return
+		case b.failedProbes >= 3 && now.Sub(b.firstFailure) >= 3*time.Second:
+			state = "down"
+		}
+		inc = b.incarnation
+	} else {
+		if inc > 0 && inc < b.incarnation {
+			return
+		}
+		if state == "serving" && !f.acceptServingLocked(b, inc) {
+			return
+		}
+		b.failedProbes, b.firstFailure = 0, time.Time{}
+	}
+	f.transitionLocked(b, state, max(inc, b.incarnation), "probe")
+}
+
+func (f *forwarder) acceptServingLocked(b *backend, inc int64) bool {
+	if inc < f.newestIncarnation {
+		if b.incarnation < f.newestIncarnation {
+			f.transitionLocked(b, "down", b.incarnation, "newer_incarnation")
+		}
+		return false
+	}
+	if inc > f.newestIncarnation {
+		f.newestIncarnation = inc
+		for _, peer := range f.backends {
+			if peer != b && peer.incarnation < inc && (peer.state == "serving" || len(peer.sessions) != 0) {
+				f.transitionLocked(peer, "down", peer.incarnation, "newer_incarnation")
+			}
+		}
+	}
+	return true
+}
+
 func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason string) {
-	old := b.state
+	old, oldInc := b.state, b.incarnation
 	b.state, b.incarnation = state, inc
-	if old == state {
+	if old == state && oldInc == inc {
 		return
 	}
 	switch state {
@@ -162,10 +215,10 @@ func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason
 		f.log.Info("mark_up", "backend", b.name, "previous", old, "incarnation", inc)
 	case "draining":
 		f.log.Info("draining", "backend", b.name, "previous", old)
-	case "unknown":
+	case "unknown", "suspect":
 		f.log.Info("unconfirmed_readiness", "backend", b.name, "previous", old)
-	default:
-		if old == "serving" || old == "draining" {
+	case "down", "fenced":
+		if old != "down" && old != "fenced" {
 			b.markDowns++
 			f.log.Info("mark_down", "backend", b.name, "state", state, "previous", old, "reason", reason)
 		}
@@ -184,13 +237,11 @@ func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason
 func (f *forwarder) failed(b *backend, s *session, reason string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if s.ctx.Err() != nil {
+	if s.ctx.Err() != nil || s.incarnation != b.incarnation || b.state != "serving" {
 		return
 	}
-	// The triggering request can still return its own error or re-hold.
-	delete(b.sessions, s)
 	b.generation++
-	f.transitionLocked(b, "down", 0, reason)
+	f.transitionLocked(b, "suspect", b.incarnation, reason)
 }
 
 func (f *forwarder) refusedAdmission(b *backend, s *session) {

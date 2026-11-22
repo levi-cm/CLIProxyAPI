@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,42 @@ func TestAgentHandover(t *testing.T) {
 			t.Fatalf("invalid authority: %s %d, %s %d, etcd %d %v", lrole, linc, rrole, rinc, inc, err)
 		}
 	})
+	t.Run("RetireFencesBeforeRevokeAndPeerAcquires", func(t *testing.T) {
+		a := launch(t, "a", endpoint, false)
+		a.started.Store(true)
+		old := waitWriter(t, a)
+		b := launch(t, "b", endpoint, false)
+		b.started.Store(true)
+		if response := a.request("POST", "/v1/retire", "wrong", ""); response.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthorized retirement returned %d", response.Code)
+		}
+		// Check etcd before the fixture acknowledges the proxy fence.
+		observed := make(chan int64, 1)
+		a.onFence.Store(&fenceCallback{func() {
+			inc, _ := a.agent.Revalidate(t.Context())
+			observed <- inc
+		}})
+		if response := a.request("POST", "/v1/retire", fixtureToken, ""); response.Code != http.StatusNoContent {
+			t.Fatalf("retire returned %d %s", response.Code, response.Body)
+		}
+		select {
+		case inc := <-observed:
+			if inc != old || a.fences.Load() == 0 {
+				t.Fatalf("proxy fenced with etcd incarnation %d, want %d", inc, old)
+			}
+		default:
+			t.Fatal("proxy never received fence_now")
+		}
+		if got := waitWriter(t, b); got <= old {
+			t.Fatalf("peer acquired old incarnation %d", got)
+		}
+		if response := a.request("POST", "/v1/retire", fixtureToken, ""); response.Code != http.StatusNoContent || a.peerFences.Load() != 1 {
+			t.Fatalf("retry returned %d, fence count %d", response.Code, a.peerFences.Load())
+		}
+		if got := a.agent.Status(); !slices.Contains(got.EligibilityReasons, "retired") || got.Role != "fenced" {
+			t.Fatalf("agent remained eligible after retire: %+v", got)
+		}
+	})
 	t.Run("Commit", func(t *testing.T) {
 		a := launch(t, "a", endpoint, false)
 		a.started.Store(true)
@@ -86,7 +123,7 @@ func TestAgentHandover(t *testing.T) {
 		result := a.finished(t, id)
 		if result.Outcome != "acquired" || result.Incarnation <= old || result.ClosedAt == nil ||
 			result.DrainedAt == nil || result.CommittedAt == nil || a.fences.Load() == 0 ||
-			a.peerFences.Load() == 0 || a.reopens.Load() != 0 {
+			!a.fencedDrain.Load() || a.peerFences.Load() != 0 || a.reopens.Load() != 0 {
 			t.Fatalf("unexpected transfer result: %+v", result)
 		}
 		if got := waitWriter(t, b); got != result.Incarnation {
@@ -109,13 +146,36 @@ func TestAgentHandover(t *testing.T) {
 			t.Fatalf("cancelled attempt changed source incarnation: %d -> %d", old, got)
 		}
 	})
+	t.Run("FreezeMustBeAcknowledged", func(t *testing.T) {
+		a := launch(t, "a", endpoint, false)
+		a.rejectFreeze.Store(true)
+		a.started.Store(true)
+		old := waitWriter(t, a)
+		result := a.finished(t, a.startHandover(t))
+		if result.Outcome != "cancelled" || result.Error != "freeze_reads_failed" || a.fencedDrain.Load() {
+			t.Fatalf("unexpected unacknowledged freeze result: %+v", result)
+		}
+		if got := waitWriter(t, a); got != old {
+			t.Fatalf("failed freeze changed source incarnation: %d -> %d", old, got)
+		}
+	})
 	t.Run("CancelCommittedAndReacquire", func(t *testing.T) {
 		a := launch(t, "a", endpoint, false)
 		a.started.Store(true)
 		old := waitWriter(t, a)
-		result := a.finished(t, a.startHandover(t))
+		id := a.startHandover(t)
+		await(t, func() bool {
+			result := a.result(t, id)
+			frame := a.lastAuthority.Load()
+			return result.CommittedAt != nil && frame != nil && frame.Incarnation == 0
+		})
+		frame := a.lastAuthority.Load()
+		if frame.Admission != "closed" || !frame.FreezeReads || frame.HandoverAttempt != id {
+			t.Fatalf("unresolved transfer lost its frame state: %+v", frame)
+		}
+		result := a.finished(t, id)
 		if result.Outcome != "cancelled" || result.Error != "target_timeout" || result.CommittedAt == nil ||
-			a.reopens.Load() != 0 || a.peerFences.Load() != 1 {
+			a.reopens.Load() != 0 || !a.fencedDrain.Load() || a.peerFences.Load() != 0 {
 			t.Fatalf("unexpected committed cancellation: %+v", result)
 		}
 		if elapsed := result.FinishedAt.Sub(*result.CommittedAt); elapsed < 1500*time.Millisecond {
@@ -127,13 +187,19 @@ func TestAgentHandover(t *testing.T) {
 	})
 }
 
+type fenceCallback struct{ run func() }
+
 type fixture struct {
-	agent      *authority.Agent
-	handler    http.Handler
-	started    atomic.Bool
-	reopens    atomic.Int32
-	fences     atomic.Int32
-	peerFences atomic.Int32
+	agent         *authority.Agent
+	handler       http.Handler
+	started       atomic.Bool
+	reopens       atomic.Int32
+	fences        atomic.Int32
+	peerFences    atomic.Int32
+	onFence       atomic.Pointer[fenceCallback]
+	lastAuthority atomic.Pointer[ipc.Authority]
+	rejectFreeze  atomic.Bool
+	fencedDrain   atomic.Bool
 }
 
 func launch(t *testing.T, node, endpoint string, frozenBusy bool) *fixture {
@@ -219,31 +285,45 @@ func (f *fixture) fakeProxy(conn net.Conn, frozenBusy bool) {
 	}
 	frozen := false
 	for {
-		var request struct{ Type, ID, Op string }
+		var request struct {
+			Type, ID, Op string
+			ipc.Authority
+		}
 		if err := dec.Decode(&request); err != nil {
 			return
 		}
 		switch request.Type {
+		case "authority":
+			f.lastAuthority.Store(&request.Authority)
 		case "command":
+			ok := true
 			switch request.Op {
 			case "freeze_reads":
-				frozen = true
+				ok = !f.rejectFreeze.Load()
+				frozen = ok
 			case "fence_now":
 				f.peerFences.Add(1)
+				if callback := f.onFence.Load(); callback != nil {
+					callback.run()
+				}
 			case "reopen":
 				f.reopens.Add(1)
 				frozen = false
 			}
-			if err := enc.Encode(map[string]any{"type": "command_result", "id": request.ID, "ok": true}); err != nil {
+			if err := enc.Encode(map[string]any{"type": "command_result", "id": request.ID, "ok": ok}); err != nil {
 				return
 			}
 		case "query":
-			admitted := 0
-			if frozen && frozenBusy {
-				admitted = 1
+			upgraded := 1
+			if frozen {
+				frame := f.lastAuthority.Load()
+				f.fencedDrain.Store(frame != nil && frame.Role == "fenced" && frame.Admission == "closed" && frame.FreezeReads)
+				if !frozenBusy {
+					upgraded = 0
+				}
 			}
 			if err := enc.Encode(map[string]any{
-				"type": "drain", "id": request.ID, "admitted": admitted, "dispatched": 0, "background_inflight": 0,
+				"type": "drain", "id": request.ID, "admitted": 0, "dispatched": 0, "background_inflight": 0, "upgraded": upgraded,
 			}); err != nil {
 				return
 			}
@@ -273,14 +353,21 @@ func (f *fixture) startHandover(t *testing.T) string {
 	return result.ID
 }
 
+func (f *fixture) result(t *testing.T, id string) handover.Result {
+	t.Helper()
+	response := f.request("GET", "/v1/handover/"+id, fixtureToken, "")
+	var result handover.Result
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+		t.Fatalf("attempt status = %d %s", response.Code, response.Body)
+	}
+	return result
+}
+
 func (f *fixture) finished(t *testing.T, id string) handover.Result {
 	t.Helper()
 	var result handover.Result
 	await(t, func() bool {
-		response := f.request("GET", "/v1/handover/"+id, fixtureToken, "")
-		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
-			t.Fatalf("attempt status = %d %s, %v", response.Code, response.Body, err)
-		}
+		result = f.result(t, id)
 		return result.FinishedAt != nil
 	})
 	return result

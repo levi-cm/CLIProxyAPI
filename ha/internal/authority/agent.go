@@ -3,10 +3,8 @@ package authority
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net/http"
-	"os"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -38,6 +36,7 @@ type Agent struct {
 
 	mu          sync.Mutex
 	stopped     bool
+	retired     bool
 	role        string
 	holder      string
 	lease       clientv3.LeaseID
@@ -46,26 +45,31 @@ type Agent struct {
 	generation  uint64
 	deadline    int64
 	lastSend    int64
+	renewFailed bool
 	attempt     string
 	paused      bool
 	fencing     int
 	frozen      bool
 
-	probedPeer   uint64
-	live         bool
-	started      bool
-	gone         bool
-	failedSince  int64
-	healthySince int64
-	cooldown     bool
+	probedPeer        uint64
+	live              bool
+	started           bool
+	failedSince       int64
+	disconnectedSince int64
+	healthySince      int64
+	cooldown          bool
 
-	lastFrame     ipc.Authority
-	lastPublished int64
-	lastPeer      uint64
-	writerPeer    uint64
-	remoteReason  string
-	transitions   []Transition
-	latencies     []float64
+	lastFrame      ipc.Authority
+	lastPublished  int64
+	lastPeer       uint64
+	publishedPID   int
+	publishedUntil int64
+
+	stopMu       sync.Mutex
+	withdrawal   withdrawal
+	remoteReason string
+	transitions  []Transition
+	latencies    []float64
 }
 
 type Transition struct {
@@ -195,10 +199,13 @@ func (a *Agent) expireLocked(now int64) bool {
 }
 
 func (a *Agent) transitionLocked(role, reason string) {
-	if a.role == role && a.transitions[len(a.transitions)-1].Incarnation == a.incarnation {
+	previous := a.transitions[len(a.transitions)-1]
+	if previous.Role == role && previous.Incarnation == a.incarnation && previous.Reason == reason {
 		return
 	}
 	a.role = role
+	slog.Info("authority_transition", "node", a.cfg.Node, "role", role, "incarnation", a.incarnation,
+		"previous_role", previous.Role, "previous_incarnation", previous.Incarnation, "reason", reason)
 	if len(a.transitions) >= 16 {
 		a.transitions = a.transitions[1:]
 	}
@@ -219,6 +226,9 @@ func (a *Agent) publishLocked() {
 	}
 	if role == "writer" {
 		if !a.liveLocked() {
+			// Remember the drain state for a new session without extending
+			// the grant on any unverified peer.
+			a.proxy.Publish(value, 0)
 			return
 		}
 		if a.attempt == "" {
@@ -226,13 +236,16 @@ func (a *Agent) publishLocked() {
 		}
 	}
 	peer := a.proxy.Peer()
+	// A connected standby also needs fresh frames for the proxy's /ready-k8s.
+	heartbeat := role == "writer" || role == "standby"
 	if value == a.lastFrame && peer.ID == a.lastPeer &&
-		(role != "writer" || now-a.lastPublished < int64(streamPeriod-checkInterval)) {
+		(!heartbeat || now-a.lastPublished < int64(streamPeriod-checkInterval)) {
 		return
 	}
 	a.proxy.Publish(value, a.probedPeer)
-	if role == "writer" {
-		a.writerPeer = a.probedPeer
+	if role == "writer" && peer.Connected && peer.ID == a.probedPeer {
+		a.publishedPID = peer.PID
+		a.publishedUntil = deadline
 	}
 	a.lastFrame, a.lastPeer, a.lastPublished = value, peer.ID, now
 }
@@ -264,8 +277,13 @@ func (a *Agent) Revalidate(ctx context.Context) (int64, error) {
 
 func (a *Agent) eligibilityLocked(now int64) []string {
 	reasons := []string{}
-	if a.stopped {
+	if a.retired {
+		reasons = append(reasons, "retired")
+	} else if a.stopped {
 		reasons = append(reasons, "stopping")
+	}
+	if a.attempt != "" {
+		reasons = append(reasons, "handover_in_progress")
 	}
 	if now <= 0 {
 		reasons = append(reasons, "boottime_unavailable")
@@ -332,6 +350,14 @@ func (a *Agent) renewLease(ctx context.Context) {
 	}
 	result := a.store.renew(ctx, lease, a.clock)
 	if result.err != nil {
+		if ctx.Err() == nil {
+			a.mu.Lock()
+			if !a.stopped && a.lease == lease && inc != 0 && inc == a.incarnation && !a.renewFailed {
+				a.renewFailed = true
+				slog.Warn("authority_renew_lost", "node", a.cfg.Node, "incarnation", inc, "error", result.err)
+			}
+			a.mu.Unlock()
+		}
 		if errors.Is(result.err, rpctypes.ErrLeaseNotFound) {
 			a.loseLease(lease)
 		}
@@ -340,6 +366,7 @@ func (a *Agent) renewLease(ctx context.Context) {
 
 	a.mu.Lock()
 	if a.lease == lease {
+		a.renewFailed = false
 		if len(a.latencies) >= 16 {
 			a.latencies = a.latencies[1:]
 		}
@@ -401,8 +428,9 @@ func (a *Agent) loseLease(lease clientv3.LeaseID) {
 }
 
 func (a *Agent) clearEpochLocked(reason string) {
-	a.incarnation, a.deadline, a.lastSend, a.writerPeer = 0, 0, 0, 0
-	a.attempt, a.paused, a.frozen = "", false, false
+	a.incarnation, a.deadline, a.lastSend, a.publishedUntil = 0, 0, 0, 0
+	a.publishedPID = 0
+	a.paused, a.renewFailed = false, false
 	a.generation++
 	a.transitionLocked("fenced", reason)
 	a.publishLocked()
@@ -431,8 +459,7 @@ func (a *Agent) sampleProxy(ctx context.Context) {
 		startup <- ok
 	}()
 	responsive, refused := a.probe(ctx, a.cfg.Proxy.LivezURL)
-	_, err := os.Stat("/proc/" + strconv.Itoa(peer.PID))
-	missing := peer.PID > 0 && errors.Is(err, os.ErrNotExist)
+	missing := proxyPIDGone(peer.PID)
 	started := false
 	if responsive {
 		started = <-startup
@@ -447,11 +474,20 @@ func (a *Agent) sampleProxy(ctx context.Context) {
 func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live, started, gone bool) {
 	now := a.clock.Now()
 	a.mu.Lock()
+	if a.stopped || peer != a.proxy.Peer() {
+		a.mu.Unlock()
+		return
+	}
 	changed := a.live != live || a.started != started || a.probedPeer != peer.ID
+	if peer.Connected || a.incarnation == 0 {
+		a.disconnectedSince = 0
+	} else if a.disconnectedSince == 0 || a.probedPeer != peer.ID {
+		a.disconnectedSince = now
+	}
 	if a.probedPeer != peer.ID {
 		a.healthySince = 0
 	}
-	a.probedPeer, a.live, a.started, a.gone = peer.ID, live, started, gone
+	a.probedPeer, a.live, a.started = peer.ID, live, started
 	if responsive {
 		a.failedSince = 0
 	} else if a.failedSince == 0 {
@@ -468,15 +504,20 @@ func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live,
 	} else {
 		a.healthySince = 0
 	}
-	hung := !responsive && a.failedSince > 0 && now-a.failedSince >= int64(a.cfg.Proxy.HangThreshold)
+	threshold := int64(a.cfg.Proxy.HangThreshold)
+	hung := !responsive && a.failedSince > 0 && now-a.failedSince >= threshold
+	ipcHung := a.disconnectedSince > 0 && now-a.disconnectedSince >= threshold
 	var revoke clientv3.LeaseID
-	if a.incarnation != 0 && (gone || hung) {
+	if a.incarnation != 0 && (gone || hung || ipcHung) {
 		revoke = a.lease
 		a.lease, a.pending = 0, nil
 		reason := "proxy_gone"
 		if !gone {
 			a.cooldown = true
 			reason = "proxy_hung"
+			if ipcHung && !hung {
+				reason = "proxy_ipc_hung"
+			}
 		}
 		a.clearEpochLocked(reason)
 		a.fenceLocked()
@@ -603,24 +644,4 @@ func (a *Agent) finishAcquire(lease clientv3.LeaseID, rev int64) {
 	a.publishLocked()
 	a.mu.Unlock()
 	signal(a.renewWake)
-}
-
-// Shutdown withdraws authority and confirms that the proxy fenced before invoking an early revoke.
-func (a *Agent) Shutdown(ctx context.Context) error {
-	a.mu.Lock()
-	a.stopped = true
-	lease, writerPeer, gone := a.lease, a.writerPeer, a.gone
-	a.lease, a.pending = 0, nil
-	a.clearEpochLocked("shutdown")
-	a.fenceLocked()
-	a.mu.Unlock()
-	if lease == 0 {
-		return nil
-	}
-	if writerPeer != 0 && !gone {
-		if err := a.proxy.Command(ctx, writerPeer, "fence_now"); err != nil {
-			return fmt.Errorf("proxy fence unconfirmed; private lease will expire: %w", err)
-		}
-	}
-	return a.store.revoke(ctx, lease)
 }
