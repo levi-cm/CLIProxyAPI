@@ -188,7 +188,9 @@ def recreate_crashed_pod(pod):
         raise RuntimeError("Cannot recycle the crashed A pod without a confirmed B writer")
     # Between independent crash trials, clear kubelet's cumulative crash
     # restart backoff. Measure and verify failover before touching the pod.
-    run(KUBECTL + ["delete", "pod", pod, "--ignore-not-found", "--wait=false"])
+    # The old pod can briefly restart its proxy before termination completes.
+    # Its host-network listeners must be gone before attempting handback.
+    run(KUBECTL + ["delete", "pod", pod, "--ignore-not-found", "--wait=true", "--timeout=40s"], timeout=45)
 
 
 def restore_a():
@@ -429,6 +431,7 @@ def trial(fault, folder):
                         undo()
                     if crashed_pod and "first_success_ns" in result:
                         recreate_crashed_pod(crashed_pod)
+                if prepared:
                     restore_a()
                 result["clean"] = prepared
             except (Exception, KeyboardInterrupt) as error:
