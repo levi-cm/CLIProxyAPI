@@ -140,6 +140,8 @@ type Client struct {
 	cmdFreezeReads     bool
 	backgroundPaused   bool
 	wasWriter          bool
+	terminating        bool
+	runCtx             context.Context
 	modeMismatchLogged bool
 	timer              Timer
 	timerDeadline      int64
@@ -253,6 +255,8 @@ func (c *Client) ReadyState() (string, int64) {
 	incarnation := c.auth.Incarnation
 	state := StateFenced
 	switch {
+	case c.terminatingLocked():
+		state = StateFenced
 	case !c.started.Load():
 		state = StateStarting
 	case c.mode == ModeObserve:
@@ -292,6 +296,12 @@ func (c *Client) refreshGrant() (RefreshGrant, bool) {
 
 func (c *Client) refreshRefusal() error {
 	if c != nil && c.Observe() {
+		c.mu.Lock()
+		terminating := c.terminatingLocked()
+		c.mu.Unlock()
+		if terminating {
+			return ErrNotWriter
+		}
 		c.ObserveLog("ha observe: would refuse credential refresh")
 		return nil
 	}
@@ -385,7 +395,7 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 	case !c.admissionOpenLocked():
 		refusal = ErrAdmissionClosed
 	}
-	if refusal != nil && c.mode == ModeEnforce {
+	if refusal != nil && (c.mode == ModeEnforce || c.terminatingLocked()) {
 		c.mu.Unlock()
 		return nil, refusal
 	}
@@ -418,7 +428,7 @@ func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 	}
 	tracked := &hijackedConn{Conn: conn, admission: a}
 	c.conns[a.id] = tracked
-	if a.done || (c.mode == ModeEnforce && (a.fenced || c.cmdFreezeReads || c.auth.FreezeReads)) {
+	if a.done || c.terminatingLocked() || (c.mode == ModeEnforce && (a.fenced || c.cmdFreezeReads || c.auth.FreezeReads)) {
 		a.cancel()
 		if errClose := tracked.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
 			log.WithError(errClose).Warn("ha: close refused upgrade")
@@ -471,7 +481,11 @@ func (a *Admission) Done() {
 }
 
 func (c *Client) writerLocked(now int64) bool {
-	return now > 0 && c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
+	return !c.terminatingLocked() && now > 0 && c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
+}
+
+func (c *Client) terminatingLocked() bool {
+	return c.terminating || (c.runCtx != nil && c.runCtx.Err() != nil)
 }
 
 func (c *Client) admissionOpenLocked() bool {
@@ -534,7 +548,7 @@ func (c *Client) onDeadline(deadline int64) {
 }
 
 // fenceLocked cancels admitted work and closes hijacked connections. In observe mode it only logs.
-func (c *Client) fenceLocked(reason string) {
+func (c *Client) fenceLocked(reason string) error {
 	entry := log.WithFields(log.Fields{
 		"component":   "ha",
 		"reason":      reason,
@@ -542,9 +556,9 @@ func (c *Client) fenceLocked(reason string) {
 		"admitted":    len(c.requests),
 		"hijacked":    len(c.conns),
 	})
-	if c.mode == ModeObserve {
+	if c.mode == ModeObserve && !c.terminatingLocked() {
 		entry.Warn("ha observe: writer authority lost; would cancel admitted requests")
-		return
+		return nil
 	}
 	entry.Warn("ha: writer authority lost; fencing admitted requests")
 	c.fences.Add(1)
@@ -554,13 +568,15 @@ func (c *Client) fenceLocked(reason string) {
 	}
 	if errClose := c.closeUpgradesLocked(); errClose != nil {
 		log.WithError(errClose).Warn("ha: fence hijacked connections")
+		return errClose
 	}
+	return nil
 }
 
 // Gate H owns the raw connection, not the WebSocket writer. Injecting a 1012
 // frame here could interleave with a data frame or precede the handshake.
 func (c *Client) closeUpgradesLocked() error {
-	if c.mode == ModeObserve {
+	if c.mode == ModeObserve && !c.terminatingLocked() {
 		return nil
 	}
 	for _, conn := range c.conns {
@@ -576,19 +592,25 @@ func (c *Client) closeUpgradesLocked() error {
 }
 
 // fenceNow drops writer status immediately and fences admitted work.
-func (c *Client) fenceNow(reason string) {
+func (c *Client) fenceNow(reason string, terminating bool) error {
 	c.mu.Lock()
+	c.terminating = c.terminating || terminating
 	c.auth.Role = RoleFenced
 	c.auth.ValidUntilBoottimeNs = 0
 	c.wasWriter = false
-	c.fenceLocked(reason)
+	errFence := c.fenceLocked(reason)
 	c.armTimerLocked(false, 0)
 	c.mu.Unlock()
+	return errFence
 }
 
 // ApplyAuthority installs an authority message (normally received from the agent).
 func (c *Client) ApplyAuthority(msg Authority) {
 	c.mu.Lock()
+	if c.terminatingLocked() {
+		c.mu.Unlock()
+		return
+	}
 	if !c.sessionFresh && msg.Seq < c.auth.Seq {
 		current := c.auth.Seq
 		c.mu.Unlock()
@@ -631,8 +653,7 @@ var ErrUnknownOp = errors.New("unknown_op")
 func (c *Client) ApplyCommand(op string) error {
 	switch op {
 	case "fence_now":
-		c.fenceNow("fence_now")
-		return nil
+		return c.fenceNow("fence_now", false)
 	case "close_admission":
 		c.setFlag(func() { c.cmdAdmissionClosed = true })
 	case "freeze_reads":

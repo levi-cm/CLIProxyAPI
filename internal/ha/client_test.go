@@ -593,3 +593,49 @@ func TestReconnectUsesFrameOverrides(t *testing.T) {
 		t.Fatal("new session ignored handover in first frame")
 	}
 }
+
+func TestTerminationLatch(t *testing.T) {
+	for _, trigger := range []string{"retire", "SIGTERM"} {
+		for _, mode := range []ha.Mode{ha.ModeEnforce, ha.ModeObserve} {
+			t.Run(trigger+"/"+string(mode), func(t *testing.T) {
+				h := startHarness(t, mode)
+				h.client.MarkStarted()
+				h.becomeWriter(1, 3, time.Hour)
+				if trigger == "retire" {
+					h.agent.Send(map[string]any{"type": "command", "id": "r", "op": "fence_now", "reason": "retire"})
+					if ack := h.agent.Read(); ack["id"] != "r" || ack["ok"] != true {
+						t.Fatalf("retire = %v", ack)
+					}
+					h.agent.CloseConn()
+					h.agent.Accept()
+					h.becomeWriter(1, 4, time.Hour)
+				} else {
+					h.stop()
+					h.client.ApplyAuthority(hatest.WriterAuthority(h.clock, 2, 4, time.Hour))
+				}
+				h.client.ApplyCommand("reopen")
+				if state, _ := h.client.ReadyState(); state != ha.StateFenced || h.client.Writer() || h.client.AdmissionOpen() {
+					t.Fatalf("terminating client regained %s", state)
+				}
+				if a, err := h.client.Admit(context.Background()); !errors.Is(err, ha.ErrNotWriter) {
+					if a != nil {
+						a.Done()
+					}
+					t.Fatalf("terminating admission: %v", err)
+				}
+				if err := h.client.RefreshGate(); !errors.Is(err, ha.ErrNotWriter) {
+					t.Fatalf("terminating refresh: %v", err)
+				}
+			})
+		}
+	}
+	t.Run("ordinary handover", func(t *testing.T) {
+		h := startHarness(t, ha.ModeEnforce)
+		h.becomeWriter(1, 3, time.Hour)
+		h.agent.Command("fence_now")
+		h.becomeWriter(2, 4, time.Hour)
+		if !h.client.Writer() {
+			t.Fatal("handover fence permanently retired this proxy")
+		}
+	})
+}

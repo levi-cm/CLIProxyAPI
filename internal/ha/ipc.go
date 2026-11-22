@@ -25,11 +25,12 @@ const maxMessageBytes = 1 << 20
 
 // inbound is any message the agent sends; unknown fields are ignored.
 type inbound struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	Op    string `json:"op"`
-	What  string `json:"what"`
-	Error string `json:"error"`
+	Type   string `json:"type"`
+	ID     string `json:"id"`
+	Op     string `json:"op"`
+	Reason string `json:"reason"`
+	What   string `json:"what"`
+	Error  string `json:"error"`
 	Authority
 }
 
@@ -67,6 +68,9 @@ type errorMsg struct {
 // valid_until unless a reconnected agent extends it. When ctx ends the client
 // fences, because the process is shutting down.
 func (c *Client) Run(ctx context.Context) {
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
 	backoff := reconnectMin
 	dialer := net.Dialer{}
 	failures := 0
@@ -91,7 +95,7 @@ func (c *Client) Run(ctx context.Context) {
 			backoff = reconnectMax
 		}
 	}
-	c.fenceNow("shutdown")
+	c.fenceNow("shutdown", true)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -166,7 +170,13 @@ func (c *Client) handle(msg inbound) error {
 		return nil
 	case "command":
 		result := commandResultMsg{Type: "command_result", ID: msg.ID, OK: true}
-		if errCommand := c.ApplyCommand(msg.Op); errCommand != nil {
+		var errCommand error
+		if msg.Op == "fence_now" && msg.Reason == "retire" {
+			errCommand = c.fenceNow("retire", true)
+		} else {
+			errCommand = c.ApplyCommand(msg.Op)
+		}
+		if errCommand != nil {
 			result.OK = false
 			result.Error = errCommand.Error()
 		}
