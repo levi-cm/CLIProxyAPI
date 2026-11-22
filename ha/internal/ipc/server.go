@@ -320,8 +320,8 @@ func (s *Server) writePeer(p *session) {
 	}
 }
 
-func (s *Server) call(ctx context.Context, peerID uint64, request map[string]string, responseType string) (response, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+func (s *Server) call(ctx context.Context, peerID uint64, request map[string]string, responseType string, timeout time.Duration) (response, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	s.mu.Lock()
 	p := s.active
@@ -363,7 +363,11 @@ func (s *Server) call(ctx context.Context, peerID uint64, request map[string]str
 }
 
 func (s *Server) Command(ctx context.Context, peerID uint64, op string) error {
-	response, err := s.call(ctx, peerID, map[string]string{"type": "command", "op": op}, "command_result")
+	timeout := s.timeout
+	if op == "fence_now" {
+		timeout = time.Second
+	}
+	response, err := s.call(ctx, peerID, map[string]string{"type": "command", "op": op}, "command_result", timeout)
 	if err != nil {
 		return fmt.Errorf("send proxy command %s: %w", op, err)
 	}
@@ -374,7 +378,7 @@ func (s *Server) Command(ctx context.Context, peerID uint64, op string) error {
 }
 
 func (s *Server) Drain(ctx context.Context, peerID uint64) (Drain, error) {
-	response, err := s.call(ctx, peerID, map[string]string{"type": "query", "what": "drain"}, "drain")
+	response, err := s.call(ctx, peerID, map[string]string{"type": "query", "what": "drain"}, "drain", s.timeout)
 	if err != nil {
 		return Drain{}, fmt.Errorf("query proxy drain: %w", err)
 	}

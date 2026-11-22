@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -93,4 +94,31 @@ func TestDrainRequiresUpgradeCount(t *testing.T) {
 	if _, err := decodeResponse("drain", wire); err == nil {
 		t.Fatal("legacy drain reply was treated as proof that upgraded sockets are closed")
 	}
+}
+
+func TestFenceNowAllowsOneSecondForAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &session{
+			done: make(chan struct{}), send: make(chan outgoing),
+			pending: make(map[string]chan response),
+		}
+		s := &Server{active: p, peer: Peer{ID: 1, Connected: true}, timeout: 400 * time.Millisecond}
+		done := make(chan error, 1)
+		go func() { done <- s.Command(t.Context(), 1, "fence_now") }()
+		request := <-p.send
+		// synctest advances the clock after the command has been queued.
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		id := request.value.(map[string]string)["id"]
+		p.mu.Lock()
+		waiter := p.pending[id]
+		p.mu.Unlock()
+		if waiter == nil {
+			t.Fatal("fence_now stopped waiting before the retirement acknowledgement deadline")
+		}
+		waiter <- response{kind: "command_result", ok: true}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

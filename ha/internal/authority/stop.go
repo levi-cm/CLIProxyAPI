@@ -69,10 +69,7 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 	if first && retire && w.deadline > 0 {
 		peer := a.proxy.Peer()
 		if peer.Connected && peer.PID == w.pid {
-			ack, cancel := context.WithTimeout(ctx, time.Second)
-			errFence := a.proxy.Command(ack, peer.ID, "fence_now")
-			cancel()
-			if errFence == nil {
+			if errFence := a.proxy.Command(ctx, peer.ID, "fence_now"); errFence == nil {
 				w.deadline = 0
 			}
 		}
