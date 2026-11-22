@@ -8,9 +8,15 @@ import socket
 import struct
 
 
+class UpgradeError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(f"WebSocket upgrade returned HTTP {status}")
+        self.status = status
+
+
 class WebSocket:
     def __init__(self, host, port, path, key):
-        self.socket = socket.create_connection((host, port), timeout=8)
+        self.socket = socket.create_connection((host, port), timeout=12)
         self.reader = self.socket.makefile("rb")
         nonce = base64.b64encode(os.urandom(16)).decode()
         try:
@@ -24,8 +30,11 @@ class WebSocket:
             accept = base64.b64encode(sha1(
                 (nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
             ).digest()).decode()
-            if status[1:2] != [b"101"] or headers.get("Sec-WebSocket-Accept") != accept:
-                raise RuntimeError(f"WebSocket upgrade returned HTTP {status[1:2]}")
+            code = int(status[1]) if len(status) >= 2 and status[1].isdigit() else 0
+            if code != 101:
+                raise UpgradeError(code)
+            if headers.get("Sec-WebSocket-Accept") != accept:
+                raise RuntimeError("WebSocket upgrade returned an invalid accept header")
         except BaseException:
             self.close()
             raise

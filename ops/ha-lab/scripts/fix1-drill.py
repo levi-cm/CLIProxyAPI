@@ -16,7 +16,7 @@ import time
 from urllib.parse import quote
 
 import drill as lab
-from fix1_websocket import WebSocket
+from fix1_websocket import UpgradeError, WebSocket
 from traffic import FORWARDER, boottime_ns, http, load_request, timestamp
 
 DRILLS = {"pod-delete": 5, "websocket-idle": 5, "websocket-active": 1,
@@ -154,7 +154,22 @@ def socket_handover(active, result):
             socket.turn(1)
         except OSError:
             pass
-    with WebSocket("127.0.0.1", 28317, "/v1/responses", KEY) as socket:
+    result["reconnect_statuses"] = []
+
+    def reconnect():
+        try:
+            new_socket = WebSocket("127.0.0.1", 28317, "/v1/responses", KEY)
+        except UpgradeError as err:
+            result["reconnect_statuses"].append(err.status)
+            if err.status in (502, 503):
+                # This client sent only upgrade headers. Connect a fresh
+                # socket without replaying an application turn.
+                return None
+            raise
+        result["reconnect_statuses"].append(101)
+        return new_socket
+
+    with lab.wait_for(reconnect, 12, "a clean WebSocket reconnect") as socket:
         socket.turn(24)
         result["turn_inflight_at_b"] = wait_socket_delta(socket, "b")
         event, payload = complete_socket(socket)
@@ -173,6 +188,18 @@ def relay_retire(result):
         result.update(socket_end=event, socket_end_ns=boottime_ns())
         if code != 204 or event != "plain_close":
             result["errors"].append(f"Retire HTTP {code}, relay ended with {event}")
+
+
+def stall_events(start, end):
+    log = os.environ.get("CLIPROXY_LAB_FORWARDER_LOG")
+    if not log:
+        return []
+    path = Path(log).resolve()
+    if not path.is_relative_to(lab.LAB / "results"):
+        raise RuntimeError("Expected an optional forwarder log under lab results")
+    with path.open() as file:
+        return [event for line in file if (event := lab.decoded(line)).get("backend") == "a" and
+                event.get("msg") == "unconfirmed_readiness" and start <= unix_ns(event["time"]) <= end]
 
 
 def cpu_stall(pod, result):
@@ -232,10 +259,12 @@ def cpu_stall(pod, result):
                           signal_times_unix_ns=[int(line) for line in output.splitlines() if line.isdigit()])
             if process.returncode or len(result["signal_times_unix_ns"]) != 2:
                 raise RuntimeError("Failed to apply and release SIGSTOP")
-            if not any(s.get("state") == "suspect" for s in checks):
+            final = lab.wait_for(forwarder_state, 12, "the forwarder status endpoint after SIGCONT")
+            start, end = result["signal_times_unix_ns"]
+            result["forwarder_unconfirmed_events"] = stall_events(start, end)
+            if not any(s.get("state") == "suspect" for s in checks) and not result["forwarder_unconfirmed_events"]:
                 result["errors"].append("No failed forwarder probe observed during SIGSTOP")
-            final = forwarder_state()
-            if final.get("mark_down_count") != previous["mark_down_count"]:
+            if final["mark_down_count"] != previous["mark_down_count"]:
                 result["errors"].append("Forwarder marked A down during the CPU stall")
 
         result["sse_completed"] = False
@@ -386,7 +415,12 @@ def trial(fault, folder):
                 lab.run(lab.KUBECTL + ["delete", "pod", pod, "--wait=false"])
                 result["fault_ack_ns"] = boottime_ns()
             elif fault.startswith("websocket-"):
-                socket_handover(fault == "websocket-active", result)
+                try:
+                    socket_handover(fault == "websocket-active", result)
+                except (RuntimeError, OSError) as exc:
+                    if "fault_ns" not in result:
+                        raise
+                    result["errors"].append(str(exc))
             elif fault == "relay-fence":
                 relay_retire(result)
             elif fault == "agent-loss":
