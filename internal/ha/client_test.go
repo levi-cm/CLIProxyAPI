@@ -445,3 +445,40 @@ func TestPackageGateHelpers(t *testing.T) {
 		t.Fatalf("RefreshRetryAt(ErrNotWriter) = %v", retry)
 	}
 }
+
+func TestWriterReplacementFencesOutgoingGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		elapsed time.Duration
+		next    int64
+	}{
+		{"late renewal before timer", time.Second, 8},
+		{"new incarnation", 0, 9},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := hatest.NewFakeClock()
+			client := ha.New(ha.Options{Clock: clock})
+			client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 8, time.Second))
+			old, err := client.Admit(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Done()
+			raw, peer := pipeConn(t)
+			old.RegisterHijacked(raw)
+			clock.ElapseBoottime(tc.elapsed)
+			client.ApplyAuthority(hatest.WriterAuthority(clock, 2, tc.next, time.Hour))
+			if old.Context().Err() == nil || !connClosed(peer) {
+				t.Fatal("outgoing work survived replacement")
+			}
+			fresh, err := client.Admit(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fresh.Done()
+			if fresh.Context().Err() != nil || client.FenceCount() != 1 {
+				t.Fatal("replacement grant was fenced")
+			}
+		})
+	}
+}

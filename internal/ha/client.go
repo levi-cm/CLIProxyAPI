@@ -144,7 +144,7 @@ type Client struct {
 	timerDeadline      int64
 	nextID             uint64
 	requests           map[uint64]*Admission
-	conns              map[uint64]net.Conn
+	conns              map[uint64]*hijackedConn
 
 	writeMu sync.Mutex
 	ipcConn net.Conn
@@ -173,7 +173,7 @@ func New(opts Options) *Client {
 		pid:        pid,
 		clock:      clock,
 		requests:   make(map[uint64]*Admission),
-		conns:      make(map[uint64]net.Conn),
+		conns:      make(map[uint64]*hijackedConn),
 	}
 }
 
@@ -210,29 +210,26 @@ func (c *Client) Connected() bool {
 // Writer reports role=="writer" and boottime now < valid_until.
 func (c *Client) Writer() bool {
 	c.mu.Lock()
-	writer, fence := c.evaluateLocked()
+	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
-	fence()
 	return writer
 }
 
 // AdmissionOpen reports whether new requests may be admitted (writer and admission open).
 func (c *Client) AdmissionOpen() bool {
 	c.mu.Lock()
-	writer, fence := c.evaluateLocked()
+	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
 	open := writer && c.admissionOpenLocked()
 	c.mu.Unlock()
-	fence()
 	return open
 }
 
 // MayRefresh reports writer with at least MinRefreshMargin of authority left.
 func (c *Client) MayRefresh() bool {
 	c.mu.Lock()
-	writer, fence := c.evaluateLocked()
+	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
 	ok := writer && c.auth.ValidUntilBoottimeNs-c.clock.NowBoottimeNs() >= int64(MinRefreshMargin)
 	c.mu.Unlock()
-	fence()
 	return ok
 }
 
@@ -253,7 +250,7 @@ func (c *Client) BackgroundPaused() bool {
 // ReadyState returns the /readyz state and incarnation.
 func (c *Client) ReadyState() (string, int64) {
 	c.mu.Lock()
-	writer, fence := c.evaluateLocked()
+	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
 	incarnation := c.auth.Incarnation
 	state := StateFenced
 	switch {
@@ -270,7 +267,6 @@ func (c *Client) ReadyState() (string, int64) {
 		state = StateStandby
 	}
 	c.mu.Unlock()
-	fence()
 	return state, incarnation
 }
 
@@ -341,7 +337,7 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 		parent = context.Background()
 	}
 	c.mu.Lock()
-	writer, fence := c.evaluateLocked()
+	writer := c.evaluateLocked(c.clock.NowBoottimeNs())
 	var refusal error
 	switch {
 	case !writer:
@@ -351,7 +347,6 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 	}
 	if refusal != nil && c.mode == ModeEnforce {
 		c.mu.Unlock()
-		fence()
 		return nil, refusal
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -360,7 +355,6 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 	c.requests[a.id] = a
 	c.admitted.Add(1)
 	c.mu.Unlock()
-	fence()
 	if refusal != nil {
 		c.ObserveLog("ha observe: would refuse request", log.Fields{"reason": refusal.Error()})
 	}
@@ -403,6 +397,11 @@ func (conn *hijackedConn) Close() error {
 	a := conn.admission
 	a.c.mu.Lock()
 	defer a.c.mu.Unlock()
+	return conn.closeLocked()
+}
+
+func (conn *hijackedConn) closeLocked() error {
+	a := conn.admission
 	err := conn.Conn.Close()
 	if a.c.conns[a.id] == conn {
 		delete(a.c.conns, a.id)
@@ -439,14 +438,10 @@ func (c *Client) admissionOpenLocked() bool {
 	return !c.cmdAdmissionClosed && c.auth.Admission != "closed"
 }
 
-func noop() {}
-
-// evaluateLocked recomputes writer status, arms the local deadline timer and,
-// on loss of writer status, returns the fence action to run after unlocking.
-func (c *Client) evaluateLocked() (bool, func()) {
-	now := c.clock.NowBoottimeNs()
+// evaluateLocked recomputes writer status, arms the local deadline timer and fences
+// outgoing work under the admission lock before a replacement can admit.
+func (c *Client) evaluateLocked(now int64) bool {
 	writer := c.writerLocked(now)
-	fence := noop
 	switch {
 	case writer && !c.wasWriter:
 		c.wasWriter = true
@@ -457,10 +452,10 @@ func (c *Client) evaluateLocked() (bool, func()) {
 		if c.auth.Role != RoleWriter {
 			reason = "role " + c.auth.Role
 		}
-		fence = c.fenceLocked(reason)
+		c.fenceLocked(reason)
 	}
 	c.armTimerLocked(writer, now)
-	return writer, fence
+	return writer
 }
 
 // armTimerLocked keeps one timer at valid_until so the proxy fences itself
@@ -489,14 +484,12 @@ func (c *Client) onDeadline() {
 	c.mu.Lock()
 	c.timer = nil
 	c.timerDeadline = 0
-	_, fence := c.evaluateLocked()
+	c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
-	fence()
 }
 
-// fenceLocked collects the cancel funcs and hijacked connections of admitted
-// work. In observe mode it only logs.
-func (c *Client) fenceLocked(reason string) func() {
+// fenceLocked cancels admitted work and closes hijacked connections. In observe mode it only logs.
+func (c *Client) fenceLocked(reason string) {
 	entry := log.WithFields(log.Fields{
 		"component":   "ha",
 		"reason":      reason,
@@ -506,25 +499,17 @@ func (c *Client) fenceLocked(reason string) func() {
 	})
 	if c.mode == ModeObserve {
 		entry.Warn("ha observe: writer authority lost; would cancel admitted requests")
-		return noop
+		return
 	}
 	entry.Warn("ha: writer authority lost; fencing admitted requests")
 	c.fences.Add(1)
-	cancels := make([]context.CancelFunc, 0, len(c.requests))
 	for _, a := range c.requests {
 		a.fenced = true
-		cancels = append(cancels, a.cancel)
+		a.cancel()
 	}
-	conns := make([]net.Conn, 0, len(c.conns))
 	for _, conn := range c.conns {
-		conns = append(conns, conn)
-	}
-	return func() {
-		for _, cancel := range cancels {
-			cancel()
-		}
-		for _, conn := range conns {
-			closeConn(conn)
+		if errClose := conn.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			log.WithError(errClose).Debug("ha: close hijacked connection")
 		}
 	}
 }
@@ -535,19 +520,26 @@ func (c *Client) fenceNow(reason string) {
 	c.auth.Role = RoleFenced
 	c.auth.ValidUntilBoottimeNs = 0
 	c.wasWriter = false
-	fence := c.fenceLocked(reason)
+	c.fenceLocked(reason)
 	c.armTimerLocked(false, 0)
 	c.mu.Unlock()
-	fence()
 }
 
 // ApplyAuthority installs an authority message (normally received from the agent).
 func (c *Client) ApplyAuthority(msg Authority) {
 	c.mu.Lock()
 	if !c.sessionFresh && msg.Seq < c.auth.Seq {
+		current := c.auth.Seq
 		c.mu.Unlock()
-		log.WithFields(log.Fields{"component": "ha", "seq": msg.Seq, "current": c.auth.Seq}).Debug("ha: ignoring stale authority")
+		log.WithFields(log.Fields{"component": "ha", "seq": msg.Seq, "current": current}).Debug("ha: ignoring stale authority")
 		return
+	}
+	// A delayed timer or a coalesced role change must not carry old work
+	// into a renewed or replaced grant.
+	now := c.clock.NowBoottimeNs()
+	if c.wasWriter && (!c.writerLocked(now) || msg.Incarnation != c.auth.Incarnation) {
+		c.fenceLocked("outgoing grant ended")
+		c.wasWriter = false
 	}
 	c.sessionFresh = false
 	if msg.Incarnation != c.auth.Incarnation {
@@ -560,9 +552,8 @@ func (c *Client) ApplyAuthority(msg Authority) {
 		log.WithFields(log.Fields{"component": "ha", "agent_mode": msg.Mode, "proxy_mode": c.mode}).Warn("ha: agent mode differs from CLIPROXY_HA_MODE; proxy mode applies")
 	}
 	c.auth = msg
-	_, fence := c.evaluateLocked()
+	c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
-	fence()
 }
 
 // ErrUnknownOp is returned by ApplyCommand for an unsupported op.

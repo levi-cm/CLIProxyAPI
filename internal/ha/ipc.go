@@ -198,9 +198,8 @@ func (c *Client) onDisconnect(cause error) {
 	c.mu.Lock()
 	c.connected = false
 	deadline := c.auth.ValidUntilBoottimeNs
-	_, fence := c.evaluateLocked()
+	c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
-	fence()
 	entry := log.WithFields(log.Fields{"component": "ha", "valid_until_boottime_ns": deadline})
 	if cause != nil {
 		entry = entry.WithError(cause)
