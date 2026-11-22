@@ -54,7 +54,6 @@ type Agent struct {
 	probedPeer        uint64
 	live              bool
 	started           bool
-	gone              bool
 	failedSince       int64
 	disconnectedSince int64
 	healthySince      int64
@@ -63,7 +62,7 @@ type Agent struct {
 	lastFrame      ipc.Authority
 	lastPublished  int64
 	lastPeer       uint64
-	writerPeer     ipc.Peer
+	publishedPID   int
 	publishedUntil int64
 
 	stopMu       sync.Mutex
@@ -227,6 +226,9 @@ func (a *Agent) publishLocked() {
 	}
 	if role == "writer" {
 		if !a.liveLocked() {
+			// Remember the drain state for a new session without extending
+			// the grant on any unverified peer.
+			a.proxy.Publish(value, 0)
 			return
 		}
 		if a.attempt == "" {
@@ -241,11 +243,9 @@ func (a *Agent) publishLocked() {
 		return
 	}
 	a.proxy.Publish(value, a.probedPeer)
-	if role == "writer" {
-		if peer.Connected && peer.ID == a.probedPeer {
-			a.writerPeer = peer
-			a.publishedUntil = deadline
-		}
+	if role == "writer" && peer.Connected && peer.ID == a.probedPeer {
+		a.publishedPID = peer.PID
+		a.publishedUntil = deadline
 	}
 	a.lastFrame, a.lastPeer, a.lastPublished = value, peer.ID, now
 }
@@ -429,7 +429,7 @@ func (a *Agent) loseLease(lease clientv3.LeaseID) {
 
 func (a *Agent) clearEpochLocked(reason string) {
 	a.incarnation, a.deadline, a.lastSend, a.publishedUntil = 0, 0, 0, 0
-	a.writerPeer = ipc.Peer{}
+	a.publishedPID = 0
 	a.paused, a.renewFailed = false, false
 	a.generation++
 	a.transitionLocked("fenced", reason)
@@ -487,7 +487,7 @@ func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live,
 	if a.probedPeer != peer.ID {
 		a.healthySince = 0
 	}
-	a.probedPeer, a.live, a.started, a.gone = peer.ID, live, started, gone
+	a.probedPeer, a.live, a.started = peer.ID, live, started
 	if responsive {
 		a.failedSince = 0
 	} else if a.failedSince == 0 {

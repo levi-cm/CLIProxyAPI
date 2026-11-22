@@ -453,6 +453,35 @@ func TestAuthority(t *testing.T) {
 		}
 	})
 
+	t.Run("PreparedDrainFrameSurvivesDisconnectBeforeLiveness", func(t *testing.T) {
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		f.arm(t)
+		_, inc, _ := f.agent.Snapshot()
+		path := f.conn.RemoteAddr().String()
+		_ = f.conn.Close()
+		waitDisconnected(t, f.agent.proxy)
+		const attempt = "fixture-attempt"
+		if _, ok := f.agent.BeginDrain(inc, attempt); ok {
+			t.Fatal("started a drain without a live IPC peer")
+		}
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		if errHello := json.NewEncoder(conn).Encode(map[string]any{"type": "hello", "proto": 1, "pid": os.Getpid()}); errHello != nil {
+			t.Fatal(errHello)
+		}
+		var frame ipc.Authority
+		if errRead := json.NewDecoder(conn).Decode(&frame); errRead != nil {
+			t.Fatal(errRead)
+		}
+		if frame.Role != "fenced" || frame.Admission != "closed" || frame.HandoverAttempt != attempt {
+			t.Fatalf("reconnect lost prepared drain state: %+v", frame)
+		}
+	})
+
 	t.Run("StandbyFrameStaysFresh", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())
 		_ = f.conn.SetReadDeadline(time.Now().Add(time.Second))
