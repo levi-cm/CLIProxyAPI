@@ -566,3 +566,30 @@ func TestUnavailableBoottimeRefusesWriter(t *testing.T) {
 		t.Fatal("writer accepted without a boottime reading")
 	}
 }
+
+func TestReconnectUsesFrameOverrides(t *testing.T) {
+	h := startHarness(t, ha.ModeEnforce)
+	h.becomeWriter(9, 7, time.Hour)
+	h.agent.Command("close_admission")
+	h.agent.Command("freeze_reads")
+	h.agent.Command("pause_background")
+	h.agent.CloseConn()
+	h.agent.Accept()
+	if h.client.AdmissionOpen() || !h.client.FreezeReads() {
+		t.Fatal("reconnect opened handover before first frame")
+	}
+	h.becomeWriter(1, 7, time.Hour)
+	if !h.client.AdmissionOpen() || h.client.FreezeReads() || h.client.BackgroundPaused() {
+		t.Fatal("new session retained command overrides")
+	}
+	h.agent.CloseConn()
+	h.agent.Accept()
+	frame := hatest.WriterAuthority(h.clock, 1, 7, time.Hour)
+	frame.Admission = "closed"
+	frame.FreezeReads = true
+	h.agent.SendAuthority(frame)
+	h.agent.Drain()
+	if h.client.AdmissionOpen() || !h.client.FreezeReads() {
+		t.Fatal("new session ignored handover in first frame")
+	}
+}

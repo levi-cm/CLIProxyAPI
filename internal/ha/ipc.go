@@ -109,6 +109,13 @@ func (c *Client) serveConn(ctx context.Context, conn net.Conn) error {
 	c.mu.Lock()
 	c.connected = true
 	c.sessionFresh = true
+	// Keep the effective handover restrictions until this session supplies
+	// its first frame. Commands from the old connection end here.
+	if c.cmdAdmissionClosed {
+		c.auth.Admission = "closed"
+	}
+	c.auth.FreezeReads = c.auth.FreezeReads || c.cmdFreezeReads
+	c.cmdAdmissionClosed, c.cmdFreezeReads, c.backgroundPaused = false, false, false
 	c.mu.Unlock()
 	c.writeMu.Lock()
 	c.ipcConn = conn
