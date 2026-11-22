@@ -74,18 +74,22 @@ func TestAgentHandover(t *testing.T) {
 			t.Fatalf("unauthorized retirement returned %d", response.Code)
 		}
 		// Check etcd before the fixture acknowledges the proxy fence.
-		observed := make(chan int64, 1)
-		a.onFence.Store(&fenceCallback{func() {
+		type fenceObservation struct {
+			incarnation int64
+			reason      string
+		}
+		observed := make(chan fenceObservation, 1)
+		a.onFence.Store(&fenceCallback{func(reason string) {
 			inc, _ := a.agent.Revalidate(t.Context())
-			observed <- inc
+			observed <- fenceObservation{inc, reason}
 		}})
 		if response := a.request("POST", "/v1/retire", fixtureToken, ""); response.Code != http.StatusNoContent {
 			t.Fatalf("retire returned %d %s", response.Code, response.Body)
 		}
 		select {
-		case inc := <-observed:
-			if inc != old || a.fences.Load() == 0 {
-				t.Fatalf("proxy fenced with etcd incarnation %d, want %d", inc, old)
+		case fence := <-observed:
+			if fence.incarnation != old || fence.reason != "retire" || a.fences.Load() == 0 {
+				t.Fatalf("proxy fence = %+v, want retirement before revoking incarnation %d", fence, old)
 			}
 		default:
 			t.Fatal("proxy never received fence_now")
@@ -187,7 +191,7 @@ func TestAgentHandover(t *testing.T) {
 	})
 }
 
-type fenceCallback struct{ run func() }
+type fenceCallback struct{ run func(string) }
 
 type fixture struct {
 	agent         *authority.Agent
@@ -286,7 +290,7 @@ func (f *fixture) fakeProxy(conn net.Conn, frozenBusy bool) {
 	frozen := false
 	for {
 		var request struct {
-			Type, ID, Op string
+			Type, ID, Op, Reason string
 			ipc.Authority
 		}
 		if err := dec.Decode(&request); err != nil {
@@ -304,7 +308,7 @@ func (f *fixture) fakeProxy(conn net.Conn, frozenBusy bool) {
 			case "fence_now":
 				f.peerFences.Add(1)
 				if callback := f.onFence.Load(); callback != nil {
-					callback.run()
+					callback.run(request.Reason)
 				}
 			case "reopen":
 				f.reopens.Add(1)

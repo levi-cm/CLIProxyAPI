@@ -11,6 +11,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
 )
 
 type withdrawal struct {
@@ -66,10 +67,10 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 	if w.lease == 0 {
 		return nil
 	}
-	if first && retire && w.deadline > 0 {
+	if first && w.deadline > 0 {
 		peer := a.proxy.Peer()
 		if peer.Connected && peer.PID == w.pid {
-			if errFence := a.proxy.Command(ctx, peer.ID, "fence_now"); errFence == nil {
+			if errFence := a.proxy.Command(ctx, peer.ID, ipc.Command{Op: "fence_now", Reason: "retire"}); errFence == nil && retire {
 				w.deadline = 0
 			}
 		}

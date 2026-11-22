@@ -45,6 +45,17 @@ type envelope struct {
 	ID   string `json:"id"`
 }
 
+type Command struct {
+	Op     string `json:"op,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type wireRequest struct {
+	envelope
+	Command
+	What string `json:"what,omitempty"`
+}
+
 type response struct {
 	kind  string
 	ok    bool
@@ -320,7 +331,7 @@ func (s *Server) writePeer(p *session) {
 	}
 }
 
-func (s *Server) call(ctx context.Context, peerID uint64, request map[string]string, responseType string, timeout time.Duration) (response, error) {
+func (s *Server) call(ctx context.Context, peerID uint64, request wireRequest, responseType string, timeout time.Duration) (response, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	s.mu.Lock()
@@ -332,7 +343,7 @@ func (s *Server) call(ctx context.Context, peerID uint64, request map[string]str
 	s.seq++
 	id := strconv.FormatUint(s.seq, 10)
 	s.mu.Unlock()
-	request["id"] = id
+	request.ID = id
 	result := make(chan response, 1)
 	p.mu.Lock()
 	p.pending[id] = result
@@ -362,23 +373,23 @@ func (s *Server) call(ctx context.Context, peerID uint64, request map[string]str
 	}
 }
 
-func (s *Server) Command(ctx context.Context, peerID uint64, op string) error {
+func (s *Server) Command(ctx context.Context, peerID uint64, command Command) error {
 	timeout := s.timeout
-	if op == "fence_now" {
+	if command.Op == "fence_now" {
 		timeout = time.Second
 	}
-	response, err := s.call(ctx, peerID, map[string]string{"type": "command", "op": op}, "command_result", timeout)
+	response, err := s.call(ctx, peerID, wireRequest{envelope: envelope{Type: "command"}, Command: command}, "command_result", timeout)
 	if err != nil {
-		return fmt.Errorf("send proxy command %s: %w", op, err)
+		return fmt.Errorf("send proxy command %s: %w", command.Op, err)
 	}
 	if !response.ok {
-		return fmt.Errorf("proxy rejected %s", op)
+		return fmt.Errorf("proxy rejected %s", command.Op)
 	}
 	return nil
 }
 
 func (s *Server) Drain(ctx context.Context, peerID uint64) (Drain, error) {
-	response, err := s.call(ctx, peerID, map[string]string{"type": "query", "what": "drain"}, "drain", s.timeout)
+	response, err := s.call(ctx, peerID, wireRequest{envelope: envelope{Type: "query"}, What: "drain"}, "drain", s.timeout)
 	if err != nil {
 		return Drain{}, fmt.Errorf("query proxy drain: %w", err)
 	}

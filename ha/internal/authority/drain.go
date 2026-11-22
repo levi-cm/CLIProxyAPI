@@ -1,6 +1,10 @@
 package authority
 
-import "context"
+import (
+	"context"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
+)
 
 func (a *Agent) BeginDrain(incarnation int64, attempt string) (uint64, bool) {
 	a.mu.Lock()
@@ -85,7 +89,7 @@ func (a *Agent) Reopen(ctx context.Context, inc int64, attempt string) (bool, er
 		signal(a.wake)
 		return true, nil
 	}
-	if errCommand := a.proxy.Command(ctx, peer, "reopen"); errCommand != nil {
+	if errCommand := a.proxy.Command(ctx, peer, ipc.Command{Op: "reopen"}); errCommand != nil {
 		return false, errCommand
 	}
 	a.mu.Lock()

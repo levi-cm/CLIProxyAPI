@@ -202,7 +202,7 @@ func (m *Manager) run(result Result) {
 func (m *Manager) drain(ctx context.Context, start int64, peer uint64, result *Result) string {
 	drainCtx, cancel := context.WithTimeout(ctx, drainLimit)
 	defer cancel()
-	if err := m.proxy.Command(drainCtx, peer, "close_admission"); err != nil {
+	if err := m.proxy.Command(drainCtx, peer, ipc.Command{Op: "close_admission"}); err != nil {
 		return "close_admission_failed"
 	}
 	for {
@@ -226,7 +226,7 @@ func (m *Manager) drain(ctx context.Context, start int64, peer uint64, result *R
 	if !m.agent.FreezeReads(result.FromIncarnation, result.ID, peer) {
 		return "source_not_serving"
 	}
-	if err := m.proxy.Command(ctx, peer, "freeze_reads"); err != nil {
+	if err := m.proxy.Command(ctx, peer, ipc.Command{Op: "freeze_reads"}); err != nil {
 		return "freeze_reads_failed"
 	}
 	if !m.agent.FenceTransfer(result.FromIncarnation, result.ID, peer) {
