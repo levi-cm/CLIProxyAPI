@@ -309,6 +309,44 @@ func TestNeverReplayOtherResponsesOrConnectionErrors(t *testing.T) {
 	}
 }
 
+func TestDialFailureReholdsUndispatchedBody(t *testing.T) {
+	for _, size := range []int64{12, maxReplayBody + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			a := site(t, "a", "serving", nil)
+			refusing, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = refusing.Close() })
+			a.cfg.BaseURL = "http://" + refusing.Addr().String()
+			b := site(t, "b", "serving", func(w http.ResponseWriter, r *http.Request) {
+				data, errRead := io.Copy(io.Discard, r.Body)
+				if errRead != nil || data != size {
+					t.Errorf("retry received %d bytes, want %d: %v", data, size, errRead)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			f, s := frontend(t, a, b)
+			sample(t, f, 0)
+			sample(t, f, 1)
+			_ = refusing.Close()
+			req, err := http.NewRequest(http.MethodPost, s.URL+"/v1", io.LimitReader(zeros{}, size))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = size
+			resp, err := s.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent || b.calls.Load() != 1 || probeState(f) != "suspect" {
+				t.Fatalf("dial failure returned %d, peer calls %d, first state %s", resp.StatusCode, b.calls.Load(), probeState(f))
+			}
+		})
+	}
+}
+
 type zeros struct{}
 
 func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }

@@ -59,8 +59,14 @@ func newForwarder(cfg config, log *slog.Logger) *forwarder {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	tr := &http.Transport{
-		DialContext: dialer.DialContext, Protocols: protocols,
-		DisableKeepAlives: true, DisableCompression: true,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, &upstreamDialError{err}
+			}
+			return conn, nil
+		},
+		Protocols: protocols, DisableKeepAlives: true, DisableCompression: true,
 	}
 	f := &forwarder{
 		cfg: cfg, log: log, transport: tr,
