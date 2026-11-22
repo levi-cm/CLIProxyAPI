@@ -5,13 +5,13 @@ import "context"
 func (a *Agent) BeginDrain(incarnation int64, attempt string) (uint64, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	role, inc, _ := a.snapshotLocked(a.clock.Now())
-	if role != "writer" || inc != incarnation || a.attempt != "" || !a.liveLocked() {
+	if a.stopped || a.incarnation != incarnation || a.attempt != "" {
 		return 0, false
 	}
 	a.attempt = attempt
 	a.publishLocked()
-	return a.probedPeer, true
+	role, _, _ := a.snapshotLocked(a.clock.Now())
+	return a.probedPeer, role == "writer" && a.liveLocked()
 }
 
 func (a *Agent) sameDrainLocked(inc int64, attempt string) bool {
@@ -50,6 +50,18 @@ func (a *Agent) FinishTransfer(inc int64, attempt string) {
 	a.mu.Lock()
 	if a.incarnation == inc && a.attempt == attempt {
 		a.clearEpochLocked("handover_committed")
+	}
+	a.mu.Unlock()
+	signal(a.wake)
+}
+
+// EndDrain clears the frame latch after the attempt has resolved in etcd.
+func (a *Agent) EndDrain(attempt string) {
+	a.mu.Lock()
+	if a.attempt == attempt {
+		a.attempt, a.frozen, a.paused = "", false, false
+		a.generation++
+		a.publishLocked()
 	}
 	a.mu.Unlock()
 	signal(a.wake)

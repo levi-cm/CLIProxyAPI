@@ -52,6 +52,7 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 		a.stopped = true
 		a.withdrawal = withdrawal{lease: a.lease, pid: a.writerPeer.PID, deadline: a.publishedUntil}
 		a.lease, a.pending = 0, nil
+		a.attempt, a.frozen = "", false
 		reason := "shutdown"
 		if retire {
 			reason = "retire"

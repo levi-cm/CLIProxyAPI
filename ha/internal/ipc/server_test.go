@@ -69,4 +69,21 @@ func TestIPCProtocol(t *testing.T) {
 	if unknown["type"] != "error" || unknown["id"] != "request-1" || unknown["error"] != "unknown_type" {
 		t.Fatalf("unexpected error response %+v", unknown)
 	}
+	server.Publish(Authority{Role: "writer", Mode: "observe", Incarnation: 12, ValidUntil: 1234,
+		Admission: "closed", FreezeReads: true, HandoverAttempt: "fixture-attempt"}, peer.ID)
+	_ = conn.Close()
+	reconnected, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reconnected.Close()
+	_ = reconnected.SetDeadline(time.Now().Add(time.Second))
+	encoder, decoder = json.NewEncoder(reconnected), json.NewDecoder(reconnected)
+	encode(map[string]any{"type": "hello", "proto": 1, "pid": os.Getpid()})
+	var reconnect frame
+	decode(&reconnect)
+	if reconnect.Role != "fenced" || reconnect.ValidUntil != 0 || reconnect.Admission != "closed" ||
+		!reconnect.FreezeReads || reconnect.HandoverAttempt != "fixture-attempt" {
+		t.Fatalf("reconnect lost the handover state: %+v", reconnect)
+	}
 }

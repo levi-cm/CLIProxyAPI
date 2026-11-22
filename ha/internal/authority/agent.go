@@ -274,6 +274,9 @@ func (a *Agent) eligibilityLocked(now int64) []string {
 	} else if a.stopped {
 		reasons = append(reasons, "stopping")
 	}
+	if a.attempt != "" {
+		reasons = append(reasons, "handover_in_progress")
+	}
 	if now <= 0 {
 		reasons = append(reasons, "boottime_unavailable")
 	}
@@ -410,7 +413,7 @@ func (a *Agent) loseLease(lease clientv3.LeaseID) {
 func (a *Agent) clearEpochLocked(reason string) {
 	a.incarnation, a.deadline, a.lastSend, a.publishedUntil = 0, 0, 0, 0
 	a.writerPeer = ipc.Peer{}
-	a.attempt, a.paused, a.frozen = "", false, false
+	a.paused = false
 	a.generation++
 	a.transitionLocked("fenced", reason)
 	a.publishLocked()

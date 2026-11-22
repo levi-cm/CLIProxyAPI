@@ -219,7 +219,7 @@ func (s *Server) servePeer(ctx context.Context, conn *net.UnixConn) {
 	s.peer = Peer{ID: s.peer.ID + 1, PID: hello.PID, Connected: true}
 	value := s.value
 	if value.Role == "writer" {
-		value = Authority{Role: "fenced", Mode: value.Mode, Incarnation: value.Incarnation, Admission: "closed"}
+		value.Role, value.ValidUntil, value.Admission = "fenced", 0, "closed"
 	}
 	s.setFrame(p, value)
 	s.mu.Unlock()

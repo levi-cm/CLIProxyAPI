@@ -150,7 +150,17 @@ func TestAgentHandover(t *testing.T) {
 		a := launch(t, "a", endpoint, false)
 		a.started.Store(true)
 		old := waitWriter(t, a)
-		result := a.finished(t, a.startHandover(t))
+		id := a.startHandover(t)
+		await(t, func() bool {
+			result := a.result(t, id)
+			frame := a.lastAuthority.Load()
+			return result.CommittedAt != nil && frame != nil && frame.Incarnation == 0
+		})
+		frame := a.lastAuthority.Load()
+		if frame.Admission != "closed" || !frame.FreezeReads || frame.HandoverAttempt != id {
+			t.Fatalf("unresolved transfer lost its frame state: %+v", frame)
+		}
+		result := a.finished(t, id)
 		if result.Outcome != "cancelled" || result.Error != "target_timeout" || result.CommittedAt == nil ||
 			a.reopens.Load() != 0 || a.peerFences.Load() != 1 {
 			t.Fatalf("unexpected committed cancellation: %+v", result)
@@ -167,13 +177,14 @@ func TestAgentHandover(t *testing.T) {
 type fenceCallback struct{ run func() }
 
 type fixture struct {
-	agent      *authority.Agent
-	handler    http.Handler
-	started    atomic.Bool
-	reopens    atomic.Int32
-	fences     atomic.Int32
-	peerFences atomic.Int32
-	onFence    atomic.Pointer[fenceCallback]
+	agent         *authority.Agent
+	handler       http.Handler
+	started       atomic.Bool
+	reopens       atomic.Int32
+	fences        atomic.Int32
+	peerFences    atomic.Int32
+	onFence       atomic.Pointer[fenceCallback]
+	lastAuthority atomic.Pointer[ipc.Authority]
 }
 
 func launch(t *testing.T, node, endpoint string, frozenBusy bool) *fixture {
@@ -259,11 +270,16 @@ func (f *fixture) fakeProxy(conn net.Conn, frozenBusy bool) {
 	}
 	frozen := false
 	for {
-		var request struct{ Type, ID, Op string }
+		var request struct {
+			Type, ID, Op string
+			ipc.Authority
+		}
 		if err := dec.Decode(&request); err != nil {
 			return
 		}
 		switch request.Type {
+		case "authority":
+			f.lastAuthority.Store(&request.Authority)
 		case "command":
 			switch request.Op {
 			case "freeze_reads":
@@ -316,14 +332,21 @@ func (f *fixture) startHandover(t *testing.T) string {
 	return result.ID
 }
 
+func (f *fixture) result(t *testing.T, id string) handover.Result {
+	t.Helper()
+	response := f.request("GET", "/v1/handover/"+id, fixtureToken, "")
+	var result handover.Result
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+		t.Fatalf("attempt status = %d %s", response.Code, response.Body)
+	}
+	return result
+}
+
 func (f *fixture) finished(t *testing.T, id string) handover.Result {
 	t.Helper()
 	var result handover.Result
 	await(t, func() bool {
-		response := f.request("GET", "/v1/handover/"+id, fixtureToken, "")
-		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
-			t.Fatalf("attempt status = %d %s, %v", response.Code, response.Body, err)
-		}
+		result = f.result(t, id)
 		return result.FinishedAt != nil
 	})
 	return result

@@ -126,6 +126,7 @@ func (m *Manager) save(result Result) {
 }
 
 func (m *Manager) finish(result Result, outcome, reason string) {
+	m.agent.EndDrain(result.ID)
 	now := time.Now().UTC()
 	result.FinishedAt = &now
 	result.Outcome, result.Error = outcome, reason
