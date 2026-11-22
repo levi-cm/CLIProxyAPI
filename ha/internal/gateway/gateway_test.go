@@ -319,13 +319,13 @@ func TestDeadlineTimerClosesAtBoottimeBoundary(t *testing.T) {
 		const validity = 75 * time.Millisecond
 		start := time.Now()
 		auth := &fakeAuthority{
-			value: snapshot{"writer", 1, int64(validity)},
+			value: snapshot{"writer", 1, int64(validity) + 1},
 			read: func(ctx context.Context) (int64, error) {
 				<-ctx.Done()
 				return 0, ctx.Err()
 			},
 		}
-		g := New(Config{RevalidateInterval: time.Millisecond}, auth, func() int64 { return time.Since(start).Nanoseconds() })
+		g := New(Config{RevalidateInterval: time.Millisecond}, auth, func() int64 { return time.Since(start).Nanoseconds() + 1 })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		server, peer := net.Pipe()
@@ -351,4 +351,62 @@ func TestDeadlineTimerClosesAtBoottimeBoundary(t *testing.T) {
 			t.Fatalf("pipe at deadline: %v", err)
 		}
 	})
+}
+
+func TestUpstreamWriteChecksCurrentAuthority(t *testing.T) {
+	for _, reason := range []string{"deadline", "retired", "clock_unavailable"} {
+		t.Run(reason, func(t *testing.T) {
+			var now atomic.Int64
+			now.Store(1)
+			const deadline = int64(10 * time.Second)
+			a := &fakeAuthority{value: snapshot{"writer", 1, deadline}}
+			g := New(Config{}, a, now.Load)
+			received := make(chan string, 1)
+			target := tcpTarget(t, func(conn net.Conn) {
+				data, _ := io.ReadAll(conn)
+				received <- string(data)
+			})
+			req := httptest.NewRequest(http.MethodPost, "http://"+target+"/fixture", nil)
+			host, port, err := net.SplitHostPort(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := g.admit(req, host, port)
+			if s == nil {
+				t.Fatal("initial writer session was refused")
+			}
+			defer g.finish(s)
+			up, err := g.dial(s, "tcp", target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A renewal must also cover existing sessions.
+			now.Store(deadline)
+			a.set("writer", 1, 2*deadline)
+			if _, errWrite := up.Write([]byte("valid")); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+			// No deadline watcher or revalidation loop is running.
+			switch reason {
+			case "deadline":
+				now.Store(2 * deadline)
+			case "retired":
+				g.retiredInc = 1
+			case "clock_unavailable":
+				now.Store(0)
+			}
+			if n, errWrite := up.Write([]byte("late")); n != 0 || errWrite == nil {
+				t.Fatalf("upstream accepted %d bytes after %s: %v", n, reason, errWrite)
+			}
+			_ = up.Close()
+			select {
+			case got := <-received:
+				if got != "valid" {
+					t.Fatalf("upstream received %q", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("fixture did not receive upstream data")
+			}
+		})
+	}
 }

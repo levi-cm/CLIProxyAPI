@@ -119,8 +119,8 @@ func (g *Gateway) refreshLocked() (role string, writerInc int64, remaining time.
 		g.fencedInc, g.fencedUntil = 0, 0
 	}
 	if role == "writer" && inc > g.retiredInc && (inc != g.fencedInc || until > g.fencedUntil) {
-		remaining = time.Duration(until - g.now())
-		if remaining > 0 {
+		if now := g.now(); now > 0 && now < until {
+			remaining = time.Duration(until - now)
 			writerInc = inc
 		}
 	}
@@ -275,5 +275,36 @@ func (g *Gateway) dial(s *session, network, addr string) (net.Conn, error) {
 		return nil, context.Canceled
 	}
 	s.upstream = c
-	return c, nil
+	return upstreamConn{Conn: c, gateway: g, session: s}, nil
+}
+
+// upstreamConn guards both the tunnel copy and net/http's absolute-form writes.
+// Embedding net.Conn keeps copy fast paths from writing around the check.
+type upstreamConn struct {
+	net.Conn
+	gateway *Gateway
+	session *session
+}
+
+func (c upstreamConn) Write(p []byte) (int, error) {
+	g, s := c.gateway, c.session
+	g.mu.Lock()
+	if s.inc != 0 {
+		g.refreshLocked()
+	}
+	_, active := g.active[s]
+	g.mu.Unlock()
+	if !active || s.ctx.Err() != nil {
+		return 0, context.Canceled
+	}
+	// Never hold the gateway lock across a write. Fence must be able to
+	// close this connection even when the upstream is backpressured.
+	return c.Conn.Write(p)
+}
+
+func (c upstreamConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return c.Conn.Close()
 }
