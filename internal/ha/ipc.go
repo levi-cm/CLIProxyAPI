@@ -95,7 +95,7 @@ func (c *Client) Run(ctx context.Context) {
 			backoff = reconnectMax
 		}
 	}
-	c.fenceNow("shutdown", true)
+	c.fenceNow("shutdown")
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -172,7 +172,7 @@ func (c *Client) handle(msg inbound) error {
 		result := commandResultMsg{Type: "command_result", ID: msg.ID, OK: true}
 		var errCommand error
 		if msg.Op == "fence_now" && msg.Reason == "retire" {
-			errCommand = c.fenceNow("retire", true)
+			errCommand = c.fenceNow("retire")
 		} else {
 			errCommand = c.ApplyCommand(msg.Op)
 		}

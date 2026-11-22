@@ -397,6 +397,10 @@ func TestObserveModeOnlyLogs(t *testing.T) {
 	conn, _ := pipeConn(t)
 	request.RegisterHijacked(conn)
 	h.clock.Advance(2 * time.Second)
+	// Observe-mode handover fencing leaves traffic alone. Retire is
+	// separately covered by TestTerminationLatch.
+	h.agent.Command("close_admission")
+	h.agent.Command("freeze_reads")
 	h.agent.Command("fence_now")
 	if request.Context().Err() != nil || connClosed(conn) || h.client.FenceCount() != 0 {
 		t.Fatal("observe mode must not cancel or close anything")
@@ -595,14 +599,20 @@ func TestReconnectUsesFrameOverrides(t *testing.T) {
 }
 
 func TestTerminationLatch(t *testing.T) {
-	for _, trigger := range []string{"retire", "SIGTERM"} {
+	for _, trigger := range []string{"bare retire", "retire during handover", "SIGTERM"} {
 		for _, mode := range []ha.Mode{ha.ModeEnforce, ha.ModeObserve} {
 			t.Run(trigger+"/"+string(mode), func(t *testing.T) {
 				h := startHarness(t, mode)
 				h.client.MarkStarted()
 				h.becomeWriter(1, 3, time.Hour)
-				if trigger == "retire" {
-					h.agent.Send(map[string]any{"type": "command", "id": "r", "op": "fence_now", "reason": "retire"})
+				if trigger != "SIGTERM" {
+					command := map[string]any{"type": "command", "id": "r", "op": "fence_now"}
+					if trigger == "retire during handover" {
+						h.agent.Command("close_admission")
+						h.agent.Command("freeze_reads")
+						command["reason"] = "retire"
+					}
+					h.agent.Send(command)
 					if ack := h.agent.Read(); ack["id"] != "r" || ack["ok"] != true {
 						t.Fatalf("retire = %v", ack)
 					}
@@ -632,6 +642,8 @@ func TestTerminationLatch(t *testing.T) {
 	t.Run("ordinary handover", func(t *testing.T) {
 		h := startHarness(t, ha.ModeEnforce)
 		h.becomeWriter(1, 3, time.Hour)
+		h.agent.Command("close_admission")
+		h.agent.Command("freeze_reads")
 		h.agent.Command("fence_now")
 		h.becomeWriter(2, 4, time.Hour)
 		if !h.client.Writer() {

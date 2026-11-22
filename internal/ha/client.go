@@ -598,9 +598,13 @@ func (c *Client) closeUpgradesLocked() error {
 }
 
 // fenceNow drops writer status immediately and fences admitted work.
-func (c *Client) fenceNow(reason string, terminating bool) error {
+func (c *Client) fenceNow(reason string) error {
 	c.mu.Lock()
-	c.terminating = c.terminating || terminating
+	// The v1.1 transfer sequence must close admission and freeze reads on
+	// this session before fence_now. An unprepared fence retires the proxy.
+	// An explicit retire also wins when retirement overlaps a transfer.
+	handover := reason == "fence_now" && c.cmdAdmissionClosed && c.cmdFreezeReads
+	c.terminating = c.terminating || !handover
 	c.auth.Role = RoleFenced
 	c.auth.ValidUntilBoottimeNs = 0
 	c.wasWriter = false
@@ -671,7 +675,7 @@ var ErrUnknownOp = errors.New("unknown_op")
 func (c *Client) ApplyCommand(op string) error {
 	switch op {
 	case "fence_now":
-		return c.fenceNow("fence_now", false)
+		return c.fenceNow("fence_now")
 	case "close_admission":
 		c.setFlag(func() { c.cmdAdmissionClosed = true })
 	case "freeze_reads":
