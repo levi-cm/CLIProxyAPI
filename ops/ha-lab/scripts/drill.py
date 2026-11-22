@@ -2,10 +2,13 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import csv
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import signal
 import statistics
 import subprocess
@@ -13,13 +16,14 @@ import sys
 import threading
 import time
 
-from traffic import boottime_ns, csv_writer, http, load_request, timestamp
+from traffic import boottime_ns, csv_writer, http, timestamp
 
 LAB = Path(os.environ["LAB"])
 SCRIPTS = Path(__file__).resolve().parent
 SITES = {site: os.environ[f"NODE_{site.upper()}_IP"] for site in ("a", "b")}
 FAULTS = {"proxy-crash": 2, "proxy-hang": 7, "node-pause": 10, "node-isolate": 10, "handover": None}
 AUTHORITY = "/cliproxy-ha/v1/authority"
+LEADER_PAUSE = "etcd-leader-pause"
 
 KUBECTL = [str(LAB / ".tools/bin/kubectl"), "--kubeconfig", os.environ["LAB_KUBECONFIG"],
            "--context", os.environ["LAB_KUBE_CONTEXT"], "-n", "cliproxy-lab"]
@@ -105,6 +109,27 @@ def authority(revision=None):
         entry = {"holder": value["holder"], "incarnation": int(kv["create_revision"]),
                  "mod_revision": int(kv["mod_revision"]), "lease": int(kv.get("lease", 0))}
     return {"revision": int(raw["header"]["revision"] if revision is None else revision), "entry": entry}
+
+
+def authority_history(initial, end):
+    if end["revision"] - initial["revision"] > 256:
+        raise RuntimeError("Authority history window spans more than 256 etcd revisions")
+    return [initial] + [authority(rev) for rev in range(initial["revision"] + 1, end["revision"] + 1)]
+
+
+def etcd_leader():
+    # The lab publishes one loopback port per member. Select the member whose
+    # response identifies itself as leader, with all three agreeing.
+    member_ports = {12371: "a", 12372: "b", 12373: "w"}
+    rows = json.loads(run(ETCDCTL + ["endpoint", "status"]))
+    leaders = {row["Status"]["leader"] for row in rows}
+    if len(rows) != 3 or len(leaders) != 1:
+        raise RuntimeError("Lab etcd endpoints disagree on the leader")
+    leader = leaders.pop()
+    for row in rows:
+        if leader and row["Status"]["header"]["member_id"] == leader:
+            return member_ports[urlsplit(row["Endpoint"]).port]
+    raise RuntimeError("Lab etcd leader could not be identified")
 
 
 def signal_proxy(sig, pod):
@@ -237,6 +262,7 @@ def verify(result, before, after, history, samples, traffic):
     if result["fault"] == "handover":
         failures = [row for row in traffic if row["ended_ns"] >= result["fault_ns"] and
                     (row["status"] != 200 or not row["backend"])]
+        result["failed_requests"] = len(failures)
         require(not failures, f"Handover client loop recorded {len(failures)} failed or unattributed requests")
 
 
@@ -245,17 +271,20 @@ class Sampler:
         self.stop = threading.Event()
         self.traffic = []
         self.status = []
+        self.load_process = subprocess.Popen([str(SCRIPTS / "load.sh"), "-"],
+                                             stdout=subprocess.PIPE, text=True)
         self.jobs = [executor.submit(self.load, folder / "load.csv"), executor.submit(self.monitor, executor)]
 
     def load(self, path):
-        with path.open("x", newline="") as file:
+        with self.load_process.stdout as stream, path.open("x", newline="") as file:
             writer = csv_writer(file)
-            while not self.stop.is_set():
-                row = load_request()
+            for row in csv.DictReader(stream):
+                for field in ("status", "started_ns", "ended_ns"):
+                    row[field] = int(row[field])
+                row["latency_ms"] = float(row["latency_ms"])
                 writer.writerow(row)
                 file.flush()
                 self.traffic.append(row)
-                self.stop.wait(0.05)
 
     def monitor(self, executor):
         while not self.stop.is_set():
@@ -265,8 +294,18 @@ class Sampler:
 
     def close(self):
         self.stop.set()
-        for job in self.jobs:
-            job.result()
+        self.load_process.terminate()
+        try:
+            status = self.load_process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.load_process.kill()
+            self.load_process.wait()
+            raise
+        finally:
+            for job in self.jobs:
+                job.result()
+        if status:
+            raise RuntimeError(f"load.sh exited with status {status}")
 
 
 def trial(fault, folder):
@@ -347,11 +386,7 @@ def trial(fault, folder):
                             result["errors"].append("Handover attempt status unavailable")
                     after = provider()
                     end = authority()
-                    if end["revision"] - initial["revision"] > 256:
-                        raise RuntimeError("Authority history window spans more than 256 etcd revisions")
-                    history = [initial]
-                    for revision in range(initial["revision"] + 1, end["revision"] + 1):
-                        history.append(authority(revision))
+                    history = authority_history(initial, end)
                     if abs(time.time_ns() - boottime_ns() - result["boottime_offset_ns"]) > 2_000_000:
                         raise RuntimeError("Wall/boottime offset changed during provider evidence capture")
                     verify(result, before, after, history, sampler.status, sampler.traffic)
@@ -376,6 +411,97 @@ def trial(fault, folder):
     return result, interrupted
 
 
+def leader_pause(folder):
+    folder.mkdir()
+    result = {"fault": LEADER_PAUSE, "errors": [], "clean": False}
+    history, before, after = [], None, None
+    interrupted = False
+    paused = None
+
+    def fault(action, member):
+        run([str(LAB / "scripts/fault.sh"), action, f"cliproxy-lab-etcd-{member}"], timeout=20)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        sampler = None
+        try:
+            restore_a()
+            sampler = Sampler(executor, folder)
+            wait_for(lambda: any(r["status"] == 200 and r["backend"] == "a" for r in sampler.traffic),
+                     20, "fixture-confirmed traffic from writer A")
+            initial = authority()
+            before = provider()
+            leader = etcd_leader()
+            if not initial["entry"] or initial["entry"]["holder"] != "a" or not status_writer(agent("a")):
+                raise RuntimeError("A was not writer before the etcd fault")
+            offset = time.time_ns() - boottime_ns()
+            result.update(leader=leader, fault_ns=boottime_ns(), fault_time=timestamp(time.time_ns()),
+                          boottime_offset_ns=offset)
+            paused = leader
+            fault("pause", leader)
+            result["fault_ack_ns"] = boottime_ns()
+            time.sleep(6)
+            result["unpause_ns"] = boottime_ns()
+            fault("unpause", leader)
+            paused = None
+            result["unpause_ack_ns"] = boottime_ns()
+            wait_for(lambda: any(r["started_ns"] > result["unpause_ack_ns"] and
+                                 r["status"] == 200 and r["backend"] for r in sampler.traffic),
+                     25, "successful fixture request after etcd leader resumed")
+            wait_for(lambda: all(agent(site)["status"] == 200 for site in SITES),
+                     10, "both agent statuses after etcd leader resumed")
+            final_a = agent("a")
+            after = provider()
+            history = authority_history(initial, authority())
+            result["authority_changed"] = any(row["entry"] != initial["entry"] for row in history)
+            transitions = final_a["body"]["last_transitions"]
+            # Both agent and runner use UTC wall time for these retained transition records.
+            fault_time = datetime.fromisoformat(result["fault_time"])
+            transitions = [row for row in transitions if datetime.fromisoformat(row["at"]) >= fault_time]
+            fences = []
+            for i, transition in enumerate(transitions):
+                if transition["role"] != "fenced" or transition["reason"] != "local_deadline":
+                    continue
+                recovery = next((row for row in transitions[i + 1:] if row["role"] == "writer"), None)
+                duration = (datetime.fromisoformat(recovery["at"]) -
+                            datetime.fromisoformat(transition["at"])).total_seconds() if recovery else None
+                fences.append({"at": transition["at"], "duration_s": duration})
+            result["self_fences"] = fences
+            result["failed_requests"] = sum(r["ended_ns"] >= result["fault_ns"] and
+                                            (r["status"] != 200 or not r["backend"]) for r in sampler.traffic)
+            if result["authority_changed"]:
+                first_b = next((r for r in sampler.traffic if r["backend"] == "b"), None)
+                if first_b:
+                    result["first_success_ns"] = first_b["ended_ns"]
+                verify(result, before, after, history, sampler.status, sampler.traffic)
+            elif (any(status_writer(pair["b"]) for pair in sampler.status) or
+                  any(row["backend"] == "b" for row in sampler.traffic)):
+                result["errors"].append("Observed B serving without a change in the authority key")
+        except KeyboardInterrupt:
+            result["errors"].append("Interrupted")
+            interrupted = True
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            result["errors"].append(str(error))
+        finally:
+            try:
+                if paused is not None:
+                    fault("unpause", paused)
+                if sampler:
+                    sampler.close()
+                restore_a()
+                etcd_leader()
+                result["clean"] = True
+            except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+                result["errors"].append(f"Cleanup failed: {error}")
+
+    (folder / "evidence.json").write_text(json.dumps({
+        "result": result, "provider_before": before, "provider_after": after, "authority_history": history,
+        "agent_status": sampler.status if sampler else [], "traffic": sampler.traffic if sampler else [],
+    }, indent=2) + "\n")
+    for error in result["errors"]:
+        print(f"{LEADER_PAUSE}: {error}", file=sys.stderr)
+    return result, interrupted
+
+
 def write_report(path, results):
     lines = ["# Increment 1 failover drills", "", "| Fault | Started | First B success | Gap (s) | Result |",
              "| --- | --- | --- | ---: | --- |"]
@@ -383,18 +509,30 @@ def write_report(path, results):
         gap = f"{row['gap_s']:.3f}" if "gap_s" in row else "—"
         outcome = "<br>".join(e.replace("|", "&#124;").replace("\n", " ") for e in row["errors"]) or "PASS"
         lines.append(f"| {row['fault']} | {row.get('fault_time', '—')} | {row.get('first_success', '—')} | {gap} | {outcome} |")
-    lines += ["", "| Fault | Completed measurements | Min (s) | Median (s) | Max (s) |",
-              "| --- | ---: | ---: | ---: | ---: |"]
+    lines += ["", "| Fault | Target | Completed measurements | Min (s) | Median (s) | p95 (s) | Max (s) |",
+              "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for fault in FAULTS:
-        values = [row["gap_s"] for row in results if row["fault"] == fault and "gap_s" in row]
+        values = sorted(row["gap_s"] for row in results if row["fault"] == fault and "gap_s" in row)
         if values:
-            lines.append(f"| {fault} | {len(values)} | {min(values):.3f} | {statistics.median(values):.3f} | {max(values):.3f} |")
+            target = f"≤ {FAULTS[fault]} s" if FAULTS[fault] is not None else "0 failed requests"
+            p95 = values[math.ceil(0.95 * len(values)) - 1]
+            lines.append(f"| {fault} | {target} | {len(values)} | {values[0]:.3f} | "
+                         f"{statistics.median(values):.3f} | {p95:.3f} | {values[-1]:.3f} |")
+    for row in results:
+        if row["fault"] != LEADER_PAUSE or "self_fences" not in row:
+            continue
+        pauses = ", ".join(f"{f['duration_s']:.3f} s" if f["duration_s"] is not None else "still fenced"
+                           for f in row["self_fences"]) or "none"
+        lines.extend(["", f"Paused etcd member {row['leader'].upper()} for 6 s.",
+                      f"A self-fences and durations: {pauses}.",
+                      f"Authority key changed: {row['authority_changed']}. "
+                      f"Failed or unattributed client requests: {row['failed_requests']}."])
     path.write_text("\n".join(lines) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("drill", choices=(*FAULTS, "all"))
+    parser.add_argument("drill", choices=(*FAULTS, LEADER_PAUSE, "all"))
     parser.add_argument("runs", nargs="?", type=int)
     args = parser.parse_args()
     runs = args.runs if args.runs is not None else (10 if args.drill == "all" else 1)
@@ -413,7 +551,8 @@ def main():
     try:
         for fault in FAULTS if args.drill == "all" else (args.drill,):
             for i in range(1, runs + 1):
-                result, interrupted = trial(fault, root / f"{fault}-{i:02d}")
+                folder = root / f"{fault}-{i:02d}"
+                result, interrupted = leader_pause(folder) if fault == LEADER_PAUSE else trial(fault, folder)
                 results.append(result)
                 write_report(report, results)
                 if interrupted or not result["clean"]:

@@ -1,18 +1,20 @@
 """Fixture requests and the CSV format shared by load.sh and the drills."""
 import argparse
+from contextlib import nullcontext
 import csv
 import http.client
 import json
 import os
 from pathlib import Path
 import signal
+import sys
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 FORWARDER = "http://127.0.0.1:28317"
-CSV_FIELDS = ("timestamp", "status", "latency_ms", "backend")
+CSV_FIELDS = ("timestamp", "status", "latency_ms", "backend", "started_ns", "ended_ns")
 
 
 def boottime_ns():
@@ -83,7 +85,7 @@ def csv_writer(file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("csv", type=Path, help="new CSV file")
+    parser.add_argument("csv", type=Path, help="new CSV file, or - for standard output")
     parser.add_argument("--count", type=int, default=0, help="0 runs until interrupted")
     parser.add_argument("--interval", type=float, default=0.05, help="seconds between requests")
     args = parser.parse_args()
@@ -97,7 +99,8 @@ def main():
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    with args.csv.open("x", newline="") as file:
+    output = nullcontext(sys.stdout) if args.csv == Path("-") else args.csv.open("x", newline="")
+    with output as file:
         writer = csv_writer(file)
         rows = 0
         while not stopping and (args.count == 0 or rows < args.count):
