@@ -153,15 +153,26 @@ def undo_node(action):
 def fault_actions(fault):
     if fault == "proxy-crash":
         pod = proxy_pod()
-        return lambda: signal_proxy("KILL", pod), lambda: None
+        return lambda: signal_proxy("KILL", pod), lambda: None, pod
     if fault == "proxy-hang":
         pod = proxy_pod()
-        return lambda: signal_proxy("STOP", pod), lambda: signal_proxy("CONT", pod)
+        return lambda: signal_proxy("STOP", pod), lambda: signal_proxy("CONT", pod), None
     if fault == "node-pause":
-        return lambda: undo_node("pause"), lambda: undo_node("unpause")
+        return lambda: undo_node("pause"), lambda: undo_node("unpause"), None
     if fault == "node-isolate":
-        return lambda: undo_node("disconnect"), lambda: undo_node("reconnect")
-    return lambda: handover("a", "b"), lambda: None
+        return lambda: undo_node("disconnect"), lambda: undo_node("reconnect"), None
+    return lambda: handover("a", "b"), lambda: None, None
+
+
+def recreate_crashed_pod(pod):
+    current = authority()["entry"]
+    target = agent("b")
+    if (not current or current["holder"] != "b" or not status_writer(target) or
+            target["body"]["incarnation"] != current["incarnation"] or serving("a")):
+        raise RuntimeError("Cannot recycle the crashed A pod without a confirmed B writer")
+    # Between independent crash trials, clear kubelet's cumulative crash
+    # restart backoff. Measure and verify failover before touching the pod.
+    run(KUBECTL + ["delete", "pod", pod, "--ignore-not-found", "--wait=false"])
 
 
 def restore_a():
@@ -323,7 +334,7 @@ def trial(fault, folder):
         try:
             restore_a()
             prepared = True
-            inject, undo = fault_actions(fault)
+            inject, undo, crashed_pod = fault_actions(fault)
             sampler = Sampler(executor, folder)
             wait_for(lambda: any(row["status"] == 200 and row["backend"] == "a" for row in sampler.traffic),
                      20, "fixture-confirmed client traffic through A")
@@ -367,8 +378,9 @@ def trial(fault, folder):
                 try:
                     undo()
                     undone = True
-                    wait_for(lambda: ready("a", "/startupz")[0] == 200 and agent("a")["status"] == 200,
-                             75, "A to come back after fault removal")
+                    if not crashed_pod:
+                        wait_for(lambda: ready("a", "/startupz")[0] == 200 and agent("a")["status"] == 200,
+                                 75, "A to come back after fault removal")
                     time.sleep(0.6)
                 except (Exception, KeyboardInterrupt) as error:
                     result["errors"].append(f"Fault removal or A restart check failed: {error or type(error).__name__}")
@@ -397,6 +409,8 @@ def trial(fault, folder):
                 if injected:
                     if not undone:
                         undo()
+                    if crashed_pod and "first_success_ns" in result:
+                        recreate_crashed_pod(crashed_pod)
                     restore_a()
                 result["clean"] = prepared
             except (Exception, KeyboardInterrupt) as error:
