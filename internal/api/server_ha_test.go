@@ -217,11 +217,10 @@ func TestHARefusedManagementRoutes(t *testing.T) {
 			t.Errorf("allowed write %s is not a registered route", key)
 		}
 	}
-	// Reads are never refused.
-	for key := range registered {
-		method, path, _ := strings.Cut(key, " ")
-		if (method == http.MethodGet || method == http.MethodHead) && haRefusedManagementRoute(method, path) {
-			t.Errorf("read route %s refused", key)
+	// These GET handlers initiate or complete an asynchronous credential write.
+	for _, path := range []string{"/v8/management/oauth/auth-url", "/v8/management/oauth/callback", "/v0/management/anthropic-auth-url", "/v0/management/codex-auth-url", "/v0/management/antigravity-auth-url", "/v0/management/kimi-auth-url", "/v0/management/kimi-ai-auth-url", "/v0/management/xai-auth-url", "/v0/management/devin-auth-url", "/v0/management/meta-auth-url"} {
+		if !registered["GET "+path] || !haRefusedManagementRoute(http.MethodGet, path) {
+			t.Errorf("missing policy for GET %s", path)
 		}
 	}
 
@@ -249,7 +248,12 @@ func TestHARefusedManagementRouteClassification(t *testing.T) {
 		{http.MethodPut, "/v8/management/some-new-config", true},
 		{http.MethodPatch, "/v0/management/anything", true},
 		{http.MethodDelete, "/v8/management/oauth/session", false},
-		{http.MethodPost, "/v8/management/oauth/siwc/bind", false},
+		{http.MethodPost, "/v8/management/oauth/siwc/bind", true},
+		{http.MethodPost, "/v8/management/oauth/callback", true},
+		{http.MethodGet, "/v8/management/oauth/callback", true},
+		{http.MethodGet, "/v8/management/oauth/auth-url", true},
+		{http.MethodGet, "/v0/management/codex-auth-url", true},
+		{http.MethodGet, "/v8/management/oauth/siwc/status", false},
 		{http.MethodGet, "/v8/management/config", false},
 		{http.MethodPut, "/v1/not-management", false},
 	} {

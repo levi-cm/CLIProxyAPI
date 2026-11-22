@@ -42,6 +42,8 @@ var haRefusedManagementPosts = map[string]bool{
 	"/v8/management/requests/api-call":         true,
 	"/v8/management/credentials":               true,
 	"/v8/management/oauth/import":              true,
+	"/v8/management/oauth/siwc/bind":           true,
+	"/v8/management/oauth/callback":            true,
 }
 
 // haAllowedManagementWrites are PUT/PATCH/DELETE routes that stay allowed: they
@@ -76,6 +78,11 @@ func haRefusedManagementRoute(method, fullPath string) bool {
 		return false
 	}
 	switch method {
+	case http.MethodGet:
+		// These login initiators and the SIWC callback can launch a
+		// credential write that outlives the HTTP request.
+		return fullPath == "/v8/management/oauth/auth-url" || fullPath == "/v8/management/oauth/callback" ||
+			(strings.HasPrefix(fullPath, "/v0/management/") && strings.HasSuffix(fullPath, "-auth-url"))
 	case http.MethodPost:
 		return haRefusedManagementPosts[fullPath]
 	case http.MethodPut, http.MethodPatch, http.MethodDelete:
