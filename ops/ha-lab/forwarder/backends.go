@@ -119,7 +119,7 @@ func (f *forwarder) probeLoop(ctx context.Context, b *backend) {
 func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, b.readyURL, nil)
 	if err != nil {
-		return "down", 0
+		return "unknown", 0
 	}
 	resp, errDo := f.probeClient.Do(r)
 	if errDo != nil {
@@ -132,8 +132,11 @@ func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 		State       string
 		Incarnation int64
 	}
-	if errRead != nil || len(data) > maxReadyBody || json.Unmarshal(data, &ready) != nil {
+	if isConnectionError(errRead) {
 		return "down", 0
+	}
+	if errRead != nil || len(data) > maxReadyBody || json.Unmarshal(data, &ready) != nil {
+		return "unknown", 0
 	}
 	switch ready.State {
 	case "serving":
@@ -141,11 +144,11 @@ func (f *forwarder) probe(ctx context.Context, b *backend) (string, int64) {
 			return ready.State, ready.Incarnation
 		}
 	case "draining", "fenced", "standby", "starting":
-		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusOK {
+		if resp.StatusCode == http.StatusServiceUnavailable {
 			return ready.State, ready.Incarnation
 		}
 	}
-	return "down", 0
+	return "unknown", 0
 }
 
 func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason string) {
@@ -159,6 +162,8 @@ func (f *forwarder) transitionLocked(b *backend, state string, inc int64, reason
 		f.log.Info("mark_up", "backend", b.name, "previous", old, "incarnation", inc)
 	case "draining":
 		f.log.Info("draining", "backend", b.name, "previous", old)
+	case "unknown":
+		f.log.Info("unconfirmed_readiness", "backend", b.name, "previous", old)
 	default:
 		if old == "serving" || old == "draining" {
 			b.markDowns++

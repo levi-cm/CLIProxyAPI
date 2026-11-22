@@ -100,3 +100,30 @@ func TestInFlightProbeCannotUndoRequestFailure(t *testing.T) {
 		wait()
 	})
 }
+
+func TestUnconfirmedReadinessSuspendsDispatchWithoutClosingSessions(t *testing.T) {
+	a := site(t, "a", "serving", nil)
+	b := site(t, "b", "serving", nil)
+	f, _ := frontend(t, a, b)
+	sample(t, f, 0)
+	sample(t, f, 1)
+	selected, s := f.acquire(t.Context(), &time.Time{}, true)
+	if selected != f.backends[0] {
+		t.Fatal("A was not selected")
+	}
+	defer s.cancel()
+
+	a.state.Store("unrecognized")
+	sample(t, f, 0)
+	if s.ctx.Err() != nil {
+		t.Fatal("unconfirmed readiness closed an admitted session")
+	}
+	if next, _ := f.acquire(t.Context(), &time.Time{}, false); next != f.backends[1] {
+		t.Fatal("new work did not switch to B")
+	}
+	a.state.Store("fenced")
+	sample(t, f, 0)
+	if s.ctx.Err() != context.Canceled {
+		t.Fatal("confirmed fence did not close the admitted session")
+	}
+}
