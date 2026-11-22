@@ -453,6 +453,28 @@ func TestAuthority(t *testing.T) {
 		}
 	})
 
+	t.Run("StandbyFrameStaysFresh", func(t *testing.T) {
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		_ = f.conn.SetReadDeadline(time.Now().Add(time.Second))
+		dec := json.NewDecoder(f.conn)
+		f.agent.publish()
+		var first, next struct {
+			Seq uint64
+			ipc.Authority
+		}
+		if err := dec.Decode(&first); err != nil {
+			t.Fatal(err)
+		}
+		f.clock.advance(250 * time.Millisecond)
+		f.agent.publish()
+		if err := dec.Decode(&next); err != nil {
+			t.Fatalf("standby IPC became stale: %v", err)
+		}
+		if next.Seq <= first.Seq || next.Role != "standby" || next.Admission != "closed" {
+			t.Fatalf("unexpected standby heartbeat: %+v", next)
+		}
+	})
+
 	t.Run("DisconnectedIPCHang", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())
 		f.arm(t)

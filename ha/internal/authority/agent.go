@@ -234,8 +234,10 @@ func (a *Agent) publishLocked() {
 		}
 	}
 	peer := a.proxy.Peer()
+	// A connected standby also needs fresh frames for the proxy's /ready-k8s.
+	heartbeat := role == "writer" || role == "standby"
 	if value == a.lastFrame && peer.ID == a.lastPeer &&
-		(role != "writer" || now-a.lastPublished < int64(streamPeriod-checkInterval)) {
+		(!heartbeat || now-a.lastPublished < int64(streamPeriod-checkInterval)) {
 		return
 	}
 	a.proxy.Publish(value, a.probedPeer)
