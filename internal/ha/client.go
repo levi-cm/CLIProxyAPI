@@ -676,10 +676,13 @@ func (c *Client) ApplyCommand(op string) error {
 		c.setFlag(func() { c.cmdAdmissionClosed = true })
 	case "freeze_reads":
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.cmdFreezeReads = true
-		errClose := c.closeUpgradesLocked()
-		c.mu.Unlock()
-		return errClose
+		if c.Observe() && !c.terminatingLocked() {
+			c.ObserveLog("ha observe: cannot confirm an enforced freeze")
+			return errors.New("freeze_requires_enforce_mode")
+		}
+		return c.closeUpgradesLocked()
 	case "reopen":
 		c.setFlag(func() { c.cmdAdmissionClosed = false; c.cmdFreezeReads = false })
 	case "pause_background":

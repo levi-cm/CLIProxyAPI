@@ -675,3 +675,21 @@ func TestReplacementWaitsForOutgoingSocketClose(t *testing.T) {
 		t.Fatal("replacement did not retry the close before opening")
 	}
 }
+
+func TestObserveNeverAcknowledgesAnEnforcedFreeze(t *testing.T) {
+	h := startHarness(t, ha.ModeObserve)
+	h.becomeWriter(1, 1, time.Hour)
+	a, err := h.client.Admit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Done()
+	raw, peer := pipeConn(t)
+	a.RegisterHijacked(raw)
+	if ack := h.agent.Command("freeze_reads"); ack["ok"] != false || connClosed(peer) {
+		t.Fatalf("observe freeze = %v, closed = %v", ack, connClosed(peer))
+	}
+	if got := h.agent.Drain()["upgraded"]; got != float64(1) {
+		t.Fatalf("upgraded = %v", got)
+	}
+}
