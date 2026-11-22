@@ -30,14 +30,16 @@ var (
 
 type Result struct {
 	authority.Attempt
-	StartedAt   time.Time  `json:"started_at"`
-	ClosedAt    *time.Time `json:"closed_at,omitempty"`
-	DrainedAt   *time.Time `json:"drained_at,omitempty"`
-	CommittedAt *time.Time `json:"committed_at,omitempty"`
-	FinishedAt  *time.Time `json:"finished_at,omitempty"`
-	Incarnation int64      `json:"target_incarnation,omitempty"`
-	Outcome     string     `json:"outcome"`
-	Error       string     `json:"error,omitempty"`
+	StartedAt         time.Time  `json:"started_at"`
+	ClosedAt          *time.Time `json:"closed_at,omitempty"`
+	DrainedAt         *time.Time `json:"drained_at,omitempty"`
+	FreezeConfirmedAt *time.Time `json:"freeze_confirmed_at,omitempty"`
+	FrozenDrain       *ipc.Drain `json:"frozen_drain,omitempty"`
+	CommittedAt       *time.Time `json:"committed_at,omitempty"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	Incarnation       int64      `json:"target_incarnation,omitempty"`
+	Outcome           string     `json:"outcome"`
+	Error             string     `json:"error,omitempty"`
 }
 
 type Manager struct {
@@ -238,6 +240,10 @@ func (m *Manager) drain(ctx context.Context, start int64, peer uint64, result *R
 	if err != nil || counts.Admitted != 0 || counts.Dispatched != 0 || counts.Upgraded != 0 {
 		return "frozen_drain_failed"
 	}
+	confirmed := time.Now().UTC()
+	result.FreezeConfirmedAt = &confirmed
+	result.FrozenDrain = &counts
+	m.save(*result)
 	return ""
 }
 
