@@ -467,7 +467,7 @@ func (a *Admission) Done() {
 }
 
 func (c *Client) writerLocked(now int64) bool {
-	return c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
+	return now > 0 && c.auth.Role == RoleWriter && now < c.auth.ValidUntilBoottimeNs
 }
 
 func (c *Client) admissionOpenLocked() bool {
@@ -494,8 +494,8 @@ func (c *Client) evaluateLocked(now int64) bool {
 	return writer
 }
 
-// armTimerLocked keeps one timer at valid_until so the proxy fences itself
-// even when the agent goes silent.
+// Go timers use monotonic time, which stops during Linux suspend. Re-read
+// boottime within 250 ms of resuming, or sooner at the known grant deadline.
 func (c *Client) armTimerLocked(writer bool, now int64) {
 	if !writer {
 		if c.timer != nil {
@@ -505,19 +505,24 @@ func (c *Client) armTimerLocked(writer bool, now int64) {
 		}
 		return
 	}
-	deadline := c.auth.ValidUntilBoottimeNs
-	if c.timer != nil && c.timerDeadline == deadline {
+	delay := min(time.Duration(c.auth.ValidUntilBoottimeNs-now), 250*time.Millisecond)
+	deadline := now + int64(delay)
+	if c.timer != nil && c.timerDeadline <= deadline {
 		return
 	}
 	if c.timer != nil {
 		c.timer.Stop()
 	}
 	c.timerDeadline = deadline
-	c.timer = c.clock.AfterFunc(time.Duration(deadline-now), c.onDeadline)
+	c.timer = c.clock.AfterFunc(delay, func() { c.onDeadline(deadline) })
 }
 
-func (c *Client) onDeadline() {
+func (c *Client) onDeadline(deadline int64) {
 	c.mu.Lock()
+	if c.timer == nil || c.timerDeadline != deadline {
+		c.mu.Unlock()
+		return
+	}
 	c.timer = nil
 	c.timerDeadline = 0
 	c.evaluateLocked(c.clock.NowBoottimeNs())

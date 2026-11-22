@@ -531,3 +531,38 @@ func TestFreezeClosesUpgradesBeforeAck(t *testing.T) {
 		t.Fatal("frame freeze failed to close upgrade")
 	}
 }
+
+type suspendClock struct {
+	*hatest.FakeClock // scheduled timers advance on monotonic time
+	elapsed           time.Duration
+}
+
+func (c *suspendClock) NowBoottimeNs() int64 { return c.FakeClock.NowBoottimeNs() + int64(c.elapsed) }
+
+func TestBoottimeRecheckAfterSuspend(t *testing.T) {
+	clock := &suspendClock{FakeClock: hatest.NewFakeClock()}
+	client := ha.New(ha.Options{Clock: clock})
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, 4*time.Second))
+	active, err := client.Admit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Done()
+	raw, peer := pipeConn(t)
+	active.RegisterHijacked(raw)
+	clock.elapsed = 5 * time.Second
+	clock.Advance(250 * time.Millisecond)
+	if active.Context().Err() == nil || !connClosed(peer) {
+		t.Fatal("work survived suspend and a 250 ms timer interval")
+	}
+}
+
+func TestUnavailableBoottimeRefusesWriter(t *testing.T) {
+	clock := hatest.NewFakeClock()
+	client := ha.New(ha.Options{Clock: clock})
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, 4*time.Second))
+	clock.ElapseBoottime(-time.Duration(clock.NowBoottimeNs()))
+	if client.Writer() || client.MayRefresh() || client.AdmissionOpen() {
+		t.Fatal("writer accepted without a boottime reading")
+	}
+}

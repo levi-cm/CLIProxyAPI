@@ -9,7 +9,7 @@ type Timer interface {
 
 // Clock supplies CLOCK_BOOTTIME readings and timers. Tests inject a fake.
 type Clock interface {
-	// NowBoottimeNs returns the current CLOCK_BOOTTIME reading in nanoseconds.
+	// NowBoottimeNs returns the current CLOCK_BOOTTIME reading in nanoseconds, or zero on failure.
 	NowBoottimeNs() int64
 	// AfterFunc calls f in its own goroutine after d.
 	AfterFunc(d time.Duration, f func()) Timer
