@@ -98,7 +98,19 @@ def authority(revision=None):
     if revision is not None:
         args.append(f"--rev={revision}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ETCDCTL_")}
-    raw = json.loads(run(ETCDCTL + args, env=env))
+    # Retain the same historical revision across retries. A transient observer
+    # timeout after the measurement must not leave a hole in authority history.
+    retry_until = time.monotonic() + 20
+    while True:
+        try:
+            raw = json.loads(run(ETCDCTL + args, env=env))
+            break
+        except RuntimeError as error:
+            transient = ("context deadline exceeded", "code = Unavailable", "etcdserver: no leader",
+                         "etcdserver: leader changed")
+            if time.monotonic() >= retry_until or not any(s in str(error) for s in transient):
+                raise
+            time.sleep(0.1)
     rows = raw.get("kvs", [])
     if len(rows) > 1:
         raise RuntimeError("Authority read returned more than one key")
