@@ -31,6 +31,7 @@ type Drain struct {
 	Admitted           int `json:"admitted"`
 	Dispatched         int `json:"dispatched"`
 	BackgroundInflight int `json:"background_inflight"`
+	Upgraded           int `json:"upgraded"`
 }
 
 type Peer struct {
@@ -286,16 +287,22 @@ func (s *Server) writePeer(p *session) {
 		}
 		return encoder.Encode(value)
 	}
+	writeLatest := func() error {
+		p.mu.Lock()
+		value := p.latest
+		p.latest = nil
+		p.mu.Unlock()
+		if value == nil {
+			return nil
+		}
+		return write(value)
+	}
 	for {
 		select {
 		case <-p.done:
 			return
 		case <-p.wake:
-			p.mu.Lock()
-			value := p.latest
-			p.latest = nil
-			p.mu.Unlock()
-			if value != nil && write(value) != nil {
+			if writeLatest() != nil {
 				return
 			}
 		case request := <-p.send:
@@ -304,7 +311,9 @@ func (s *Server) writePeer(p *session) {
 				continue
 			default:
 			}
-			if write(request.value) != nil {
+			// A drain query acknowledges prior state only if its peer
+			// processes the latest published frame before the query.
+			if writeLatest() != nil || write(request.value) != nil {
 				return
 			}
 		}
@@ -369,7 +378,7 @@ func (s *Server) Drain(ctx context.Context, peerID uint64) (Drain, error) {
 	if err != nil {
 		return Drain{}, fmt.Errorf("query proxy drain: %w", err)
 	}
-	if response.drain.Admitted < 0 || response.drain.Dispatched < 0 || response.drain.BackgroundInflight < 0 {
+	if response.drain.Admitted < 0 || response.drain.Dispatched < 0 || response.drain.BackgroundInflight < 0 || response.drain.Upgraded < 0 {
 		return Drain{}, errors.New("invalid proxy drain counters")
 	}
 	return response.drain, nil
@@ -387,12 +396,13 @@ func decodeResponse(kind string, data []byte) (response, error) {
 		Admitted           *int `json:"admitted"`
 		Dispatched         *int `json:"dispatched"`
 		BackgroundInflight *int `json:"background_inflight"`
+		Upgraded           *int `json:"upgraded"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return response{}, err
 	}
-	if wire.Admitted == nil || wire.Dispatched == nil || wire.BackgroundInflight == nil {
+	if wire.Admitted == nil || wire.Dispatched == nil || wire.BackgroundInflight == nil || wire.Upgraded == nil {
 		return response{}, errors.New("missing proxy drain counters")
 	}
-	return response{kind: kind, drain: Drain{*wire.Admitted, *wire.Dispatched, *wire.BackgroundInflight}}, nil
+	return response{kind: kind, drain: Drain{*wire.Admitted, *wire.Dispatched, *wire.BackgroundInflight, *wire.Upgraded}}, nil
 }

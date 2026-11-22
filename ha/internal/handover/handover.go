@@ -220,15 +220,14 @@ func (m *Manager) drain(ctx context.Context, start int64, peer uint64, result *R
 	if err := m.proxy.Command(ctx, peer, "freeze_reads"); err != nil {
 		return "freeze_reads_failed"
 	}
-	counts, err := m.proxy.Drain(ctx, peer)
-	if err != nil || counts.Admitted != 0 || counts.Dispatched != 0 {
-		return "frozen_drain_failed"
-	}
 	if !m.agent.FenceTransfer(result.FromIncarnation, result.ID, peer) {
 		return "source_not_serving"
 	}
-	if err := m.proxy.Command(ctx, peer, "fence_now"); err != nil {
-		return "fence_unconfirmed"
+	// IPC sends the fenced frame before this query. Its reply confirms the
+	// proxy has processed the fence without latching it into retirement.
+	counts, err := m.proxy.Drain(ctx, peer)
+	if err != nil || counts.Admitted != 0 || counts.Dispatched != 0 || counts.Upgraded != 0 {
+		return "frozen_drain_failed"
 	}
 	return ""
 }

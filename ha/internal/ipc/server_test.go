@@ -87,3 +87,10 @@ func TestIPCProtocol(t *testing.T) {
 		t.Fatalf("reconnect lost the handover state: %+v", reconnect)
 	}
 }
+
+func TestDrainRequiresUpgradeCount(t *testing.T) {
+	wire := []byte(`{"admitted":0,"dispatched":0,"background_inflight":0}`)
+	if _, err := decodeResponse("drain", wire); err == nil {
+		t.Fatal("legacy drain reply was treated as proof that upgraded sockets are closed")
+	}
+}
