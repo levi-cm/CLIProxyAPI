@@ -2,7 +2,7 @@
 import argparse
 from contextlib import nullcontext
 import csv
-import http.client
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -44,7 +44,7 @@ def http(url, *, key=None, data=None, timeout=0.5, headers=None):
     except HTTPError as error:
         error.close()
         return error.code, b""
-    except (OSError, URLError, http.client.HTTPException):
+    except (OSError, URLError, HTTPException):
         return 0, b""
 
 
