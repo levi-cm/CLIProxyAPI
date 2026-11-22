@@ -18,6 +18,7 @@ import (
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha/hatest"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -217,20 +218,28 @@ func TestHARefusedManagementRoutes(t *testing.T) {
 			t.Errorf("allowed write %s is not a registered route", key)
 		}
 	}
-	// Reads are never refused.
-	for key := range registered {
-		method, path, _ := strings.Cut(key, " ")
-		if (method == http.MethodGet || method == http.MethodHead) && haRefusedManagementRoute(method, path) {
-			t.Errorf("read route %s refused", key)
+	// These GET handlers initiate or complete an asynchronous credential write.
+	for _, path := range []string{"/v8/management/oauth/auth-url", "/v8/management/oauth/callback", "/v0/management/anthropic-auth-url", "/v0/management/codex-auth-url", "/v0/management/antigravity-auth-url", "/v0/management/kimi-auth-url", "/v0/management/kimi-ai-auth-url", "/v0/management/xai-auth-url", "/v0/management/devin-auth-url", "/v0/management/meta-auth-url"} {
+		if !registered["GET "+path] || !haRefusedManagementRoute(http.MethodGet, path) {
+			t.Errorf("missing policy for GET %s", path)
 		}
 	}
 
-	// A refused route answers 503 with the marker even on the writer, before management auth.
+	// A permanent policy denial must never ask the forwarder to replay.
 	request := httptest.NewRequest(http.MethodPost, "/v8/management/credentials", strings.NewReader(`{}`))
 	request.RemoteAddr = "127.0.0.1:1234"
 	recorder := httptest.NewRecorder()
 	server.engine.ServeHTTP(recorder, request)
-	assertNotAdmitted(t, recorder, "management_write_refused")
+	for _, role := range []string{"writer", "standby"} {
+		if role == "standby" {
+			client.ApplyAuthority(ha.Authority{Seq: 2, Role: ha.RoleStandby})
+			recorder = serveHA(server.engine, http.MethodPost, "/v8/management/credentials")
+		}
+		if recorder.Code != http.StatusForbidden || recorder.Header().Get(ha.NotAdmittedHeader) != "" || recorder.Header().Get("Retry-After") != "" || recorder.Body.String() != `{"error":"refused_in_ha_mode"}` {
+			t.Fatalf("%s policy denial = %d %v %s", role, recorder.Code, recorder.Header(), recorder.Body)
+		}
+	}
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 3, 2, time.Hour))
 
 	// An allowed management route passes Gate H (and then fails management auth instead).
 	recorder = serveHA(server.engine, http.MethodGet, "/v8/management/config")
@@ -249,7 +258,12 @@ func TestHARefusedManagementRouteClassification(t *testing.T) {
 		{http.MethodPut, "/v8/management/some-new-config", true},
 		{http.MethodPatch, "/v0/management/anything", true},
 		{http.MethodDelete, "/v8/management/oauth/session", false},
-		{http.MethodPost, "/v8/management/oauth/siwc/bind", false},
+		{http.MethodPost, "/v8/management/oauth/siwc/bind", true},
+		{http.MethodPost, "/v8/management/oauth/callback", true},
+		{http.MethodGet, "/v8/management/oauth/callback", true},
+		{http.MethodGet, "/v8/management/oauth/auth-url", true},
+		{http.MethodGet, "/v0/management/codex-auth-url", true},
+		{http.MethodGet, "/v8/management/oauth/siwc/status", false},
 		{http.MethodGet, "/v8/management/config", false},
 		{http.MethodPut, "/v1/not-management", false},
 	} {
@@ -389,7 +403,7 @@ func TestHAProbeStates(t *testing.T) {
 		return engine
 	}
 
-	client, clock := newHAClient(ha.ModeEnforce)
+	client, agent, clock := startHAWithAgent(t)
 	engine := newProbeEngine(client)
 	check(t, engine, want{http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable, ha.StateStarting}, 0)
 
@@ -404,7 +418,8 @@ func TestHAProbeStates(t *testing.T) {
 
 	standby := hatest.WriterAuthority(clock, 2, 5, time.Hour)
 	standby.Role = ha.RoleStandby
-	client.ApplyAuthority(standby)
+	agent.SendAuthority(standby)
+	agent.Drain()
 	check(t, engine, want{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK, ha.StateStandby}, 5)
 
 	_ = client.ApplyCommand("fence_now")
@@ -441,4 +456,123 @@ func TestHAOffInstallsNothing(t *testing.T) {
 	if got := len(onServer.engine.Handlers); got != offHandlers+1 {
 		t.Fatalf("global middleware count: HA on %d, HA off %d; want exactly one more", got, offHandlers)
 	}
+}
+
+type haHijackRecorder struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (w *haHijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+func TestHAFenceClosesUpgradeAfterHandlerReturns(t *testing.T) {
+	client, agent, clock := startHAWithAgent(t)
+	agent.SendAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	agent.Drain()
+	engine := gin.New()
+	engine.Use(haGateMiddleware(client))
+	var relay net.Conn
+	engine.GET("/v1/ws", func(c *gin.Context) {
+		var err error
+		relay, _, err = c.Writer.Hijack()
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	engine.ServeHTTP(&haHijackRecorder{httptest.NewRecorder(), server}, httptest.NewRequest(http.MethodGet, "/v1/ws", nil))
+	defer relay.Close()
+	if drain := agent.Drain(); drain["admitted"] != float64(0) {
+		t.Fatalf("drain = %v", drain)
+	}
+	if result := agent.Command("fence_now"); result["ok"] != true {
+		t.Fatalf("fence = %v", result)
+	}
+	_ = peer.SetReadDeadline(time.Unix(1, 0))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("relay still open after fence: %v", err)
+	}
+}
+
+func TestHAStandbyReadinessNeedsFreshSession(t *testing.T) {
+	client, agent, clock := startHAWithAgent(t)
+	client.MarkStarted()
+	engine := gin.New()
+	registerHAProbes(engine, client)
+	check := func(want int) {
+		t.Helper()
+		r := serveHA(engine, http.MethodGet, "/ready-k8s")
+		if r.Code != want {
+			t.Fatalf("/ready-k8s = %d %s, want %d", r.Code, r.Body.String(), want)
+		}
+	}
+	frame := ha.Authority{Seq: 1, Role: ha.RoleStandby}
+	agent.SendAuthority(frame)
+	agent.Drain()
+	check(200)
+	clock.Advance(time.Second)
+	check(503)
+	agent.SendAuthority(frame)
+	agent.Drain()
+	check(200)
+	agent.CloseConn()
+	hatest.WaitFor(t, "standby disconnect", func() bool { return !client.Connected() })
+	check(503)
+	agent.Accept()
+	check(503)
+	agent.SendAuthority(hatest.WriterAuthority(clock, 2, 1, 4*time.Second))
+	agent.Drain()
+	agent.CloseConn()
+	hatest.WaitFor(t, "writer disconnect", func() bool { return !client.Connected() })
+	clock.Advance(2 * time.Second)
+	check(200)
+	clock.Advance(2 * time.Second)
+	check(503)
+}
+
+func TestHAProbesBeforeHomeHeartbeat(t *testing.T) {
+	prev := home.Current()
+	home.ClearCurrent()
+	t.Cleanup(func() { home.SetCurrent(prev) })
+	client, clock := newHAClient(ha.ModeEnforce)
+	client.MarkStarted()
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	installHADefault(t, client)
+	cfg := &proxyconfig.Config{}
+	cfg.Home.Enabled = true
+	s := newTestServerWithConfig(t, cfg)
+	for _, path := range []string{"/livez", "/startupz", "/readyz", "/ready-k8s"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			if r := serveHA(s.engine, method, path); r.Code != 200 || r.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s = %d %s", method, path, r.Code, r.Body)
+			}
+		}
+	}
+	if r := serveHA(s.engine, "GET", "/v1/models"); r.Code != 503 {
+		t.Fatal("fixture business route bypassed Home")
+	}
+}
+
+func TestHAFrozenHijackReturnsNoBufferedReader(t *testing.T) {
+	client, clock := newHAClient(ha.ModeEnforce)
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	engine := gin.New()
+	engine.Use(haGateMiddleware(client))
+	engine.GET("/v1/ws", func(c *gin.Context) {
+		if err := client.ApplyCommand("freeze_reads"); err != nil {
+			t.Fatal(err)
+		}
+		conn, rw, err := c.Writer.Hijack()
+		if err == nil || rw != nil || conn != nil {
+			t.Error("frozen handler received the hijacked connection or its buffered reader")
+		}
+	})
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	engine.ServeHTTP(&haHijackRecorder{httptest.NewRecorder(), raw}, httptest.NewRequest(http.MethodGet, "/v1/ws", nil))
 }

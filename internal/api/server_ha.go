@@ -42,6 +42,8 @@ var haRefusedManagementPosts = map[string]bool{
 	"/v8/management/requests/api-call":         true,
 	"/v8/management/credentials":               true,
 	"/v8/management/oauth/import":              true,
+	"/v8/management/oauth/siwc/bind":           true,
+	"/v8/management/oauth/callback":            true,
 }
 
 // haAllowedManagementWrites are PUT/PATCH/DELETE routes that stay allowed: they
@@ -76,6 +78,11 @@ func haRefusedManagementRoute(method, fullPath string) bool {
 		return false
 	}
 	switch method {
+	case http.MethodGet:
+		// These login initiators and the SIWC callback can launch a
+		// credential write that outlives the HTTP request.
+		return fullPath == "/v8/management/oauth/auth-url" || fullPath == "/v8/management/oauth/callback" ||
+			(strings.HasPrefix(fullPath, "/v0/management/") && strings.HasSuffix(fullPath, "-auth-url"))
 	case http.MethodPost:
 		return haRefusedManagementPosts[fullPath]
 	case http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -109,7 +116,8 @@ func haGateMiddleware(client *ha.Client) gin.HandlerFunc {
 		}
 		if haRefusedManagementRoute(c.Request.Method, c.FullPath()) {
 			if !client.Observe() {
-				haRefuse(c, "management_write_refused")
+				closeUnconsumedRequestOnAbort(c)
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "refused_in_ha_mode"})
 				return
 			}
 			client.ObserveLog("ha observe: would refuse management route", log.Fields{"method": c.Request.Method, "route": c.FullPath()})
@@ -179,7 +187,10 @@ func (w *haResponseWriter) FlushError() error {
 func (w *haResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, errHijack := w.ResponseWriter.Hijack()
 	if errHijack == nil {
-		w.admission.RegisterHijacked(conn)
+		conn = w.admission.RegisterHijacked(conn)
+		if conn == nil {
+			return nil, nil, net.ErrClosed
+		}
 	}
 	return conn, rw, errHijack
 }

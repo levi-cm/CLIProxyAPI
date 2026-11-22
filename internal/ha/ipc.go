@@ -25,11 +25,12 @@ const maxMessageBytes = 1 << 20
 
 // inbound is any message the agent sends; unknown fields are ignored.
 type inbound struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	Op    string `json:"op"`
-	What  string `json:"what"`
-	Error string `json:"error"`
+	Type   string `json:"type"`
+	ID     string `json:"id"`
+	Op     string `json:"op"`
+	Reason string `json:"reason"`
+	What   string `json:"what"`
+	Error  string `json:"error"`
 	Authority
 }
 
@@ -52,6 +53,7 @@ type drainMsg struct {
 	ID                 string `json:"id"`
 	Admitted           int64  `json:"admitted"`
 	Dispatched         int64  `json:"dispatched"`
+	Upgraded           int    `json:"upgraded"`
 	BackgroundInflight int64  `json:"background_inflight"`
 }
 
@@ -66,6 +68,9 @@ type errorMsg struct {
 // valid_until unless a reconnected agent extends it. When ctx ends the client
 // fences, because the process is shutting down.
 func (c *Client) Run(ctx context.Context) {
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
 	backoff := reconnectMin
 	dialer := net.Dialer{}
 	failures := 0
@@ -108,6 +113,13 @@ func (c *Client) serveConn(ctx context.Context, conn net.Conn) error {
 	c.mu.Lock()
 	c.connected = true
 	c.sessionFresh = true
+	// Keep the effective handover restrictions until this session supplies
+	// its first frame. Commands from the old connection end here.
+	if c.cmdAdmissionClosed {
+		c.auth.Admission = "closed"
+	}
+	c.auth.FreezeReads = c.auth.FreezeReads || c.cmdFreezeReads
+	c.cmdAdmissionClosed, c.cmdFreezeReads, c.backgroundPaused = false, false, false
 	c.mu.Unlock()
 	c.writeMu.Lock()
 	c.ipcConn = conn
@@ -158,7 +170,13 @@ func (c *Client) handle(msg inbound) error {
 		return nil
 	case "command":
 		result := commandResultMsg{Type: "command_result", ID: msg.ID, OK: true}
-		if errCommand := c.ApplyCommand(msg.Op); errCommand != nil {
+		var errCommand error
+		if msg.Op == "fence_now" && msg.Reason == "retire" {
+			errCommand = c.fenceNow("retire")
+		} else {
+			errCommand = c.ApplyCommand(msg.Op)
+		}
+		if errCommand != nil {
 			result.OK = false
 			result.Error = errCommand.Error()
 		}
@@ -167,8 +185,11 @@ func (c *Client) handle(msg inbound) error {
 		if msg.What != "drain" {
 			return c.send(errorMsg{Type: "error", ID: msg.ID, Error: "unknown_query"})
 		}
+		c.mu.Lock()
 		admitted, dispatched, background := c.Counters()
-		return c.send(drainMsg{Type: "drain", ID: msg.ID, Admitted: admitted, Dispatched: dispatched, BackgroundInflight: background})
+		reply := drainMsg{Type: "drain", ID: msg.ID, Admitted: admitted, Dispatched: dispatched, BackgroundInflight: background, Upgraded: len(c.conns)}
+		c.mu.Unlock()
+		return c.send(reply)
 	case "error":
 		log.WithFields(log.Fields{"component": "ha", "id": msg.ID, "error": msg.Error}).Warn("ha: agent reported an error")
 		return nil
@@ -198,9 +219,8 @@ func (c *Client) onDisconnect(cause error) {
 	c.mu.Lock()
 	c.connected = false
 	deadline := c.auth.ValidUntilBoottimeNs
-	_, fence := c.evaluateLocked()
+	c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
-	fence()
 	entry := log.WithFields(log.Fields{"component": "ha", "valid_until_boottime_ns": deadline})
 	if cause != nil {
 		entry = entry.WithError(cause)

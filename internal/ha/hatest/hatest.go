@@ -272,3 +272,10 @@ func WaitFor(t testing.TB, what string, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// ElapseBoottime simulates suspend or a delayed timer callback.
+func (c *FakeClock) ElapseBoottime(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now += int64(d)
+}

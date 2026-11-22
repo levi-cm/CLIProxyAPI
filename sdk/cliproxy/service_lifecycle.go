@@ -93,7 +93,10 @@ func (s *Service) Run(ctx context.Context) error {
 
 	s.applyRetryConfig(cfg)
 	s.configureCooldownStateStore(cfg)
-	s.startHA(ctx)
+	haClient, errHA := s.startHA(ctx)
+	if errHA != nil {
+		return errHA
+	}
 
 	s.registerPluginAuthParser()
 	if s.coreManager != nil && !homeEnabled {
@@ -251,7 +254,9 @@ func (s *Service) Run(ctx context.Context) error {
 		go s.runAntigravityModelRefresh(ctx)
 	}
 
-	s.markHAStarted()
+	if haClient != nil {
+		haClient.MarkStarted()
+	}
 	select {
 	case <-ctx.Done():
 		log.Debug("service context cancelled, shutting down...")
@@ -276,6 +281,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	}
 	var shutdownErr error
 	s.shutdownOnce.Do(func() {
+		defer s.stopHA()
 		if ctx == nil {
 			ctx = context.Background()
 		}

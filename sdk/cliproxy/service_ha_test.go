@@ -26,7 +26,8 @@ func installHADefaultForTest(t *testing.T, client *ha.Client) {
 }
 
 type haRefreshExecutor struct {
-	refreshCalls atomic.Int64
+	refreshCalls  atomic.Int64
+	beforeRefresh func()
 }
 
 func (e *haRefreshExecutor) Identifier() string { return "ha-test" }
@@ -41,6 +42,9 @@ func (e *haRefreshExecutor) ExecuteStream(context.Context, *coreauth.Auth, clipr
 
 func (e *haRefreshExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
 	e.refreshCalls.Add(1)
+	if e.beforeRefresh != nil {
+		e.beforeRefresh()
+	}
 	updated := auth.Clone()
 	updated.Metadata = map[string]any{"access_token": "fixture-new-access", "refresh_token": "fixture-refresh"}
 	return updated, nil
@@ -213,13 +217,12 @@ func TestGateRAllowsWriterAndObserve(t *testing.T) {
 
 func TestStartHAFromEnvOff(t *testing.T) {
 	installHADefaultForTest(t, nil)
-	if client := startHAFromEnv(context.Background(), func(string) string { return "" }); client != nil {
+	if client, err := (&Service{}).startHAFromEnv(context.Background(), func(string) string { return "" }); client != nil || err != nil {
 		t.Fatal("HA client created without CLIPROXY_HA_SOCKET")
 	}
 	if ha.Default() != nil {
 		t.Fatal("ha.Default set with HA off")
 	}
-	(&Service{}).markHAStarted() // must be a no-op
 }
 
 func TestStartHAFromEnvConnectsToAgent(t *testing.T) {
@@ -228,7 +231,12 @@ func TestStartHAFromEnvConnectsToAgent(t *testing.T) {
 	env := map[string]string{ha.EnvSocket: agent.Path, ha.EnvMode: "observe"}
 	ctx, cancel := context.WithCancel(context.Background())
 
-	client := startHAFromEnv(ctx, func(k string) string { return env[k] })
+	s := &Service{}
+	client, err := s.startHAFromEnv(ctx, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.stopHA)
 	if client == nil || ha.Default() != client || client.Mode() != ha.ModeObserve {
 		t.Fatalf("client=%v default=%v", client, ha.Default())
 	}
@@ -247,14 +255,128 @@ func TestStartHAFromEnvConnectsToAgent(t *testing.T) {
 		t.Fatal("authority from the agent not applied")
 	}
 
-	if again := startHAFromEnv(ctx, func(k string) string { return env[k] }); again != client {
+	if again, errAgain := s.startHAFromEnv(ctx, func(k string) string { return env[k] }); errAgain != nil || again != client {
 		t.Fatal("second start must reuse the installed client")
 	}
 	if client.Started() {
 		t.Fatal("started before markHAStarted")
 	}
-	(&Service{}).markHAStarted()
+	client.MarkStarted()
 	if !client.Started() {
 		t.Fatal("markHAStarted did not mark the client")
+	}
+}
+
+type observedHAClock struct {
+	*hatest.FakeClock
+	read  chan struct{}
+	armed atomic.Bool
+}
+
+func (c *observedHAClock) NowBoottimeNs() int64 {
+	now := c.FakeClock.NowBoottimeNs()
+	if c.armed.Swap(false) {
+		close(c.read)
+	}
+	return now
+}
+
+func TestGateRRechecksQueuedRefresh(t *testing.T) {
+	for _, change := range []string{"deadline", "margin", "incarnation"} {
+		t.Run(change, func(t *testing.T) {
+			clock := &observedHAClock{FakeClock: hatest.NewFakeClock(), read: make(chan struct{})}
+			client := ha.New(ha.Options{Clock: clock})
+			client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, 10*time.Second))
+			installHADefaultForTest(t, client)
+			f := newHARefreshFixture(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			f.executor.beforeRefresh = func() {
+				if f.executor.refreshCalls.Load() == 1 {
+					close(entered)
+					<-release
+				}
+			}
+			first, second := make(chan error, 1), make(chan error, 1)
+			refresh := func(result chan<- error) {
+				_, err := f.manager.ForceRefreshAuth(context.Background(), f.id)
+				result <- err
+			}
+			go refresh(first)
+			<-entered // first caller holds the per-credential lock
+			before := f.state(t)
+			clock.armed.Store(true)
+			go refresh(second)
+			<-clock.read          // second caller sampled the original writer while the lock was held
+			_ = client.Snapshot() // synchronize with the completed Gate R check
+			switch change {
+			case "deadline":
+				clock.Advance(10 * time.Second)
+			case "margin":
+				clock.Advance(9 * time.Second)
+			case "incarnation":
+				client.ApplyAuthority(hatest.WriterAuthority(clock, 2, 2, 10*time.Second))
+			}
+			close(release)
+			if err := <-first; err != nil {
+				t.Fatalf("first refresh: %v", err)
+			}
+			if err := <-second; !errors.Is(err, ha.ErrNotWriter) {
+				t.Fatalf("queued refresh = %v, want quiet refusal", err)
+			}
+			after := f.state(t)
+			if f.executor.refreshCalls.Load() != 1 || after.Saves != before.Saves+1 || after.RefreshFailures != 0 || after.LastError != nil || after.RequiresSignIn {
+				t.Fatalf("extra executor call or credential mutation: calls=%d, state=%+v", f.executor.refreshCalls.Load(), after)
+			}
+		})
+	}
+}
+
+func TestHAServiceTeardownAndRestart(t *testing.T) {
+	installHADefaultForTest(t, nil)
+	agent := hatest.NewAgent(t)
+	t.Setenv(ha.EnvSocket, agent.Path)
+	first := &Service{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := first.startHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(first.stopHA)
+	agent.Accept()
+	previous := ha.Default()
+	previous.MarkStarted()
+	if err := first.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ha.Default() != nil || previous.Connected() {
+		t.Fatal("Shutdown returned with stale HA client or live IPC session")
+	}
+	second := &Service{}
+	if _, err := second.startHA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(second.stopHA)
+	agent.Accept()
+	defer second.Shutdown(context.Background())
+	client := ha.Default()
+	if client == nil || client == previous || client.Started() {
+		t.Fatal("restart did not install a fresh client")
+	}
+	replacement := ha.New(ha.Options{})
+	ha.SetDefault(replacement)
+	if err := second.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if client.Connected() || ha.Default() != replacement {
+		t.Fatal("shutdown stopped or cleared the wrong client")
+	}
+	ha.SetDefault(nil)
+	t.Setenv(ha.EnvSocket, "")
+	off := &Service{}
+	if client, err := off.startHA(ctx); client != nil || err != nil {
+		t.Fatalf("HA off: %v %v", client, err)
+	}
+	if ha.Default() != nil {
+		t.Fatal("HA-off restart installed a client")
 	}
 }

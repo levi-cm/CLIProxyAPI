@@ -1232,7 +1232,8 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if m == nil {
 		return nil, errors.New("auth manager is nil")
 	}
-	if errGate := ha.RefreshGate(); errGate != nil {
+	grant, errGate := ha.BeginRefresh()
+	if errGate != nil {
 		return nil, errGate // Gate R: quiet refusal, no auth state change.
 	}
 	forceRefresh := isForceRefreshContext(ctx)
@@ -1247,10 +1248,6 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if id == "" {
 		return nil, errors.New("auth id is empty")
 	}
-	if failedAccessToken != "" {
-		m.markRejectedAccessToken(id, failedAccessToken)
-	}
-
 	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})
 	lock, _ := lockValue.(*authRefreshLock)
 	if lock == nil {
@@ -1259,6 +1256,12 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 	lock.mu.Lock()
 	defer lock.mu.Unlock()
+	if errRecheck := grant.Recheck(); errRecheck != nil {
+		return nil, errRecheck
+	}
+	if failedAccessToken != "" {
+		m.markRejectedAccessToken(id, failedAccessToken)
+	}
 
 	m.mu.RLock()
 	auth := m.auths[id].Clone()
@@ -1370,7 +1373,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 
 	base := auth.Clone()
-	updated, err := exec.Refresh(ctx, base.Clone())
+	input := base.Clone()
+	if errRecheck := grant.Recheck(); errRecheck != nil {
+		return nil, errRecheck
+	}
+	updated, err := exec.Refresh(ctx, input)
 	now := time.Now()
 	if err != nil && errors.Is(err, context.Canceled) {
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
