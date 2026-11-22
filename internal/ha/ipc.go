@@ -52,6 +52,7 @@ type drainMsg struct {
 	ID                 string `json:"id"`
 	Admitted           int64  `json:"admitted"`
 	Dispatched         int64  `json:"dispatched"`
+	Upgraded           int    `json:"upgraded"`
 	BackgroundInflight int64  `json:"background_inflight"`
 }
 
@@ -167,8 +168,11 @@ func (c *Client) handle(msg inbound) error {
 		if msg.What != "drain" {
 			return c.send(errorMsg{Type: "error", ID: msg.ID, Error: "unknown_query"})
 		}
+		c.mu.Lock()
 		admitted, dispatched, background := c.Counters()
-		return c.send(drainMsg{Type: "drain", ID: msg.ID, Admitted: admitted, Dispatched: dispatched, BackgroundInflight: background})
+		reply := drainMsg{Type: "drain", ID: msg.ID, Admitted: admitted, Dispatched: dispatched, BackgroundInflight: background, Upgraded: len(c.conns)}
+		c.mu.Unlock()
+		return c.send(reply)
 	case "error":
 		log.WithFields(log.Fields{"component": "ha", "id": msg.ID, "error": msg.Error}).Warn("ha: agent reported an error")
 		return nil

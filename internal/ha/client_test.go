@@ -482,3 +482,52 @@ func TestWriterReplacementFencesOutgoingGrant(t *testing.T) {
 		})
 	}
 }
+
+func TestFreezeClosesUpgradesBeforeAck(t *testing.T) {
+	h := startHarness(t, ha.ModeEnforce)
+	h.becomeWriter(1, 1, time.Hour)
+	open := func() (*ha.Admission, net.Conn, net.Conn) {
+		a, err := h.client.Admit(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, peer := pipeConn(t)
+		return a, a.RegisterHijacked(raw), peer
+	}
+	active, _, peer := open()
+	defer active.Done()
+	relay, owned, _ := open()
+	relay.Done()
+	if got := h.agent.Drain()["upgraded"]; got != float64(2) {
+		t.Fatalf("upgraded = %v, want 2", got)
+	}
+	if err := owned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.agent.Drain()["upgraded"]; got != float64(1) {
+		t.Fatalf("upgraded after caller close = %v", got)
+	}
+	if result := h.agent.Command("freeze_reads"); result["ok"] != true || !connClosed(peer) || active.Context().Err() == nil {
+		t.Fatalf("ack before close and cancellation: %v", result)
+	}
+	if drain := h.agent.Drain(); drain["upgraded"] != float64(0) || drain["admitted"] != float64(0) {
+		t.Fatalf("drain after freeze = %v", drain)
+	}
+	late, _, latePeer := open()
+	defer late.Done()
+	if !connClosed(latePeer) {
+		t.Fatal("upgrade accepted during freeze")
+	}
+	h.agent.Command("reopen")
+	reopened, _, reopenedPeer := open()
+	defer reopened.Done()
+	if connClosed(reopenedPeer) {
+		t.Fatal("upgrade stayed frozen after reopen")
+	}
+	frame := hatest.WriterAuthority(h.clock, 2, 1, time.Hour)
+	frame.FreezeReads = true
+	h.agent.SendAuthority(frame)
+	if got := h.agent.Drain()["upgraded"]; got != float64(0) || !connClosed(reopenedPeer) {
+		t.Fatal("frame freeze failed to close upgrade")
+	}
+}

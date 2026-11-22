@@ -377,14 +377,14 @@ func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 		c.admitted.Add(-1)
 	}
 	tracked := &hijackedConn{Conn: conn, admission: a}
-	closeNow := a.done || (a.fenced && c.mode == ModeEnforce)
-	if !closeNow {
-		c.conns[a.id] = tracked
+	c.conns[a.id] = tracked
+	if a.done || (c.mode == ModeEnforce && (a.fenced || c.cmdFreezeReads || c.auth.FreezeReads)) {
+		a.cancel()
+		if errClose := tracked.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+			log.WithError(errClose).Warn("ha: close refused upgrade")
+		}
 	}
 	c.mu.Unlock()
-	if closeNow {
-		closeConn(tracked)
-	}
 	return tracked
 }
 
@@ -403,7 +403,7 @@ func (conn *hijackedConn) Close() error {
 func (conn *hijackedConn) closeLocked() error {
 	a := conn.admission
 	err := conn.Conn.Close()
-	if a.c.conns[a.id] == conn {
+	if (err == nil || errors.Is(err, net.ErrClosed)) && a.c.conns[a.id] == conn {
 		delete(a.c.conns, a.id)
 	}
 	return err
@@ -507,11 +507,27 @@ func (c *Client) fenceLocked(reason string) {
 		a.fenced = true
 		a.cancel()
 	}
+	if errClose := c.closeUpgradesLocked(); errClose != nil {
+		log.WithError(errClose).Warn("ha: fence hijacked connections")
+	}
+}
+
+// Gate H owns the raw connection, not the WebSocket writer. Injecting a 1012
+// frame here could interleave with a data frame or precede the handshake.
+func (c *Client) closeUpgradesLocked() error {
+	if c.mode == ModeObserve {
+		return nil
+	}
+	for _, conn := range c.conns {
+		conn.admission.cancel()
+	}
+	var err error
 	for _, conn := range c.conns {
 		if errClose := conn.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
-			log.WithError(errClose).Debug("ha: close hijacked connection")
+			err = errors.Join(err, errClose)
 		}
 	}
+	return err
 }
 
 // fenceNow drops writer status immediately and fences admitted work.
@@ -552,6 +568,11 @@ func (c *Client) ApplyAuthority(msg Authority) {
 		log.WithFields(log.Fields{"component": "ha", "agent_mode": msg.Mode, "proxy_mode": c.mode}).Warn("ha: agent mode differs from CLIPROXY_HA_MODE; proxy mode applies")
 	}
 	c.auth = msg
+	if msg.FreezeReads {
+		if errClose := c.closeUpgradesLocked(); errClose != nil {
+			log.WithError(errClose).Warn("ha: freeze hijacked connections")
+		}
+	}
 	c.evaluateLocked(c.clock.NowBoottimeNs())
 	c.mu.Unlock()
 }
@@ -569,7 +590,11 @@ func (c *Client) ApplyCommand(op string) error {
 	case "close_admission":
 		c.setFlag(func() { c.cmdAdmissionClosed = true })
 	case "freeze_reads":
-		c.setFlag(func() { c.cmdFreezeReads = true })
+		c.mu.Lock()
+		c.cmdFreezeReads = true
+		errClose := c.closeUpgradesLocked()
+		c.mu.Unlock()
+		return errClose
 	case "reopen":
 		c.setFlag(func() { c.cmdAdmissionClosed = false; c.cmdFreezeReads = false })
 	case "pause_background":
@@ -587,12 +612,6 @@ func (c *Client) setFlag(set func()) {
 	c.mu.Lock()
 	set()
 	c.mu.Unlock()
-}
-
-func closeConn(conn net.Conn) {
-	if errClose := conn.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
-		log.WithError(errClose).Debug("ha: close hijacked connection")
-	}
 }
 
 var defaultClient atomic.Pointer[Client]
