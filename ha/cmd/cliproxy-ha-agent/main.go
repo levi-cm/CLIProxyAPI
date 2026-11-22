@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/authority"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/clock"
@@ -110,11 +111,15 @@ func run(ctx context.Context, args []string) error {
 	case err = <-failures:
 	}
 	stopRuntime()
-	shutdown, cancel := context.WithTimeout(services, authority.ShutdownBudget(cfg))
-	defer cancel()
-	errFence := agent.Shutdown(shutdown)
-	stopServices()
-	errHTTP := server.Shutdown(shutdown)
+	errShutdown := shutdownAgent(ctx, authority.ShutdownBudget(cfg), agent.Shutdown, server.Shutdown, stopServices)
 	<-done
-	return errors.Join(err, errFence, errHTTP)
+	return errors.Join(err, errShutdown)
+}
+
+func shutdownAgent(ctx context.Context, budget time.Duration, withdraw, closeHTTP func(context.Context) error, stopServices context.CancelFunc) error {
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
+	errFence := withdraw(shutdown)
+	stopServices()
+	return errors.Join(errFence, closeHTTP(shutdown))
 }

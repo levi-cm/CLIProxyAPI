@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRetireCLI(t *testing.T) {
@@ -46,5 +48,20 @@ func TestRetireCLI(t *testing.T) {
 		}
 	default:
 		t.Fatal("retire CLI did not call the admin listener")
+	}
+}
+
+func TestShutdownContextSurvivesServiceCancellation(t *testing.T) {
+	services, stopServices := context.WithCancel(t.Context())
+	defer stopServices()
+	withdraw := func(ctx context.Context) error { return ctx.Err() }
+	closeHTTP := func(ctx context.Context) error {
+		if services.Err() != context.Canceled {
+			t.Fatal("agent services were still running at HTTP shutdown")
+		}
+		return ctx.Err()
+	}
+	if err := shutdownAgent(services, time.Second, withdraw, closeHTTP, stopServices); err != nil {
+		t.Fatalf("routine shutdown returned %v", err)
 	}
 }
