@@ -90,6 +90,7 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       shareProcessNamespace: true
+      terminationGracePeriodSeconds: 15
       automountServiceAccountToken: false
       tolerations:
         - key: node.kubernetes.io/not-ready
@@ -111,6 +112,10 @@ spec:
           imagePullPolicy: Never
           command: ["/CLIProxyAPI/CLIProxyAPI"]
           args: ["--config", "/CLIProxyAPI/config.yaml", "--local-model"]
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "2"]
           env:
             - name: CLIPROXY_HA_SOCKET
               value: /run/cliproxy-ha/agent.sock
@@ -158,6 +163,10 @@ spec:
           imagePullPolicy: Never
           command: ["/usr/local/bin/cliproxy-ha-agent"]
           args: ["--config", "/etc/cliproxy-ha/agent.yaml"]
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/usr/local/bin/cliproxy-ha-agent", "retire", "--config", "/etc/cliproxy-ha/agent.yaml"]
           env:
             - name: CLIPROXY_HA_MODE
               value: "$HA_MODE"

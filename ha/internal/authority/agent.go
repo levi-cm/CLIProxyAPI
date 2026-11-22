@@ -3,10 +3,7 @@ package authority
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
-	"os"
-	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -38,6 +35,7 @@ type Agent struct {
 
 	mu          sync.Mutex
 	stopped     bool
+	retired     bool
 	role        string
 	holder      string
 	lease       clientv3.LeaseID
@@ -59,13 +57,17 @@ type Agent struct {
 	healthySince int64
 	cooldown     bool
 
-	lastFrame     ipc.Authority
-	lastPublished int64
-	lastPeer      uint64
-	writerPeer    uint64
-	remoteReason  string
-	transitions   []Transition
-	latencies     []float64
+	lastFrame      ipc.Authority
+	lastPublished  int64
+	lastPeer       uint64
+	writerPeer     ipc.Peer
+	publishedUntil int64
+
+	stopMu       sync.Mutex
+	withdrawal   withdrawal
+	remoteReason string
+	transitions  []Transition
+	latencies    []float64
 }
 
 type Transition struct {
@@ -232,7 +234,10 @@ func (a *Agent) publishLocked() {
 	}
 	a.proxy.Publish(value, a.probedPeer)
 	if role == "writer" {
-		a.writerPeer = a.probedPeer
+		if peer.Connected && peer.ID == a.probedPeer {
+			a.writerPeer = peer
+			a.publishedUntil = deadline
+		}
 	}
 	a.lastFrame, a.lastPeer, a.lastPublished = value, peer.ID, now
 }
@@ -264,7 +269,9 @@ func (a *Agent) Revalidate(ctx context.Context) (int64, error) {
 
 func (a *Agent) eligibilityLocked(now int64) []string {
 	reasons := []string{}
-	if a.stopped {
+	if a.retired {
+		reasons = append(reasons, "retired")
+	} else if a.stopped {
 		reasons = append(reasons, "stopping")
 	}
 	if now <= 0 {
@@ -401,7 +408,8 @@ func (a *Agent) loseLease(lease clientv3.LeaseID) {
 }
 
 func (a *Agent) clearEpochLocked(reason string) {
-	a.incarnation, a.deadline, a.lastSend, a.writerPeer = 0, 0, 0, 0
+	a.incarnation, a.deadline, a.lastSend, a.publishedUntil = 0, 0, 0, 0
+	a.writerPeer = ipc.Peer{}
 	a.attempt, a.paused, a.frozen = "", false, false
 	a.generation++
 	a.transitionLocked("fenced", reason)
@@ -431,8 +439,7 @@ func (a *Agent) sampleProxy(ctx context.Context) {
 		startup <- ok
 	}()
 	responsive, refused := a.probe(ctx, a.cfg.Proxy.LivezURL)
-	_, err := os.Stat("/proc/" + strconv.Itoa(peer.PID))
-	missing := peer.PID > 0 && errors.Is(err, os.ErrNotExist)
+	missing := proxyPIDGone(peer.PID)
 	started := false
 	if responsive {
 		started = <-startup
@@ -603,24 +610,4 @@ func (a *Agent) finishAcquire(lease clientv3.LeaseID, rev int64) {
 	a.publishLocked()
 	a.mu.Unlock()
 	signal(a.renewWake)
-}
-
-// Shutdown withdraws authority and confirms that the proxy fenced before invoking an early revoke.
-func (a *Agent) Shutdown(ctx context.Context) error {
-	a.mu.Lock()
-	a.stopped = true
-	lease, writerPeer, gone := a.lease, a.writerPeer, a.gone
-	a.lease, a.pending = 0, nil
-	a.clearEpochLocked("shutdown")
-	a.fenceLocked()
-	a.mu.Unlock()
-	if lease == 0 {
-		return nil
-	}
-	if writerPeer != 0 && !gone {
-		if err := a.proxy.Command(ctx, writerPeer, "fence_now"); err != nil {
-			return fmt.Errorf("proxy fence unconfirmed; private lease will expire: %w", err)
-		}
-	}
-	return a.store.revoke(ctx, lease)
 }

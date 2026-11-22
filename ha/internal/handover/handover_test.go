@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -61,6 +62,42 @@ func TestAgentHandover(t *testing.T) {
 		rrole, rinc, _ := b.agent.Snapshot()
 		if err != nil || inc == 0 || (lrole == "writer") == (rrole == "writer") || (inc != linc && inc != rinc) {
 			t.Fatalf("invalid authority: %s %d, %s %d, etcd %d %v", lrole, linc, rrole, rinc, inc, err)
+		}
+	})
+	t.Run("RetireFencesBeforeRevokeAndPeerAcquires", func(t *testing.T) {
+		a := launch(t, "a", endpoint, false)
+		a.started.Store(true)
+		old := waitWriter(t, a)
+		b := launch(t, "b", endpoint, false)
+		b.started.Store(true)
+		if response := a.request("POST", "/v1/retire", "wrong", ""); response.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthorized retirement returned %d", response.Code)
+		}
+		// Check etcd before the fixture acknowledges the proxy fence.
+		observed := make(chan int64, 1)
+		a.onFence.Store(&fenceCallback{func() {
+			inc, _ := a.agent.Revalidate(t.Context())
+			observed <- inc
+		}})
+		if response := a.request("POST", "/v1/retire", fixtureToken, ""); response.Code != http.StatusNoContent {
+			t.Fatalf("retire returned %d %s", response.Code, response.Body)
+		}
+		select {
+		case inc := <-observed:
+			if inc != old || a.fences.Load() == 0 {
+				t.Fatalf("proxy fenced with etcd incarnation %d, want %d", inc, old)
+			}
+		default:
+			t.Fatal("proxy never received fence_now")
+		}
+		if got := waitWriter(t, b); got <= old {
+			t.Fatalf("peer acquired old incarnation %d", got)
+		}
+		if response := a.request("POST", "/v1/retire", fixtureToken, ""); response.Code != http.StatusNoContent || a.peerFences.Load() != 1 {
+			t.Fatalf("retry returned %d, fence count %d", response.Code, a.peerFences.Load())
+		}
+		if got := a.agent.Status(); !slices.Contains(got.EligibilityReasons, "retired") || got.Role != "fenced" {
+			t.Fatalf("agent remained eligible after retire: %+v", got)
 		}
 	})
 	t.Run("Commit", func(t *testing.T) {
@@ -127,6 +164,8 @@ func TestAgentHandover(t *testing.T) {
 	})
 }
 
+type fenceCallback struct{ run func() }
+
 type fixture struct {
 	agent      *authority.Agent
 	handler    http.Handler
@@ -134,6 +173,7 @@ type fixture struct {
 	reopens    atomic.Int32
 	fences     atomic.Int32
 	peerFences atomic.Int32
+	onFence    atomic.Pointer[fenceCallback]
 }
 
 func launch(t *testing.T, node, endpoint string, frozenBusy bool) *fixture {
@@ -230,6 +270,9 @@ func (f *fixture) fakeProxy(conn net.Conn, frozenBusy bool) {
 				frozen = true
 			case "fence_now":
 				f.peerFences.Add(1)
+				if callback := f.onFence.Load(); callback != nil {
+					callback.run()
+				}
 			case "reopen":
 				f.reopens.Add(1)
 				frozen = false

@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/authority"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/clock"
@@ -41,9 +40,16 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	retire := len(args) != 0 && args[0] == "retire"
+	if retire {
+		args = args[1:]
+	}
 	cfg, err := config.Load(args)
 	if err != nil {
 		return fmt.Errorf("load agent configuration: %w", err)
+	}
+	if retire {
+		return status.Retire(ctx, cfg)
 	}
 	store, err := authority.NewStore(cfg)
 	if err != nil {
@@ -104,7 +110,7 @@ func run(ctx context.Context, args []string) error {
 	case err = <-failures:
 	}
 	stopRuntime()
-	shutdown, cancel := context.WithTimeout(services, 2*cfg.CallTimeout+time.Second)
+	shutdown, cancel := context.WithTimeout(services, authority.ShutdownBudget(cfg))
 	defer cancel()
 	errFence := agent.Shutdown(shutdown)
 	stopServices()

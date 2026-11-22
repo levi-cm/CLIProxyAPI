@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,54 +352,56 @@ func TestAuthority(t *testing.T) {
 			t.Fatal("proxy death did not fence")
 		}
 	})
-	t.Run("ShutdownFencesBeforeRevoke", func(t *testing.T) {
-		f := newProxyAgent(t, endpoint, os.Getpid())
-		f.arm(t)
-		_, inc, _ := f.agent.Snapshot()
-		type observation struct {
-			incarnation   int64
-			gatewayClosed bool
-			err           error
-		}
-		observed := make(chan observation, 1)
-		go func() {
-			dec, enc := json.NewDecoder(f.conn), json.NewEncoder(f.conn)
-			for {
-				var frame struct{ Type, ID, Op string }
-				if err := dec.Decode(&frame); err != nil {
-					observed <- observation{err: err}
-					return
-				}
-				if frame.Type == "command" && frame.Op == "fence_now" {
-					seen, err := f.agent.Revalidate(t.Context())
-					observed <- observation{seen, f.fences.Load() == 1, err}
-					_ = enc.Encode(map[string]any{"type": "command_result", "id": frame.ID, "ok": true})
-					return
-				}
-			}
-		}()
-		if err := f.agent.Shutdown(t.Context()); err != nil {
+	t.Run("ShutdownRevokesImmediatelyWhenProxyPIDIsGone", func(t *testing.T) {
+		process := exec.Command("sh", "-c", "exec sleep 60")
+		if err := process.Start(); err != nil {
 			t.Fatal(err)
 		}
-		got := <-observed
-		if got.err != nil || got.incarnation != inc || !got.gatewayClosed {
-			t.Fatalf("proxy fence observed the wrong shutdown order: %+v", got)
+		shutdown := sync.OnceFunc(func() {
+			_ = process.Process.Kill()
+			_ = process.Wait()
+		})
+		t.Cleanup(shutdown)
+		f := newProxyAgent(t, endpoint, process.Process.Pid)
+		f.arm(t)
+		_ = f.conn.Close()
+		shutdown()
+		waitDisconnected(t, f.agent.proxy)
+		// No liveness probe has sampled the exit, and boottime has not advanced.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := f.agent.Shutdown(ctx); err != nil {
+			t.Fatal(err)
 		}
 		f.assertOwner(t, 0)
 	})
-	t.Run("UnacknowledgedShutdownLetsLeaseExpire", func(t *testing.T) {
+
+	t.Run("ShutdownWaitsForLastPublishedDeadline", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())
 		f.arm(t)
-		_, inc, _ := f.agent.Snapshot()
+		_, inc, until := f.agent.Snapshot()
 		_ = f.conn.Close()
 		waitDisconnected(t, f.agent.proxy)
-		if err := f.agent.Shutdown(t.Context()); !errors.Is(err, ipc.ErrDisconnected) {
-			t.Fatalf("want missing fence acknowledgement, got %v", err)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- f.agent.Shutdown(ctx) }()
+		for f.fences.Load() == 0 {
+			select {
+			case err := <-done:
+				t.Fatalf("shutdown finished before fencing: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			default:
+				runtime.Gosched()
+			}
 		}
 		f.assertOwner(t, inc)
-		if role, _, _ := f.agent.Snapshot(); role != "fenced" || f.fences.Load() != 1 {
-			t.Fatal("gateway remained open during shutdown")
+		f.clock.now.Store(until)
+		if err := <-done; err != nil {
+			t.Fatal(err)
 		}
+		f.assertOwner(t, 0)
 	})
 
 	t.Run("ProxyHang", func(t *testing.T) {
