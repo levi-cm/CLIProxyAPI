@@ -126,8 +126,9 @@ func TestAgentHandover(t *testing.T) {
 		id := a.startHandover(t)
 		result := a.finished(t, id)
 		if result.Outcome != "acquired" || result.Incarnation <= old || result.ClosedAt == nil ||
-			result.DrainedAt == nil || result.CommittedAt == nil || a.fences.Load() == 0 ||
-			!a.fencedDrain.Load() || a.peerFences.Load() != 0 || a.reopens.Load() != 0 {
+			result.DrainedAt == nil || result.CommittedAt == nil || result.FreezeConfirmedAt == nil ||
+			result.FreezeConfirmedAt.After(*result.CommittedAt) || result.FrozenDrain == nil ||
+			*result.FrozenDrain != (ipc.Drain{}) || a.fences.Load() == 0 || !a.fencedDrain.Load() || a.peerFences.Load() != 0 || a.reopens.Load() != 0 {
 			t.Fatalf("unexpected transfer result: %+v", result)
 		}
 		if got := waitWriter(t, b); got != result.Incarnation {
@@ -143,7 +144,7 @@ func TestAgentHandover(t *testing.T) {
 		old := waitWriter(t, a)
 		result := a.finished(t, a.startHandover(t))
 		if result.Outcome != "cancelled" || result.Error != "frozen_drain_failed" ||
-			a.reopens.Load() != 1 || a.peerFences.Load() != 0 {
+			result.FreezeConfirmedAt != nil || result.FrozenDrain != nil || a.reopens.Load() != 1 || a.peerFences.Load() != 0 {
 			t.Fatalf("unexpected drain cancellation: %+v", result)
 		}
 		if got := waitWriter(t, a); got != old {
