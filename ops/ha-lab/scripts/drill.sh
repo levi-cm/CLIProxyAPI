@@ -9,4 +9,8 @@ check_topology
 exec 9>"$TMPDIR/cliproxy-lab-drill.lock"
 flock -n 9 || die "Another WP4 drill is running."
 export PYTHONDONTWRITEBYTECODE=1
-python3 "$SCRIPTS/drill.py" "$@"
+if [[ ${1:-} == fix1 ]]; then
+    shift
+    exec python3 "$SCRIPTS/fix1-drill.py" "$@"
+fi
+exec python3 "$SCRIPTS/drill.py" "$@"
