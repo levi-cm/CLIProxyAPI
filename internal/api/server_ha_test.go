@@ -18,6 +18,7 @@ import (
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha/hatest"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -531,4 +532,27 @@ func TestHAStandbyReadinessNeedsFreshSession(t *testing.T) {
 	check(200)
 	clock.Advance(2 * time.Second)
 	check(503)
+}
+
+func TestHAProbesBeforeHomeHeartbeat(t *testing.T) {
+	prev := home.Current()
+	home.ClearCurrent()
+	t.Cleanup(func() { home.SetCurrent(prev) })
+	client, clock := newHAClient(ha.ModeEnforce)
+	client.MarkStarted()
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	installHADefault(t, client)
+	cfg := &proxyconfig.Config{}
+	cfg.Home.Enabled = true
+	s := newTestServerWithConfig(t, cfg)
+	for _, path := range []string{"/livez", "/startupz", "/readyz", "/ready-k8s"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			if r := serveHA(s.engine, method, path); r.Code != 200 || r.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("%s %s = %d %s", method, path, r.Code, r.Body)
+			}
+		}
+	}
+	if r := serveHA(s.engine, "GET", "/v1/models"); r.Code != 503 {
+		t.Fatal("fixture business route bypassed Home")
+	}
 }
