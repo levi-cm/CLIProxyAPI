@@ -14,6 +14,35 @@ State lives in `/DATA/AppData/CLIProxyAPI/.tmp/upstream-watch/state.json` (not
 in Git). Each review is recorded in `docs/integration/upstream-review-YYYYMMDD.md`
 (gitignored; commit it with `git add -f`).
 
+## Disk space (every run)
+
+Every run checks free space at the start and cleans up at the end, with
+`ops/upstream-watch/disk_cleanup.py` (operator request, 2026-11-23). Use only that
+script for cleanup. Never delete by hand or improvise other deletions: no
+worktrees, no `logs/`, no `account-policy-state/`, no `auths/`, no other
+projects' images or containers.
+
+- `sudo -n python3 ops/upstream-watch/disk_cleanup.py check` prints `free_gb`
+  and a verdict: `ok` (≥ 20 GB), `warn` (< 20), `low` (< 15) or `critical` (< 10).
+- `sudo -n python3 ops/upstream-watch/disk_cleanup.py clean [--aggressive] [--dry-run]`
+  removes:
+  - the test fixtures of finished or failed deploy releases (every release keeps
+    its small records and rollback files);
+  - old `cli-proxyapi-fork` images (never production, its rollback image, images
+    a live release needs, or images younger than 24 h);
+  - stopped runner leftover containers older than 7 days;
+  - Docker build cache older than 24 h and dangling images;
+  - the Go build cache and project scratch caches in `.tmp`;
+  - the npm content cache and the apt cache.
+
+  `--aggressive` also removes the Go module cache and trims the journal to
+  500 MB. Deploy cleanup is skipped while any deploy, prepare or watchdog unit is
+  active or a runner lock is held. A cache is skipped while its tool is running.
+  The JSON output lists every action and every skip.
+
+Save each run's output as `.tmp/upstream-watch/cleanup-YYYYMMDD.json`. Report the
+free space before and after.
+
 ## Authority
 
 Granted by the operator on 2026-11-15 (classes A/B) and extended on 2026-11-18
@@ -180,6 +209,13 @@ configuration. It reports that the operator must update those defaults.
      `curl -sI .../v8/management/config | grep -i x-cpa-commit`.
    - Report the outcome of any deploy the previous run left unknown (`state.json`
      `deploys`, `status.json`).
+   - **Disk:** run `disk_cleanup.py check`.
+     - `warn`: run `clean` now.
+     - `low` or `critical`: run `clean --aggressive` now.
+     - If the verdict is still `critical` (< 10 GB free) afterwards, do not build,
+       prepare or deploy in this run. The model check, triage and reporting still
+       run. Report it as a blocker with the largest remaining directories
+       (`sudo -n du -xh --max-depth=2 /DATA/AppData/CLIProxyAPI | sort -rh | head`).
 1. **Collect.** Run `git fetch upstream --tags` and `git fetch origin`.
    - List the commits in `last_reviewed_upstream..upstream/main`, plus releases.
    - List advisories:
@@ -325,7 +361,12 @@ configuration. It reports that the operator must update those defaults.
    - After a class M or advisor deploy, repeat the new model's test request, and
      for an advisor switch check `GET /v1/account-policy/subagent-advice?format=json`.
    - If the run ends before the outcome is known, the next run reports it.
-9. **Record.**
+9. **Clean up (every run, also when nothing was new).** Run `disk_cleanup.py clean`
+   last, after any build, prepare and launch. A release this run launched and that
+   is still waiting is protected automatically, because its unit is active. Save
+   the output as `.tmp/upstream-watch/cleanup-YYYYMMDD.json`. Run `check` again
+   and keep the result for the report.
+10. **Record.**
    - Write `docs/integration/upstream-review-YYYYMMDD.md`: decisions and evidence
      per commit and per model, and the gates and review verdicts (every family).
    - Update `state.json`. Set `last_reviewed_upstream` only after triage is
@@ -333,7 +374,8 @@ configuration. It reports that the operator must update those defaults.
      Add a deploy record when a deploy happens.
    - After a deploy, update the production memory note
      (`production-branch-and-deploy`). Do not push unless the operator asks.
-10. **Report.** End with a short report:
+11. **Report.** End with a short report:
+    - free disk space before and after the cleanup, and the verdict;
     - what is new upstream and what was taken, and why;
     - new models, what the model check fixed (catalog, Codex upgrade, advisor),
       and each test request's status;
