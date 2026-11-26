@@ -100,7 +100,7 @@ which means unknown.
     "operations": [                 // newest first, at most 50
       { "id": "…", "credential_id": "<raw>", "grant_id": "launch-2610-fable",
         "grant_label": "…", "class": "fable", "clears_fable": true, // clears_weekly / clears_fable: absent means false
-        "trigger": "fable_need",    // weekly_need | fable_need | expiry
+        "trigger": "fable_need",    // weekly_need | fable_need | expiry | last_call | manual
         "reason": "…", "resets_left_before": 1, "grant_ends_at": "…",
         "state": "done",            // pending | done | failed
         "result": "reset",          // reset | already_used | reconciled_reset | not_limited | cooldown | ineligible |
@@ -124,13 +124,23 @@ which means unknown.
   weekly window within the last 15 minutes, it spends a weekly grant. An
   account whose 5-hour window is full and renews more than 30 minutes from now
   counts as closed, but a fleet blocked only by 5-hour windows is not need, because no
-  grant reopens them. It picks the exhausted account (≥ 95% used) whose weekly
-  window renews last. One refused request justifies at most one reset.
+  grant reopens them. Among exhausted accounts (≥ 95% used) it spends the grant
+  that gains the most from going now rather than being kept: the refill must be
+  usable before the account renews (about two days for a full week), and the
+  grant kept would be worth the least later. An account renewing within 12 h
+  is skipped unless its grant ends first. One refused request justifies at
+  most one reset.
 - **Fable need:** the same check for Fable. It spends only Fable grants, on a
-  Fable-exhausted account that has weekly allowance left right now.
-- **Expiry:** in a grant's last 6 h, it spends the grant if the windows it
-  clears hold at least 1% usage and none renews before the grant ends. An
-  expiring grant costs nothing to use.
+  Fable-exhausted account that has weekly allowance left right now, preferring
+  weekly allowance that renews within 48 h (soonest first).
+- **Last call:** in the final 20 minutes before a grant ends, it is spent
+  whatever the account's state (trigger `last_call`), so no grant expires
+  unused. An expiring grant costs nothing to use.
+- **Early expiry:** a grant whose account is used up and renews only shortly
+  after the grant ends (its last-call refill would last under about 14 h) is
+  spent as soon as the account runs out (trigger `expiry`).
+- **Manual:** an operator can spend one grant from the management UI
+  (trigger `manual`).
 - **Safety rules:**
   - An account renewing within 30 min counts as open, and so does stale
     evidence.

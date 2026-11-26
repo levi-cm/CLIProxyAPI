@@ -1783,7 +1783,8 @@ func TestClaudeExpiryClaimRechecksEligibilityFromOneSnapshot(t *testing.T) {
 	f := newClaudeResetFixture(t)
 	f.clearRefusals()
 	obs := f.client.statuses["a"]
-	obs.Grants[0].EndsAt = f.now.Add(3 * time.Hour)
+	// a renews in 48h: a grant ending 4h before that is spent early.
+	obs.Grants[0].EndsAt = f.now.Add(44 * time.Hour)
 	f.client.statuses["a"] = obs
 	forced := ""
 	f.c.opts.Forced = func() string { return forced }
@@ -2075,9 +2076,10 @@ func TestClaudeResetLastCallRenewsRejectedToken(t *testing.T) {
 }
 
 // TestClaudeResetExpiryClaimPendingIntoTheLastCallIsResent: an expiry claim
-// with a lost outcome just before the last call opens is still resent, with
-// its request id and on last-call terms, once the decision names the last
-// call instead.
+// with a lost outcome that is still open when the last call opens is resent,
+// with its request id and on last-call terms, once the decision names the last
+// call instead. An early expiry claim is made at least a day before the end, so
+// the open claim is journaled directly.
 func TestClaudeResetExpiryClaimPendingIntoTheLastCallIsResent(t *testing.T) {
 	f := lastCallFixture(t)
 	ends := f.now.Add(claudereset.LastCall + 2*time.Minute)
@@ -2091,14 +2093,8 @@ func TestClaudeResetExpiryClaimPendingIntoTheLastCallIsResent(t *testing.T) {
 		}
 		f.client.statuses[id] = obs
 	}
-	f.client.results = []string{""}
-	f.c.tick(context.Background())
-	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/") {
-		t.Fatalf("claims = %v, want a's expiry claim", f.client.claims)
-	}
-	if op := f.op(t, "a"); op.State != claudereset.OpPending || op.Trigger != claudereset.TriggerExpiry {
-		t.Fatalf("op = %+v, want a pending expiry claim", op)
-	}
+	open := openClaim(t, f, claudereset.TriggerExpiry, f.now)
+	f.client.claims = []string{"a/" + open.GrantID + "/" + open.RequestID}
 	// Held meanwhile: the last call sends regardless of routing.
 	f.held["a"] = true
 	f.now = ends.Add(-claudereset.LastCall + time.Minute)
@@ -2240,11 +2236,10 @@ func TestClaudeResetSpentGrantIsNotClaimedAgainOnStaleInventory(t *testing.T) {
 		}
 		f.client.statuses[id] = obs
 	}
-	f.client.results = []string{""}
-	f.c.tick(context.Background())
-	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/") {
-		t.Fatalf("initial claims=%v", f.client.claims)
-	}
+	// An early claim whose outcome was lost; it is made a day or more before
+	// the end, so it is journaled directly.
+	open := openClaim(t, f, claudereset.TriggerExpiry, f.now)
+	f.client.claims = []string{"a/" + open.GrantID + "/" + open.RequestID}
 	f.now = ends.Add(-claudereset.LastCall + time.Minute)
 	f.held["a"] = true
 	// The provider acknowledged the original claim with already_used while the
@@ -2261,9 +2256,11 @@ func TestClaudeResetNearlyUsedAccountIsReadOftenForImmediateSpend(t *testing.T) 
 	for _, id := range []string{"a", "b", "c"} {
 		obs := f.client.statuses[id]
 		obs.Weekly.Used = 60
-		obs.Grants[0].EndsAt = f.now.Add(36 * time.Hour)
+		// a renews in 48h: its grant ending 4h before is spent once a is used up.
+		obs.Grants[0].EndsAt = f.now.Add(44 * time.Hour)
 		if id == "a" {
-			obs.Weekly.Used = 99
+			// Nearly used, below the 95% at which it counts as used up.
+			obs.Weekly.Used = 90
 		}
 		f.client.statuses[id] = obs
 	}

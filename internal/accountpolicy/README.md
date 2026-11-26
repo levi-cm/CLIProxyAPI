@@ -272,7 +272,7 @@ as the Claude CLI.
 
 A grant adds value only when the fleet would otherwise refuse demand.
 Allowance that renews unused is lost, and spending a grant early only moves
-consumption onto the restored allowance. A grant is therefore spent in three
+consumption onto the restored allowance. A grant is therefore spent in these
 cases:
 
 - **Weekly need.** The open weekly allowance across healthy, unheld accounts is
@@ -299,21 +299,50 @@ cases:
     give an earlier refusal a weekly cause.
   Successful traffic, 5-hour, entitlement and request-scoped refusals are not
   need. A refusal wakes the controller at once. A weekly grant
-  is spent on the exhausted account (≥ 95% used) whose weekly window renews
-  last. That gives the restored allowance the most time to be used, and it
-  postpones the least if Anthropic restarts the window on redemption.
+  is spent on an exhausted account (≥ 95% used), choosing the grant that gains
+  the most from being spent now rather than kept:
+  - A refill counts only for the time left before the account renews; one
+    account needs about 48 hours to use a full week at the pace its 5-hour
+    window allows.
+  - Kept, a grant that ends before its account renews is worth only the
+    refill it gives at its last call; one that lasts through the next week
+    can restore a whole later week; one that ends during the next week can
+    clear only what that week used by its last call.
+  - An account renewing within 12 hours is not a target unless its grant
+    ends first: the renewal refills it, and the grant can restore the whole
+    next week.
+  - Ties go to the account that renews last.
 - **Fable need.** The same check for the Fable window (`7d_oi`), with a
-  refused Fable request. Only Fable grants are spent, on a Fable-exhausted account that has
-  weekly allowance left right now, because Fable also draws the weekly window.
-- **Expiry.** A grant that ends before the windows it clears renew is spent as
-  soon as those windows are fully used (100%), on a fresh verified read; an
-  account at 75% or more is read every 5 minutes for it. Any other expiring
-  grant waits for its **last call**, the final 20 minutes before it ends, so
-  open allowance is used first. The last call reads the account every minute
-  and claims each due grant until 2 minutes before the end, whatever the
-  account's local state (health, holds, force-account, usage, backoff); only
-  the provider's own conditions, or an unresolved claim on that grant, stop
-  it. Inventory reads speed up 24 hours ahead.
+  refused Fable request. Only Fable grants are spent, on a Fable-exhausted
+  account that has weekly allowance left right now, because Fable also draws
+  the weekly window. Weekly allowance is the scarcer one, so it prefers
+  weekly allowance renewing within 48 hours (the soonest first, as routing
+  does), which would partly go unused anyway; otherwise the account with the
+  most weekly allowance left.
+- **Expiry.** An expiring grant waits for its **last call**, the final 20
+  minutes before it ends, so open allowance is used first. The last call
+  reads the account every minute and claims each due grant until 2 minutes
+  before the end, whatever the account's local state (health, holds,
+  force-account, usage, backoff); only the provider's own conditions, or an
+  unresolved claim on that grant, stop it. Inventory reads speed up 24 hours
+  ahead.
+- **Early expiry.** A grant whose window is used up now (≥ 95%, on a fresh
+  verified read) and renews only after the grant ends is spent at once,
+  without fleet need, when kept for its last call its refill would last under
+  about 14 hours (it gains at least 0.7 of a refill by going now). An account
+  at 75% or more is read every 5 minutes for it. Grants whose last-call
+  refill would still be useful are kept: spending them early moves load off
+  accounts whose own expiring grants then clear less. A last-call or
+  early-expiry claim goes before a need claim.
+
+These rules are checked by ten scenarios in
+`internal/claudereset/scenarios_test.go` and by a simulator
+(`simulate_test.go`) that plays every possible choice forward under light,
+heavy, bursty and quiet-then-heavy demand, including 5-hour limits. The chosen
+decision must have the smallest worst-case loss. On random fleets
+(`deployed_test.go`) the rules serve more than the rules they replaced, which
+spent on the account that renews last and spent an expiring grant as soon as
+its account was fully used.
 
 **Safety rules:**
 - While routing is forced to one credential (`force-account`), no other
@@ -467,3 +496,9 @@ keep the request path simple:
   that route's accounts; the regular refresh picks them up.
 - Any hold, force-account or credential change while a request runs discards
   its refusal; the next refusal counts again.
+- The value model assumes a 5-hour window serves about a tenth of a week and
+  that a reset does not move the window's renewal time. When several accounts'
+  grants interact, spending one can keep another account from running out
+  before its own grant expires; in about 10% of simulated runs this loses up
+  to about half an account's week compared with the replaced rules (they win
+  in about 20%, and on average the new rules serve about 10 points more).

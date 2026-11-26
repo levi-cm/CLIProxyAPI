@@ -4,14 +4,16 @@
 // serve otherwise. Allowance that renews unused is lost, and a grant spent early
 // only moves consumption from that allowance to the restored one. So a grant is
 // spent when the whole fleet is (nearly) out of the allowance it restores and a
-// matching request arrived recently. It is spent on the exhausted account whose
-// natural reset is furthest away, which leaves the restored allowance the longest
-// time to be used. A grant that ends before its account's allowance renews is
-// spent as soon as that allowance is fully used, since the account cannot serve
-// anyway and waiting only loses time it could serve. Any other expiring grant
+// matching request arrived recently. It goes to the exhausted account where
+// spending now gains the most over keeping the grant: the refill must be usable
+// before the account renews (about two days at the pace a 5-hour window
+// allows), and the grant kept would give the least later. An expiring grant
 // waits for its last minutes, so the allowance still open is used first, and
 // is then spent whatever the account's local state, so no grant the provider
-// still accepts expires unused.
+// still accepts expires unused. It goes earlier only when its account is used
+// up and renews soon after the grant ends, so a refill at the last call would
+// be short; spending sooner otherwise only moves load off accounts whose own
+// expiring grants then clear less.
 package claudereset
 
 import (
@@ -73,10 +75,23 @@ const (
 	LastCall = 20 * time.Minute
 	// ExpiryCutoff stops claims this close to a grant's end.
 	ExpiryCutoff = 2 * time.Minute
-	// ExpiryFullUsed is the usage at which a grant that ends before its
-	// account's allowance renews is spent at once rather than in its last call:
-	// below it, the open allowance is used up first.
-	ExpiryFullUsed = 100.0
+	// NeedMinRefill is the least time a need target's window must have left
+	// before it renews, unless its grant ends first. A refill that renews
+	// sooner is mostly lost, while the same grant restores a whole window
+	// after the renewal.
+	NeedMinRefill = 12 * time.Hour
+	// RefillTime is about how long one account needs to use a fully restored
+	// window at the pace its 5-hour window allows (a 5-hour window serves
+	// roughly a tenth of a week). Restored allowance that renews sooner is
+	// partly lost.
+	RefillTime = 48 * time.Hour
+	// EarlyGain is how much more of a refill spending a grant now must give
+	// than keeping it for its last call, before a grant whose window is used up
+	// and renews only after the grant ends is spent without fleet need: kept,
+	// its refill would last under about 14 hours. A higher bar keeps the grant
+	// when its last-call refill is still useful, because spending early moves
+	// load off accounts whose own expiring grants then clear less.
+	EarlyGain = 0.7
 	// NeedSettle separates need-triggered claims, so the next decision sees the
 	// restored allowance.
 	NeedSettle = 10 * time.Minute
@@ -441,13 +456,65 @@ func endsBefore(a, b Grant) bool {
 type candidate struct {
 	account Account
 	grant   Grant
-	score   float64
-	reset   time.Time
+	// tier, then score, rank candidates, higher first.
+	tier  int
+	score float64
+	reset time.Time
+}
+
+// endsWithin reports whether g ends before window w renews.
+func endsWithin(g Grant, w Window) bool {
+	return !g.EndsAt.IsZero() && w.ResetAt.After(g.EndsAt)
+}
+
+// refillShare is the share of a full refill that can be used between from and
+// the renewal of w.
+func refillShare(w Window, from time.Time) float64 {
+	return math.Max(0, math.Min(1, w.ResetAt.Sub(from).Hours()/RefillTime.Hours()))
+}
+
+const week = 7 * 24 * time.Hour
+
+// keepValue is the share of a full refill g still gives if it is kept rather
+// than spent on used-up window w now. A grant that ends before w renews is then
+// spent in its last call on this still used-up window, and its refill lasts
+// only until w renews. A grant that lasts through the next window can restore
+// a whole later window. One that ends during the next window can clear only
+// what that window used by its last call: about the share of the week that
+// has passed by then.
+func keepValue(g Grant, w Window) float64 {
+	if g.EndsAt.IsZero() {
+		return 1
+	}
+	final := g.EndsAt.Add(-LastCall)
+	if endsWithin(g, w) {
+		return refillShare(w, final)
+	}
+	next := Window{ResetAt: w.ResetAt.Add(week)}
+	if !next.ResetAt.After(g.EndsAt) {
+		return 1
+	}
+	used := math.Max(0, math.Min(1, final.Sub(w.ResetAt).Hours()/week.Hours()))
+	return used * refillShare(next, final)
+}
+
+// gain is how much more of a refill spending g on w now gives than keeping it.
+func gain(g Grant, w Window, now time.Time) float64 {
+	return math.Round((refillShare(w, now)-keepValue(g, w))*100) / 100
+}
+
+// worthRefill reports whether spending g on window w now can beat keeping it:
+// the refill has at least NeedMinRefill to be used, or g cannot outlive w.
+func worthRefill(g Grant, w Window, now time.Time) bool {
+	return endsWithin(g, w) || w.ResetAt.Sub(now) >= NeedMinRefill
 }
 
 func pick(cands []candidate) candidate {
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
+		if a.tier != b.tier {
+			return a.tier > b.tier
+		}
 		if a.score != b.score {
 			return a.score > b.score
 		}
@@ -462,7 +529,10 @@ func pick(cands []candidate) candidate {
 	return cands[0]
 }
 
-// weeklyTarget picks the exhausted account whose weekly allowance renews last.
+// weeklyTarget picks the exhausted account whose grant gains the most from
+// being spent now rather than kept: its refill can be used up before the
+// window renews, and kept, the grant would give the least later. Ties go to
+// the account that renews last.
 func weeklyTarget(in Input) (*Claim, string) {
 	now := in.Now
 	var cands []candidate
@@ -474,21 +544,25 @@ func weeklyTarget(in Input) (*Claim, string) {
 			continue
 		}
 		g, ok := bestGrant(a, ClassWeekly, now)
-		if !ok {
+		if !ok || !worthRefill(g, a.Weekly, now) {
 			continue
 		}
-		cands = append(cands, candidate{account: a, grant: g, reset: a.Weekly.ResetAt})
+		cands = append(cands, candidate{account: a, grant: g, score: gain(g, a.Weekly, now), reset: a.Weekly.ResetAt})
 	}
 	if len(cands) == 0 {
-		return nil, "no exhausted account has a usable weekly reset"
+		return nil, "no exhausted account has a usable weekly reset that is worth spending before its renewal"
 	}
 	c := pick(cands)
 	return &Claim{AccountID: c.account.ID, GrantID: c.grant.ID, Class: ClassWeekly, Trigger: TriggerWeeklyNeed,
-		Reason: fmt.Sprintf("fleet weekly allowance is used up; this account renews last (%s)", c.reset.UTC().Format(time.RFC3339))}, ""
+		Reason: fmt.Sprintf("fleet weekly allowance is used up; this reset gains the most from being spent now (renews %s)", c.reset.UTC().Format(time.RFC3339))}, ""
 }
 
-// fableTarget picks a Fable-exhausted account with the most weekly allowance
-// left right now, since restored Fable usage still draws the weekly window.
+// fableTarget picks a Fable-exhausted account with weekly allowance left.
+// Restored Fable usage draws the weekly window, and weekly allowance is what
+// the fleet needs most; Fable grants rarely run short. So it prefers weekly
+// allowance that renews within RefillTime and would partly go unused anyway,
+// the soonest first, as routing does. Otherwise it takes the account with the
+// most weekly allowance left, which the restored Fable allowance can use most.
 func fableTarget(in Input) (*Claim, string) {
 	now := in.Now
 	var cands []candidate
@@ -501,17 +575,21 @@ func fableTarget(in Input) (*Claim, string) {
 			continue
 		}
 		g, ok := bestGrant(a, ClassFable, now)
-		if !ok {
+		if !ok || !worthRefill(g, a.Fable, now) {
 			continue
 		}
-		cands = append(cands, candidate{account: a, grant: g, score: math.Floor(weekly / 10), reset: a.Fable.ResetAt})
+		c := candidate{account: a, grant: g, score: math.Floor(weekly / 10), reset: a.Fable.ResetAt}
+		if until := a.Weekly.ResetAt.Sub(now); until < RefillTime {
+			c.tier, c.score = 1, -math.Round(until.Minutes())
+		}
+		cands = append(cands, c)
 	}
 	if len(cands) == 0 {
-		return nil, "no Fable-exhausted account with weekly allowance left has a usable Fable reset"
+		return nil, "no Fable-exhausted account with weekly allowance left has a usable Fable reset that is worth spending before its renewal"
 	}
 	c := pick(cands)
 	return &Claim{AccountID: c.account.ID, GrantID: c.grant.ID, Class: ClassFable, Trigger: TriggerFableNeed,
-		Reason: "fleet Fable allowance is used up; this account has the most weekly allowance left"}, ""
+		Reason: "fleet Fable allowance is used up; this account's weekly allowance is the cheapest to draw"}, ""
 }
 
 // cleared returns the usage grant g would clear on a, or false when a cleared
@@ -534,10 +612,7 @@ func cleared(a Account, g Grant, now time.Time) (float64, bool) {
 	return best, true
 }
 
-// expiryTarget spends a grant as soon as the allowance it restores is fully
-// used, when the grant ends before that allowance renews and would otherwise
-// expire unused: the weekly window for a grant that clears it, else the Fable
-// window.
+// expiryTarget spends a grant before its last call when spendEarly allows it.
 func expiryTarget(in Input) *Claim {
 	now := in.Now
 	var best *candidate
@@ -553,7 +628,7 @@ func expiryTarget(in Input) *Claim {
 				continue
 			}
 			used, ok := cleared(a, g, now)
-			if !ok || !fullyUsed(a, g) {
+			if !ok || !spendEarly(a, g, now) {
 				continue
 			}
 			c := candidate{account: a, grant: g, score: used}
@@ -566,14 +641,26 @@ func expiryTarget(in Input) *Claim {
 		return nil
 	}
 	return &Claim{AccountID: best.account.ID, GrantID: best.grant.ID, Class: best.grant.Class, Trigger: TriggerExpiry,
-		Reason: fmt.Sprintf("grant expires %s unused otherwise; clears %.0f%% usage", best.grant.EndsAt.UTC().Format(time.RFC3339), best.score)}
+		Reason: fmt.Sprintf("grant expires %s, before this used-up account renews; at its last call the refill would barely be usable", best.grant.EndsAt.UTC().Format(time.RFC3339))}
 }
 
-func fullyUsed(a Account, g Grant) bool {
+// spendEarly reports a grant to spend before its last call: the window it
+// restores is used up now and renews only after the grant ends, so the grant
+// cannot help a later window, and spent at its last call its refill would be
+// usable for much less time than now. A grant whose window renews long after
+// it ends is kept: spending it early would only take load from accounts whose
+// own expiring grants then clear less. A grant that clears the weekly window is
+// judged on it, else on the Fable window.
+func spendEarly(a Account, g Grant, now time.Time) bool {
 	if g.ClearsWeek {
-		return a.Weekly.Used >= ExpiryFullUsed
+		return earlyWindow(a, g, WindowWeekly, a.Weekly, now)
 	}
-	return g.ClearsFable && a.Fable.Used >= ExpiryFullUsed
+	// Restored Fable allowance also draws the weekly window.
+	return g.ClearsFable && a.Weekly.fresh(now) && a.Weekly.left() >= HeadroomThreshold && earlyWindow(a, g, WindowFable, a.Fable, now)
+}
+
+func earlyWindow(a Account, g Grant, name string, w Window, now time.Time) bool {
+	return w.Current(now) && exhausted(a, name, w) && endsWithin(g, w) && gain(g, w, now) >= EarlyGain
 }
 
 // LastCallUsable reports whether grant g on account a may be spent by the last

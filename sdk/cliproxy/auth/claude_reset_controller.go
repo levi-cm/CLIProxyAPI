@@ -683,8 +683,8 @@ func (c *claudeResetController) near(plan claudereset.Plan) bool {
 			if g.EndsAt.Sub(now) <= claudereset.ExpiryGuard {
 				return true
 			}
-			// A grant that ends before its account renews is spent as soon as
-			// the account is fully used: a nearly used one is read often.
+			// A grant that ends before its account renews may be spent once
+			// the account is used up: a nearly used one is read often.
 			if g.ClearsWeek && e.obs.Weekly.ResetAt.After(g.EndsAt) && e.obs.Weekly.Used >= 100-limit ||
 				g.ClearsFable && e.obs.Fable.ResetAt.After(g.EndsAt) && e.obs.Fable.Used >= 100-limit {
 				return true
