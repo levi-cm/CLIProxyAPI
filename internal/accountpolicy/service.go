@@ -61,6 +61,9 @@ type Service struct {
 	requested       map[string]uint64
 	wake            chan struct{}
 	creditSamples   map[string][]creditSample
+	// creditLedger is nil when its journal is unreadable (see creditLedgerErr).
+	creditLedger    *creditLedger
+	creditLedgerErr string
 }
 
 func clone[T any](v T) T {
@@ -153,6 +156,10 @@ func NewService(opts Options) (*Service, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, policyError("persistence", "cannot read policy journal")
 		}
+	}
+	s.creditLedger, s.creditLedgerErr = loadCreditLedger(s.stateDir)
+	if s.creditLedgerErr != "" {
+		log.WithField("file", CreditLedgerFile).Warn("codex credit ledger is unreadable; credit arrivals are not recorded")
 	}
 	return s, nil
 }
@@ -627,6 +634,7 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	}
 	s.state.Snapshots[id.CredentialID] = clone(next)
 	s.recordCreditSampleLocked(id.CredentialID, next)
+	s.observeCreditLedgerLocked(next)
 	for i, op := range s.state.Operations {
 		if op.CredentialID == id.CredentialID && unresolved(op.State) && confirmedRecovery(op, next) {
 			op.State = "confirmed"

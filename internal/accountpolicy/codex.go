@@ -86,6 +86,7 @@ type codexUsage struct {
 		Unlimited  *bool           `json:"unlimited"`
 		Balance    json.RawMessage `json:"balance"`
 	} `json:"credits"`
+	Promo json.RawMessage `json:"promo"`
 }
 
 // parseCodexCreditBalance accepts the decimal string the backend sends and a
@@ -358,6 +359,7 @@ func (c *CodexClient) Discover(ctx context.Context, id Identity) (snapshot Snaps
 		snapshot.CreditsUnlimited = usage.Credits.Unlimited != nil && *usage.Credits.Unlimited
 		snapshot.CreditBalance = parseCodexCreditBalance(usage.Credits.Balance)
 	}
+	snapshot.Promo = creditPromo(usage.Promo)
 	if usage.SpendControl != nil && usage.SpendControl.Reached {
 		snapshot.Eligible = false
 		snapshot.Status = "spend_control_blocked"

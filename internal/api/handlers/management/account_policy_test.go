@@ -57,6 +57,9 @@ func policyTestRouter(t *testing.T, enabled bool, providers ...accountpolicy.Pro
 	g.POST("/resets/schedule", h.ScheduleAccountPolicyReset)
 	g.DELETE("/resets/schedule/:schedule_id", h.CancelAccountPolicySchedule)
 	g.GET("/diagnostics", h.GetAccountPolicyDiagnostics)
+	g.GET("/codex-credits", h.GetAccountPolicyCodexCredits)
+	g.PATCH("/codex-credits", h.PatchAccountPolicyCodexCredits)
+	g.PATCH("/codex-credits/lots/:lot_id", h.PatchAccountPolicyCodexCreditLot)
 	return r, service
 }
 func policyRequest(r http.Handler, method, path, body, key string) *httptest.ResponseRecorder {

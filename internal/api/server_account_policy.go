@@ -46,6 +46,9 @@ func (s *Server) registerAccountPolicyManagementRoutes() {
 	policy.POST("/resets/schedule", s.mgmt.ScheduleAccountPolicyReset)
 	policy.DELETE("/resets/schedule/:schedule_id", s.mgmt.CancelAccountPolicySchedule)
 	policy.GET("/diagnostics", s.mgmt.GetAccountPolicyDiagnostics)
+	policy.GET("/codex-credits", s.mgmt.GetAccountPolicyCodexCredits)
+	policy.PATCH("/codex-credits", s.mgmt.PatchAccountPolicyCodexCredits)
+	policy.PATCH("/codex-credits/lots/:lot_id", s.mgmt.PatchAccountPolicyCodexCreditLot)
 }
 
 func (s *Server) registerAccountPolicyPanelRoutes() {

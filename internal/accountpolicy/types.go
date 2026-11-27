@@ -3,6 +3,7 @@ package accountpolicy
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -91,6 +92,8 @@ type Snapshot struct {
 	CreditBalance    *float64 `json:"credit_balance,omitempty"`
 	HasCredits       *bool    `json:"has_credits,omitempty"`
 	CreditsUnlimited bool     `json:"credits_unlimited,omitempty"`
+	// Promo is the provider's promotion object, kept only when present.
+	Promo json.RawMessage `json:"promo,omitempty"`
 }
 type Evaluation struct {
 	Eligible bool      `json:"eligible"`

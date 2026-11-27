@@ -110,6 +110,55 @@ configuration once. Afterwards the journal is authoritative, like other operator
 settings; change it through the dashboard or management API, or a configuration
 hot reload.
 
+## Codex credit ledger
+
+The provider reports a credit balance but never when credits arrived or expire.
+The ledger (`codex-credits.json` in the state directory, separate from
+`state.json`) records this from every successful Codex observation. It is
+read-only toward the provider and routing: it purchases, redeems and reroutes
+nothing.
+
+- **Opening balance:** the balance at the first observation. Its arrival is
+  unknown, so its expiry stays `unknown` until the operator sets one.
+- **Balance grant:** a rise of at least 100 credits between two observations.
+  It is dated by the earlier observation (`arrived_after`), so its estimated
+  expiry (`grant_expiry_days`, default 30) is never later than the truth.
+  Automatic grants follow offer terms, and OpenAI's published promotional terms
+  use 30 days. The provider's `promo` object (≤ 4 KB) is kept when present.
+- **Saved resets:** each inventory credit becomes a lot with the provider's
+  `granted_at` and `expires_at`. When it leaves a complete inventory, it is
+  marked `redeemed` (a confirmed policy redemption), `expired` (past
+  `expires_at`) or `gone`.
+- **Drops:** a fall of at least 1,000 credits and 20% of the balance between two
+  observations. `expected_expiry` marks drops within a day of a dated lot's
+  expiry.
+
+Remaining credits per lot assume oldest-first spending: the balance fills the
+newest lots. Burn per day averages up to 7 days of hourly samples (14 days are
+kept), excluding rises and drops. `projected_unused` spends the dated lots in
+expiry order at that burn. `needed_burn_per_day` is the rate that uses every
+dated credit before it expires. Both include the protected floor, because
+expiring credits are lost whether reserved or not. Lots whose estimated expiry
+passed while their credits remain count as `unknown_expiry`.
+
+The view is the `codex_credits` key of `/accounts` and `/diagnostics`, and
+`GET /v8/management/account-policy/codex-credits`. Corrections from the
+provider's usage page:
+
+```bash
+# Real expiry (or arrival, which drives the estimate) of one lot; null clears.
+PATCH /v8/management/account-policy/codex-credits/lots/<lot_id>
+{"expires_at": "2026-12-01T00:00:00Z", "note": "Settings → Usage"}
+{"arrived_at": "2026-11-01T00:00:00Z"}
+# Estimate for undated grants, 1–730 days.
+PATCH /v8/management/account-policy/codex-credits  {"grant_expiry_days": 30}
+```
+
+Saved resets keep their provider dates; only their note can change. Replicas
+and read-only instances never write the ledger. An unreadable ledger is
+reported as `available: false, reason: journal_unavailable` and left untouched.
+A credential that moves to another account starts a new opening balance.
+
 ## Claude weekly deadlines and focus mode
 
 Claude subscription accounts have no policy snapshot. Their weekly reset and

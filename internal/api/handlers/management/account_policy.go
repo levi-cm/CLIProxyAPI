@@ -201,7 +201,7 @@ func policyCreditStatuses(service *accountpolicy.Service) map[string]policyCredi
 
 func (h *Handler) GetAccountPolicyAccounts(c *gin.Context) {
 	if service := h.policyService(c); service != nil {
-		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service)}
+		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits()}
 		h.addClaudeResets(body)
 		c.JSON(http.StatusOK, body)
 	}
@@ -236,7 +236,7 @@ func (h *Handler) GetAccountPolicyResets(c *gin.Context) {
 func (h *Handler) GetAccountPolicyDiagnostics(c *gin.Context) {
 	if service := h.policyService(c); service != nil {
 		c.Header("Cache-Control", "no-store")
-		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "decisions": policyDecisions(service), "operations": sanitizedOperations(service), "schedules": policySchedules(service)}
+		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits(), "decisions": policyDecisions(service), "operations": sanitizedOperations(service), "schedules": policySchedules(service)}
 		h.addClaudeResets(body)
 		c.JSON(http.StatusOK, body)
 	}
