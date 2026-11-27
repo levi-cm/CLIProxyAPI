@@ -7,11 +7,12 @@ Go 1.26+ proxy server providing OpenAI/Gemini/Claude/Codex compatible APIs with 
 
 ## Deployment
 - After verifying changes and receiving the user's explicit go-ahead, prepare and launch the automatic idle deployment using `ops/idle-deploy/README.md`. Keep the idle, active-request, state-preservation, and rollback safeguards enabled.
-- Standing exception (operator, 2026-11-15, extended 2026-11-18): the daily upstream watch may act without a fresh go-ahead, strictly under `ops/upstream-watch/README.md`. Protected routing paths hard-block every deploy, and full gates plus Codex approval are required. Launches go only through this runner.
+- Standing exception (operator, 2026-11-15, extended 2026-11-18 and 2026-11-27): the daily upstream watch may act without a fresh go-ahead, strictly under `ops/upstream-watch/README.md`. Protected routing paths hard-block every deploy, and full gates plus Codex approval are required. Launches go only through this runner.
   - Class A/B upstream fixes: idle `main.py launch --now`.
   - New Codex/Claude model support: catalog refresh, Codex client upgrade, and class M fixes.
   - Advisor switch to the newer model of the same family: `prepare --config` limited to `subagent-advisor.models`.
   - Class M and advisor-switch releases may use `interrupt.py`, with outage budget ≤ 70, one per run, launched 04:00–07:00. Before launch, fresh reviewers from different model families (GPT and Claude, plus DeepSeek when available) must all approve.
+  - Weekly class N batch (operator, 2026-11-27): nice-to-have upstream changes queued in `.tmp/upstream-watch/weekly-batch.md`, deployed only by the Sunday 04:00 run after full gates and a unanimous multi-family review; idle `launch --now` first, `interrupt.py` (budget ≤ 70, 04:00–07:00) as fallback. Protected paths ship only with the operator's per-row `approve` in that file.
 - Every deploy is automatic through that runner. Never run a manual `docker compose up`/`restart` (or `stop`/`rm`) against production for a cutover. Config changes that ship with a deploy are staged with `prepare --config`.
 - The runner must start CLIProxy after the deploy and verify it within about 60s: State `running`, `/healthz` 200 and an authenticated `/v1/models` 200. On any failure it rolls back automatically (previous `.env` pin, `config.yaml` and image), verifies that the same way and keeps retrying until it serves. Read the outcome from its `status.json`; never print success without a passing check.
 - All agents route their model traffic through this proxy, so the launching agent will lose its connection during the cutover. The runner is a detached systemd unit with an independent watchdog and must never depend on the launching agent staying alive.

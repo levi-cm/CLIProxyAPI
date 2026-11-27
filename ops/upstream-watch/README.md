@@ -45,12 +45,15 @@ free space before and after.
 
 ## Authority
 
-Granted by the operator on 2026-11-15 (classes A/B) and extended on 2026-11-18
-(class M, advisor switch, interrupting launches).
+Granted by the operator on 2026-11-15 (classes A/B), extended on 2026-11-18
+(class M, advisor switch, interrupting launches) and on 2026-11-27 (weekly
+class N batch).
 
 The run may deploy without asking only a change that meets all four conditions:
 
-1. **Class A, B or M, or an advisor switch.**
+1. **Class A, B, M or N, or an advisor switch.**
+   - Class N: a nice-to-have from the weekly batch file, shipped only by the
+     Sunday run. See "Weekly batch (class N)".
    - Class A: a fix for a published upstream security advisory (GHSA) rated high
      or critical, on a code path production actually uses.
    - Class B: a bug fix where production logs from the last 48 h show the failure
@@ -69,27 +72,32 @@ The run may deploy without asking only a change that meets all four conditions:
      (`internal/registry/models/*.json`) and `cmd/fetch_*`. Drop those data-only
      hunks from a class M port, because the remote catalog supplies them at
      runtime. If the fix itself needs a protected path, it can only be proposed.
+   - The only exception: a weekly batch row under **Needs operator** whose
+     Decision the operator set to `approve` in the batch file.
 3. **Gates pass.**
    - A code change must pass every test gate below on the exact deploy commit.
    - An advisor switch must pass the config check under "Advisor switch".
 4. **Review approves.**
    - An independent Codex review approves the exact deploy commit or config.
    - An interrupting launch also needs the multi-family review (step 7).
+   - The weekly batch always needs the multi-family review of its diff.
 
 Anything else is reported for the operator's approval. That includes
-routing-adjacent security fixes, performance and routing improvements, and
-features. The run may prepare and test a branch for it, but must not deploy it.
+routing-adjacent security fixes and routing improvements. The run may prepare
+and test a branch for it, but must not deploy it. Performance improvements and
+features on used paths go through the weekly batch.
 
-Apart from class M, the only upstream changes worth integrating are real
-benefits: security, routing, performance, or reliability on paths that are
-actually used. Production works, so "newer" is never a reason. Skip any change
-that pins or narrows credential selection: it blocks failover away from exhausted
-accounts.
+Every upstream change taken must have a concrete benefit on a path production
+uses: security, routing, performance, reliability, client compatibility, or (for
+class M) model support. Production works, so "newer" is never a reason. Skip any
+change that pins or narrows credential selection: it blocks failover away from
+exhausted accounts.
 
 ## Protected paths (hard block on auto-deploy)
 
 If the port, or anything it pulls in, changes any of these paths, the change can
-only be proposed:
+only be proposed. `ops/upstream-watch/batch_check.py` implements this list
+(test files excluded); change both together.
 
 - `sdk/cliproxy/auth/**` (selector, conductor, cooldown, scheduler, leases, account policy)
 - `internal/accountpolicy*/**`, `sdk/cliproxy/service_account_policy.go`,
@@ -196,6 +204,135 @@ How to stage the switch:
 locally (`ANTHROPIC_DEFAULT_OPUS_MODEL`). The run does not edit client or fleet
 configuration. It reports that the operator must update those defaults.
 
+## Weekly batch (class N)
+
+Granted by the operator on 2026-11-27. Nice-to-have upstream changes are
+collected during the week in
+`/DATA/AppData/CLIProxyAPI/.tmp/upstream-watch/weekly-batch.md` and shipped
+together by the Sunday 04:00 run. The run is a Sunday run when
+`TZ=Europe/Berlin date +%u` prints 7.
+
+**What qualifies (class N).** A concrete benefit on a path production uses:
+- performance;
+- a correctness or reliability fix for Claude, Codex or the OpenCode Go plugin
+  provider, or for the endpoints Claude Code and Codex/pi use;
+- client compatibility (Claude Code, Codex, pi, OpenCode);
+- a server-side change that the auto-updating management panel needs;
+- an opt-in feature that changes no default.
+
+Unlike class B, no log evidence of a failure is required. A plausible trigger in
+real traffic counts, for example "14 of 697 logged requests carry `uniqueItems`".
+
+**What never qualifies:**
+- unused providers (Gemini, Antigravity, Devin, Vertex, Copilot, xAI, Kimi, Meta,
+  Home, SIWC, Muse);
+- docs-only or test-only changes, and refactors with no benefit;
+- dependency churn;
+- anything that changes defaults or config semantics;
+- anything that pins or narrows credential selection.
+
+### Nightly: adding entries (every run, step 2)
+
+1. Check every new upstream commit not taken as class A, B or M with
+   `python3 ops/upstream-watch/batch_check.py commits <sha>...`. It prints the
+   facts the lanes depend on: runtime files, protected paths, non-test lines,
+   whether the fork already has it, and whether it only touches unused providers.
+2. The checker's `lane` is the most the commit may get:
+   - `skip`: never queue it.
+   - `operator`: it touches a protected path or has more than 500 non-test
+     lines. Add it to **Needs operator** only if it is a class N benefit.
+     Otherwise skip it.
+   - `queue`: add it to **Queued** only if your own judgment confirms a class N
+     benefit with evidence.
+   - Your judgment may only move an entry to a stricter lane, never a looser one.
+     A change that alters routing behaviour without touching a protected path
+     goes to **Needs operator**. Examples: when a credential cools down, how
+     Retry-After is applied, session or subagent identity, encrypted-content
+     handling.
+3. Pull in prerequisites and follow-ups as their own rows, with a note
+   ("prerequisite of abc12345"). Never add a row the file already holds; search
+   it for the short SHA first.
+4. Record skipped commits with a one-line reason in the nightly review doc.
+
+Rows use the table formats already in the file. Pipes in titles become `/`.
+Only the operator writes in the **Decision** column (`approve` or `reject`). The
+agent never writes there and never treats anything else as approval.
+
+### Sunday: test, verify and deploy
+
+Run this after the nightly steps 0 to 5. It does not run when the disk verdict
+is `critical`, or when a release is already waiting or deploying.
+
+1. **Select.** Take **Queued** rows plus **Needs operator** rows whose Decision is
+   `approve`, oldest first, at most 12. Leave the rest queued with status
+   `carried over (cap)`. Run `batch_check.py commits` on the selection again,
+   and drop rows the fork now has.
+   - **Minimum:** a batch gets its own cutover only with at least 3 rows, or
+     when a row has waited 2 weeks.
+   - A smaller batch still runs steps 2 to 5 when a class A/B/M release or an
+     advisor switch deploys tonight, and rides in that release. Otherwise mark
+     its rows `carried over (too small)` and stop, so production is not
+     restarted for one minor fix.
+2. **Port** them all, in upstream order, onto one worktree
+   `.worktrees/weekly-YYYYMMDD` created from the served commit. Follow step 3 of
+   the procedure (cherry-pick `-x`, ojson to gjson, manual conflict resolution).
+   Drop a row whose port needs an unqueued prerequisite or a non-trivial conflict
+   resolution. Queue the prerequisite instead, and record
+   `dropped (needs <sha>)`.
+3. **Protected check of the real diff.** Run
+   `python3 ops/upstream-watch/batch_check.py diff <served> HEAD`. Every protected
+   file must come from an operator-approved row. If one does not, revert that row
+   and record `dropped (touches <path>)`.
+4. **Gates** (procedure step 4). If they fail, find the row that causes it by
+   reverting rows, drop it with the failing test as the reason, and re-run. At
+   most three gate runs; then ship nothing and report.
+5. **Review the batch diff, multi-family and unanimous.** Use the same reviewers,
+   brief rules and decision rule as procedure step 7: GPT and Claude required,
+   DeepSeek when available. Give them each row with its stated benefit, the full
+   port diff, the gate results, the `batch_check diff` output and the
+   protected-path list.
+
+   Each reviewer may reject single rows. Drop rejected rows, re-run the gates and
+   start fresh reviews. After three rounds without unanimous approval, ship
+   nothing and report. Stop iterating when the remaining findings are rare edge
+   cases. List those as known limitations instead.
+6. **Baseline.** Before deploying, record the last 24 h of client statuses for
+   `/v1/messages` and `/v1/responses` from `logs/main.log` in the review doc and
+   in `state.json` `weekly_batch.baseline`.
+7. **Deploy** through the runner. Never by hand.
+   - The release carries the served commit, the reviewed batch, and any class
+     A/B/M fix or advisor switch from the same run that passed its own gates and
+     review, so there is a single cutover. If the batch fails while an A/B/M fix
+     is ready, ship the fix alone; it never waits for the batch.
+   - Try the idle cutover first (procedure step 6: `prepare` with budget 40,
+     then `launch --now`).
+   - If the idle prepare fails the budget twice, use the interrupting cutover
+     (procedure step 7: budget ≤ 70, launch between 04:00 and 07:00, with the
+     multi-family review of the exact prepared release).
+   - Outside the window, nothing ships this week. Mark the rows
+     `carried over (deploy window)`.
+   - Never ship anything in `pending_unapproved`.
+8. **Outcome and record** (procedure step 8). Read the result only from
+   `status.json`.
+   - On `deployed`: move the shipped rows to **History** as
+     `shipped <release> <commit8>`, and set `state.json` `weekly_batch` to the
+     date, release, commit, rows and baseline.
+   - On `rolled_back` or `original_retained`: keep the rows queued as
+     `carried over (deploy <phase>)`.
+   - Trim **History** rows older than 8 weeks.
+
+### After a batch deploy (the next three nightly runs)
+
+Compare the client statuses since the deploy with `weekly_batch.baseline`.
+- If anything is clearly worse (a new 5xx or 4xx class, or a jump in an existing
+  one), report it first.
+- Then prepare a rollback release to the previous production image and commit
+  (`state.json` deploy record, `rollback_image`).
+- Launch it automatically only if client-visible 5xx responses exceed 2% of
+  `/v1/messages` plus `/v1/responses` requests over at least 6 h. Use the idle
+  cutover first, then the interrupting cutover inside 04:00 to 07:00.
+- Otherwise leave it prepared for the operator.
+
 ## Procedure
 
 0. **Preconditions.** If any precondition fails, report and stop.
@@ -221,8 +358,9 @@ configuration. It reports that the operator must update those defaults.
    - List advisories:
      `gh api repos/router-for-me/CLIProxyAPI/security-advisories --jq '.[]|[.ghsa_id,.severity,.published_at,.summary]|@tsv'`.
    - Run the model check above.
-   - If there are no new commits, no new advisories and no model findings, post
-     a one-line report and stop.
+   - If there are no new commits, no new advisories and no model findings, skip
+     to the weekly batch (Sunday), the post-deploy comparison (if due) and the
+     cleanup. Then post a one-line report.
 2. **Triage.** Production profile: Claude OAuth, Codex OAuth and the OpenCode Go
    plugin provider. Clients are Claude Code on `/v1/messages` and Codex/pi on
    `/v1/responses` (gpt-* models).
@@ -232,6 +370,12 @@ configuration. It reports that the operator must update those defaults.
    - Check each candidate against `logs/main.log` (root-owned; `sudo -n`; covers
      about 11 to 30 h) and against the request logs (about 1 h). Grep with `-F`/`-l` under
      `timeout`; `.{0,N}` regexes hang on multi-MB lines.
+   - Classify every remaining new commit for the weekly batch: queue it, put it
+     under **Needs operator**, or skip it. See "Weekly batch (class N)", nightly
+     part.
+   - **Sunday run:** after step 5, run the weekly batch ("Weekly batch", Sunday
+     part). **Each of the three runs after a batch deploy** also runs the
+     post-deploy comparison.
 3. **Port.**
    - Create a worktree at `.worktrees/upstream-YYYYMMDD` from the served commit.
    - Cherry-pick with `git cherry-pick -x`, together with the fix's
@@ -377,6 +521,8 @@ configuration. It reports that the operator must update those defaults.
 11. **Report.** End with a short report:
     - free disk space before and after the cleanup, and the verdict;
     - what is new upstream and what was taken, and why;
+    - rows added to the weekly batch (Queued and Needs operator), and on Sunday
+      what shipped, what was dropped and why, and what carried over;
     - new models, what the model check fixed (catalog, Codex upgrade, advisor),
       and each test request's status;
     - what was deployed, with its `status.json` outcome and interruption;
