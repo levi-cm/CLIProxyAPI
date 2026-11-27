@@ -92,8 +92,9 @@ type Snapshot struct {
 	CreditBalance    *float64 `json:"credit_balance,omitempty"`
 	HasCredits       *bool    `json:"has_credits,omitempty"`
 	CreditsUnlimited bool     `json:"credits_unlimited,omitempty"`
-	// Promo is the provider's promotion object, kept only when present.
-	Promo json.RawMessage `json:"promo,omitempty"`
+	// Promo is the provider's promotion object. It only feeds the credit
+	// ledger and is never serialized, so snapshots and state.json keep their shape.
+	Promo json.RawMessage `json:"-"`
 }
 type Evaluation struct {
 	Eligible bool      `json:"eligible"`

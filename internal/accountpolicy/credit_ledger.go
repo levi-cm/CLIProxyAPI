@@ -68,7 +68,7 @@ type creditLedger struct {
 	GrantExpiryDays float64                         `json:"grant_expiry_days,omitempty"`
 	Accounts        map[string]*creditLedgerAccount `json:"accounts"`
 	Lots            []creditLot                     `json:"lots"`
-	Drops           []CreditDrop                    `json:"drops"`
+	Drops           []creditDropRecord              `json:"drops"`
 }
 
 type creditLedgerAccount struct {
@@ -79,9 +79,14 @@ type creditLedgerAccount struct {
 	Samples      []creditLedgerSample `json:"samples,omitempty"`
 }
 
+// creditLedgerSample is one hourly bucket: the first balance seen in the hour
+// and the credits spent from then until the next bucket. Spend is classified
+// per observation, so a large hour of ordinary spending is never mistaken for
+// a drop.
 type creditLedgerSample struct {
 	At      time.Time `json:"at"`
 	Balance float64   `json:"balance"`
+	Spent   float64   `json:"spent"`
 }
 
 // creditLot is one stored arrival. Remaining credits, status and estimated
@@ -117,6 +122,13 @@ type CreditDrop struct {
 	BalanceBefore  float64   `json:"balance_before"`
 	BalanceAfter   float64   `json:"balance_after"`
 	ExpectedExpiry bool      `json:"expected_expiry"`
+}
+
+// creditDropRecord stores a drop with its account, so a reassigned
+// credential's history is never shown as the new account's.
+type creditDropRecord struct {
+	CreditDrop
+	AccountID string `json:"account_id,omitempty"`
 }
 
 // CodexCreditsStatus is the read-only operator view of the credit ledger.
@@ -193,7 +205,7 @@ type CreditLotPatch struct {
 }
 
 func newCreditLedger() *creditLedger {
-	return &creditLedger{Version: creditLedgerVersion, Accounts: map[string]*creditLedgerAccount{}, Lots: []creditLot{}, Drops: []CreditDrop{}}
+	return &creditLedger{Version: creditLedgerVersion, Accounts: map[string]*creditLedgerAccount{}, Lots: []creditLot{}, Drops: []creditDropRecord{}}
 }
 
 // loadCreditLedger reads the ledger. A missing file starts an empty ledger; an
@@ -222,7 +234,7 @@ func loadCreditLedger(dir string) (*creditLedger, string) {
 		ledger.Lots = []creditLot{}
 	}
 	if ledger.Drops == nil {
-		ledger.Drops = []CreditDrop{}
+		ledger.Drops = []creditDropRecord{}
 	}
 	return ledger, ""
 }
@@ -281,9 +293,10 @@ func creditPromo(raw json.RawMessage) json.RawMessage {
 }
 
 // observe records arrivals, drops and hourly balance samples from one
-// successful Codex observation. redeemed reports reset credits that this
-// policy confirmed as redeemed. It returns whether anything durable changed.
-func (l *creditLedger) observe(snap Snapshot, redeemed func(string) bool) bool {
+// successful Codex observation. promo is the provider's promotion object;
+// redeemed reports reset credits that this policy confirmed as redeemed. It
+// returns whether anything durable changed.
+func (l *creditLedger) observe(snap Snapshot, promo json.RawMessage, redeemed func(string) bool) bool {
 	cred := snap.Identity.CredentialID
 	if cred == "" || snap.Identity.Provider != "codex" || snap.ObservedAt.IsZero() {
 		return false
@@ -305,10 +318,11 @@ func (l *creditLedger) observe(snap Snapshot, redeemed func(string) bool) bool {
 	at := snap.ObservedAt.UTC()
 	if b := snap.CreditBalance; b != nil && !snap.CreditsUnlimited && !math.IsNaN(*b) && !math.IsInf(*b, 0) && (account.ObservedAt.IsZero() || at.After(account.ObservedAt)) {
 		balance := *b
+		spent := 0.0
 		if account.Balance == nil {
 			if balance > 0 {
 				after := balance
-				l.Lots = append(l.Lots, creditLot{ID: creditLotID("bal", cred, account.AccountID, CreditLotOpeningBalance, at.Format(time.RFC3339Nano)), CredentialID: cred, AccountID: account.AccountID, Kind: CreditLotOpeningBalance, Amount: balance, BalanceAfter: &after, ArrivedAt: at, Promo: creditPromo(snap.Promo)})
+				l.Lots = append(l.Lots, creditLot{ID: creditLotID("bal", cred, account.AccountID, CreditLotOpeningBalance, at.Format(time.RFC3339Nano)), CredentialID: cred, AccountID: account.AccountID, Kind: CreditLotOpeningBalance, Amount: balance, BalanceAfter: &after, ArrivedAt: at, Promo: creditPromo(promo)})
 			}
 			changed = true
 		} else {
@@ -317,16 +331,23 @@ func (l *creditLedger) observe(snap Snapshot, redeemed func(string) bool) bool {
 			case balance-previous >= creditGrantMinimum:
 				before, after := previous, balance
 				since := previousAt
-				l.Lots = append(l.Lots, creditLot{ID: creditLotID("bal", cred, account.AccountID, CreditLotBalanceGrant, at.Format(time.RFC3339Nano)), CredentialID: cred, AccountID: account.AccountID, Kind: CreditLotBalanceGrant, Amount: balance - previous, BalanceBefore: &before, BalanceAfter: &after, ArrivedAfter: &since, ArrivedAt: at, Promo: creditPromo(snap.Promo)})
+				l.Lots = append(l.Lots, creditLot{ID: creditLotID("bal", cred, account.AccountID, CreditLotBalanceGrant, at.Format(time.RFC3339Nano)), CredentialID: cred, AccountID: account.AccountID, Kind: CreditLotBalanceGrant, Amount: balance - previous, BalanceBefore: &before, BalanceAfter: &after, ArrivedAfter: &since, ArrivedAt: at, Promo: creditPromo(promo)})
 				changed = true
 			case isCreditDrop(previous, balance):
-				l.Drops = append(l.Drops, CreditDrop{CredentialID: cred, At: at, PreviousAt: previousAt, Amount: previous - balance, BalanceBefore: previous, BalanceAfter: balance, ExpectedExpiry: l.expiryNear(cred, account.AccountID, previousAt, at)})
+				l.Drops = append(l.Drops, creditDropRecord{CreditDrop: CreditDrop{CredentialID: cred, At: at, PreviousAt: previousAt, Amount: previous - balance, BalanceBefore: previous, BalanceAfter: balance, ExpectedExpiry: l.expiryNear(cred, account.AccountID, previousAt, at)}, AccountID: account.AccountID})
 				changed = true
+			case balance < previous:
+				spent = previous - balance
 			}
 		}
 		account.Balance = &balance
 		account.ObservedAt = at
-		if n := len(account.Samples); n == 0 || at.Truncate(time.Hour).After(account.Samples[n-1].At.Truncate(time.Hour)) {
+		n := len(account.Samples)
+		if n > 0 {
+			// Spend since the previous observation belongs to the bucket it started in.
+			account.Samples[n-1].Spent += spent
+		}
+		if n == 0 || at.Truncate(time.Hour).After(account.Samples[n-1].At.Truncate(time.Hour)) {
 			account.Samples = append(account.Samples, creditLedgerSample{At: at, Balance: balance})
 			cut := 0
 			for cut < len(account.Samples) && at.Sub(account.Samples[cut].At) > creditLedgerSampleSpan {
@@ -396,18 +417,22 @@ func (l *creditLedger) observeResetCredits(cred, accountID string, snap Snapshot
 		if lot.Kind != CreditLotResetCredit || lot.CredentialID != cred || seen[lot.ID] || !sameLedgerAccount(lot.AccountID, accountID) {
 			continue
 		}
-		if lot.Status == "gone" || lot.Status == "expired" || lot.Status == "redeemed" {
-			continue
-		}
+		// A redemption confirmed later still upgrades a missing reset.
+		next := lot.Status
 		switch {
+		case lot.Status == "redeemed":
 		case redeemed != nil && redeemed(lot.ProviderID):
-			lot.Status = "redeemed"
+			next = "redeemed"
+		case lot.Status == "gone" || lot.Status == "expired":
 		case lot.ProviderExpiresAt != nil && !lot.ProviderExpiresAt.After(inventoryAt):
-			lot.Status = "expired"
+			next = "expired"
 		default:
-			lot.Status = "gone"
+			next = "gone"
 		}
-		changed = true
+		if next != lot.Status {
+			lot.Status = next
+			changed = true
+		}
 	}
 	return changed
 }
@@ -419,7 +444,7 @@ func (l *creditLedger) trim() {
 		l.Lots = append([]creditLot(nil), l.Lots[len(l.Lots)-creditLedgerMaxLots:]...)
 	}
 	if len(l.Drops) > creditLedgerMaxDrops {
-		l.Drops = append([]CreditDrop(nil), l.Drops[len(l.Drops)-creditLedgerMaxDrops:]...)
+		l.Drops = append([]creditDropRecord(nil), l.Drops[len(l.Drops)-creditLedgerMaxDrops:]...)
 	}
 }
 
@@ -431,8 +456,9 @@ func lotArrival(lot creditLot) time.Time {
 }
 
 // lotExpiry returns a lot's expiry and its source. Balance grants without a
-// provider or operator date expire an estimated number of days after their
-// earliest possible arrival, so the estimate is never later than the truth.
+// provider or operator date expire an assumed number of days (offer terms,
+// 30 by default) after their earliest possible arrival. Only the arrival side
+// is conservative; the term is an assumption until the operator sets a date.
 func lotExpiry(lot creditLot, days float64) (*time.Time, string) {
 	if lot.OperatorExpiresAt != nil {
 		return copyTime(lot.OperatorExpiresAt), CreditExpiryOperator
@@ -460,72 +486,121 @@ func daysUntil(at, now time.Time) float64 {
 	return math.Round(at.Sub(now).Hours()/24*10) / 10
 }
 
-// burn averages spending over the last week of hourly samples. Rises
-// (grants) and drops (expiries) are not spending.
+// burn averages spending over the last week of hourly buckets. Rises
+// (grants) and drops (expiries) were excluded when each observation was
+// classified.
 func (a *creditLedgerAccount) burn(now time.Time) (perDay, windowHours float64, ok bool) {
-	points := make([]creditLedgerSample, 0, len(a.Samples)+1)
-	for _, sample := range a.Samples {
-		if now.Sub(sample.At) <= creditBurnWindow && !sample.At.After(now) {
-			points = append(points, sample)
-		}
-	}
-	if a.Balance != nil && (len(points) == 0 || a.ObservedAt.After(points[len(points)-1].At)) && !a.ObservedAt.After(now) && now.Sub(a.ObservedAt) <= creditBurnWindow {
-		points = append(points, creditLedgerSample{At: a.ObservedAt, Balance: *a.Balance})
-	}
-	if len(points) < 2 {
+	if a.Balance == nil || a.ObservedAt.After(now) {
 		return 0, 0, false
 	}
-	span := points[len(points)-1].At.Sub(points[0].At)
-	if span < creditBurnMinimumSpan {
-		return 0, 0, false
-	}
+	var start time.Time
 	spent := 0.0
-	for i := 1; i < len(points); i++ {
-		if fall := points[i-1].Balance - points[i].Balance; fall > 0 && !isCreditDrop(points[i-1].Balance, points[i].Balance) {
-			spent += fall
+	for _, sample := range a.Samples {
+		if now.Sub(sample.At) > creditBurnWindow || sample.At.After(a.ObservedAt) {
+			continue
 		}
+		if start.IsZero() {
+			start = sample.At
+		}
+		spent += sample.Spent
+	}
+	span := a.ObservedAt.Sub(start)
+	if start.IsZero() || span < creditBurnMinimumSpan {
+		return 0, 0, false
 	}
 	return spent / span.Hours() * 24, span.Hours(), true
 }
 
-type datedCredits struct {
-	at        time.Time
+// fifoCredits is one balance lot's remaining credits, in spending order.
+type fifoCredits struct {
+	expiry    *time.Time // nil: unknown, or an estimate that already passed
 	source    string
 	remaining float64
 }
 
+// projectFIFO spends lots oldest first at perHour credits and returns the
+// credits that expire before spending reaches them. Undated lots never expire
+// but still delay the lots behind them.
+func projectFIFO(lots []fifoCredits, now time.Time, perHour float64) float64 {
+	reached, unused := 0.0, 0.0 // hours from now until spending reaches the next lot
+	for _, lot := range lots {
+		if lot.expiry == nil {
+			if perHour > 0 {
+				reached += lot.remaining / perHour
+			}
+			continue
+		}
+		deadline := lot.expiry.Sub(now).Hours()
+		if perHour <= 0 || deadline <= reached {
+			unused += lot.remaining
+			continue
+		}
+		if finish := reached + lot.remaining/perHour; finish > deadline {
+			unused += lot.remaining - perHour*(deadline-reached)
+			reached = deadline
+		} else {
+			reached = finish
+		}
+	}
+	return unused
+}
+
+// neededFIFO is the daily spend that uses every dated lot before it expires
+// when lots are spent oldest first: all older credits must go first.
+func neededFIFO(lots []fifoCredits, now time.Time) (float64, bool) {
+	cumulative, needed, dated := 0.0, 0.0, false
+	for _, lot := range lots {
+		cumulative += lot.remaining
+		if lot.expiry == nil {
+			continue
+		}
+		dated = true
+		needed = math.Max(needed, cumulative/math.Max(lot.expiry.Sub(now).Hours()/24, 1.0/24))
+	}
+	return needed, dated
+}
+
 // status derives the operator view. snapshots selects the Codex credentials
-// that still exist.
+// that still exist. Only a credential's current account is shown; history of a
+// previous account stays in the file.
 func (l *creditLedger) status(snapshots map[string]Snapshot, now time.Time) CodexCreditsStatus {
 	days := l.expiryDays()
 	out := CodexCreditsStatus{SchemaVersion: creditLedgerSchema, Available: true, EvaluatedAt: now, GrantExpiryDays: days, Accounts: map[string]CodexCreditAccount{}, Lots: []CodexCreditLot{}, Drops: []CreditDrop{}}
+	current := func(cred, accountID string) bool {
+		account := l.Accounts[cred]
+		return account == nil || sameLedgerAccount(accountID, account.AccountID)
+	}
 
 	// Oldest credits are spent first, so the balance fills the newest lots.
 	remaining := map[string]float64{}
 	excess := map[string]float64{}
+	ordered := map[string][]creditLot{}
 	for cred, account := range l.Accounts {
-		if account.Balance == nil {
-			continue
-		}
 		var lots []creditLot
 		for _, lot := range l.Lots {
 			if lot.CredentialID == cred && lot.Kind != CreditLotResetCredit && sameLedgerAccount(lot.AccountID, account.AccountID) {
 				lots = append(lots, lot)
 			}
 		}
-		sort.SliceStable(lots, func(i, j int) bool { return lotArrival(lots[i]).After(lotArrival(lots[j])) })
+		sort.SliceStable(lots, func(i, j int) bool { return lotArrival(lots[i]).Before(lotArrival(lots[j])) })
+		ordered[cred] = lots
+		if account.Balance == nil {
+			continue
+		}
 		left := math.Max(0, *account.Balance)
-		for _, lot := range lots {
-			take := math.Min(math.Max(0, lot.Amount), left)
-			remaining[lot.ID] = take
+		for i := len(lots) - 1; i >= 0; i-- {
+			take := math.Min(math.Max(0, lots[i].Amount), left)
+			remaining[lots[i].ID] = take
 			left -= take
 		}
 		excess[cred] = left
 	}
 
-	lotAccount := map[string]string{}
+	views := map[string]CodexCreditLot{}
 	for _, lot := range l.Lots {
-		lotAccount[lot.ID] = lot.AccountID
+		if !current(lot.CredentialID, lot.AccountID) {
+			continue
+		}
 		view := CodexCreditLot{ID: lot.ID, CredentialID: lot.CredentialID, Kind: lot.Kind, Title: lot.Title, Amount: roundCredits(lot.Amount), BalanceBefore: lot.BalanceBefore, BalanceAfter: lot.BalanceAfter, ArrivedAfter: copyTime(lot.ArrivedAfter), ArrivedAt: lot.ArrivedAt, LastSeenAt: copyTime(lot.LastSeenAt), Promo: lot.Promo, Note: lot.Note}
 		if lot.OperatorArrivedAt != nil {
 			view.ArrivedAt = *lot.OperatorArrivedAt
@@ -553,6 +628,7 @@ func (l *creditLedger) status(snapshots map[string]Snapshot, now time.Time) Code
 				view.Status = "active"
 			}
 		}
+		views[lot.ID] = view
 		out.Lots = append(out.Lots, view)
 	}
 	sort.SliceStable(out.Lots, func(i, j int) bool { return out.Lots[i].ArrivedAt.After(out.Lots[j].ArrivedAt) })
@@ -567,56 +643,51 @@ func (l *creditLedger) status(snapshots map[string]Snapshot, now time.Time) Code
 			balance, at := roundCredits(*account.Balance), account.ObservedAt
 			view.Balance, view.ObservedAt = &balance, &at
 		}
-		var dated []datedCredits
-		unknown := excess[cred]
-		for _, lot := range out.Lots {
-			if lot.CredentialID != cred || lot.Kind == CreditLotResetCredit || lot.Remaining <= 0 || !sameLedgerAccount(lotAccount[lot.ID], account.AccountID) {
+		var fifo []fifoCredits
+		unknown := 0.0
+		for _, lot := range ordered[cred] {
+			lv := views[lot.ID]
+			if lv.Remaining <= 0 {
 				continue
 			}
-			// A passed estimate with credits still present was wrong: unknown.
-			if lot.ExpiresAt == nil || !lot.ExpiresAt.After(now) {
-				unknown += lot.Remaining
-				continue
+			entry := fifoCredits{remaining: lv.Remaining}
+			if lv.ExpiresAt != nil && lv.ExpiresAt.After(now) {
+				entry.expiry, entry.source = lv.ExpiresAt, lv.ExpirySource
+			} else {
+				// No date, or a passed estimate with credits still present.
+				unknown += lv.Remaining
 			}
-			dated = append(dated, datedCredits{at: *lot.ExpiresAt, source: lot.ExpirySource, remaining: lot.Remaining})
+			fifo = append(fifo, entry)
+		}
+		if excess[cred] > 0 {
+			// Balance above the recorded lots arrived last, in rises below the grant minimum.
+			unknown += excess[cred]
+			fifo = append(fifo, fifoCredits{remaining: excess[cred]})
 		}
 		view.UnknownExpiry = roundCredits(unknown)
-		sort.SliceStable(dated, func(i, j int) bool { return dated[i].at.Before(dated[j].at) })
-		if len(dated) > 0 {
-			first := dated[0]
-			view.NextExpiry = &CodexCreditExpiry{At: first.at, Source: first.source, Remaining: roundCredits(first.remaining), DaysLeft: daysUntil(first.at, now)}
-			cumulative, needed := 0.0, 0.0
-			for _, d := range dated {
-				if !d.at.After(now.Add(creditExpiringHorizon)) {
-					view.Expiring7d += d.remaining
-				}
-				cumulative += d.remaining
-				needed = math.Max(needed, cumulative/math.Max(d.at.Sub(now).Hours()/24, 1.0/24))
+		for _, entry := range fifo {
+			if entry.expiry == nil {
+				continue
 			}
-			view.Expiring7d = roundCredits(view.Expiring7d)
+			if view.NextExpiry == nil || entry.expiry.Before(view.NextExpiry.At) {
+				view.NextExpiry = &CodexCreditExpiry{At: *entry.expiry, Source: entry.source, Remaining: roundCredits(entry.remaining), DaysLeft: daysUntil(*entry.expiry, now)}
+			}
+			if !entry.expiry.After(now.Add(creditExpiringHorizon)) {
+				view.Expiring7d += entry.remaining
+			}
+		}
+		view.Expiring7d = roundCredits(view.Expiring7d)
+		if needed, dated := neededFIFO(fifo, now); dated {
 			needed = roundCredits(needed)
 			view.NeededBurnPerDay = &needed
 		}
 		if perDay, window, ok := account.burn(now); ok {
 			burn, hours := roundCredits(perDay), math.Round(window*10)/10
-			view.BurnPerDay, view.BurnWindowHours = &burn, &hours
-			if len(dated) > 0 {
-				consumed, unused := 0.0, 0.0
-				for _, d := range dated {
-					capacity := perDay / 24 * d.at.Sub(now).Hours()
-					use := math.Min(math.Max(capacity-consumed, 0), d.remaining)
-					unused += d.remaining - use
-					consumed += use
-				}
-				unused = roundCredits(unused)
-				view.ProjectedUnused = &unused
-			} else {
-				zero := 0.0
-				view.ProjectedUnused = &zero
-			}
+			unused := roundCredits(projectFIFO(fifo, now, perDay/24))
+			view.BurnPerDay, view.BurnWindowHours, view.ProjectedUnused = &burn, &hours, &unused
 		}
 		for _, lot := range out.Lots {
-			if lot.CredentialID != cred || lot.Kind != CreditLotResetCredit || lot.Status != "available" || !sameLedgerAccount(lotAccount[lot.ID], account.AccountID) {
+			if lot.CredentialID != cred || lot.Kind != CreditLotResetCredit || lot.Status != "available" {
 				continue
 			}
 			view.ResetCredits.Available++
@@ -632,7 +703,9 @@ func (l *creditLedger) status(snapshots map[string]Snapshot, now time.Time) Code
 		out.Accounts[cred] = view
 	}
 	for i := len(l.Drops) - 1; i >= 0; i-- {
-		out.Drops = append(out.Drops, l.Drops[i])
+		if current(l.Drops[i].CredentialID, l.Drops[i].AccountID) {
+			out.Drops = append(out.Drops, l.Drops[i].CreditDrop)
+		}
 	}
 	return out
 }
@@ -677,9 +750,16 @@ func writeCreditLedger(dir string, ledger *creditLedger) error {
 	return nil
 }
 
-// persistCreditLedgerLocked writes the ledger. Replicas never write.
+// creditLedgerWriterLocked reports whether this instance may write the ledger:
+// it holds the owner lock and is neither a replica nor read-only.
+func (s *Service) creditLedgerWriterLocked() bool {
+	return s.owner && !s.replica && !s.state.Settings.ReadOnly && s.stateDir != ""
+}
+
+// persistCreditLedgerLocked writes the ledger. Only the writer persists; other
+// instances keep their observations in memory.
 func (s *Service) persistCreditLedgerLocked() error {
-	if s.replica || s.stateDir == "" || s.creditLedger == nil {
+	if !s.creditLedgerWriterLocked() || s.creditLedger == nil {
 		return nil
 	}
 	if err := os.MkdirAll(s.stateDir, 0o700); err != nil {
@@ -690,19 +770,19 @@ func (s *Service) persistCreditLedgerLocked() error {
 
 // observeCreditLedgerLocked updates the ledger from a successful observation.
 // Ledger failures never fail discovery.
-func (s *Service) observeCreditLedgerLocked(snap Snapshot) {
+func (s *Service) observeCreditLedgerLocked(snap Snapshot, promo json.RawMessage) {
 	if s.creditLedger == nil || snap.Identity.Provider != "codex" {
 		return
 	}
 	redeemed := func(creditID string) bool {
 		for _, op := range s.state.Operations {
-			if op.CredentialID == snap.Identity.CredentialID && op.CreditID == creditID && (op.State == "confirmed" || op.Result == "reset" || op.Result == "already_redeemed") {
+			if op.CredentialID == snap.Identity.CredentialID && op.CreditID == creditID && sameLedgerAccount(op.AccountID, snap.Identity.AccountID) && (op.State == "confirmed" || op.Result == "reset" || op.Result == "already_redeemed") {
 				return true
 			}
 		}
 		return false
 	}
-	if !s.creditLedger.observe(snap, redeemed) {
+	if !s.creditLedger.observe(snap, promo, redeemed) {
 		return
 	}
 	if err := s.persistCreditLedgerLocked(); err != nil {
@@ -731,7 +811,7 @@ func (s *Service) mutateCreditLedger(update func(*creditLedger) error) error {
 	if s.creditLedger == nil {
 		return policyError("persistence", "codex credit ledger is unavailable")
 	}
-	if s.replica || s.state.Settings.ReadOnly {
+	if !s.creditLedgerWriterLocked() {
 		return policyError("read_only", "only the policy writer may change the codex credit ledger")
 	}
 	next := clone(*s.creditLedger)

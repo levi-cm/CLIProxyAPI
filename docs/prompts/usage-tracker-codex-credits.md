@@ -127,14 +127,19 @@ or null, which means unknown. Ignore unknown fields and unknown enum values.
 ### How CLIProxy derives the figures (for wording and tooltips)
 
 - A **balance grant** is any rise of at least 100 credits between two
-  successful observations (every 1–5 minutes). It is dated by the earlier
-  observation (`arrived_after`), so the estimated expiry is never later than
-  the real one.
+  successful observations (every 1–5 minutes). Its estimate counts from the
+  earlier observation (`arrived_after`), the earliest possible arrival. The
+  30-day term is an assumption from OpenAI's promotional terms, so always
+  label estimates as such.
 - The **opening balance** is the balance when tracking began. Its arrival is
   unknown, so its expiry stays `unknown` until the operator sets the arrival or
   the expiry date.
 - **Remaining** per balance lot assumes the provider spends the oldest credits
-  first. The current balance fills the newest lots first.
+  first. The current balance fills the newest lots first. `projected_unused`
+  and `needed_burn_per_day` use the same order, so older undated credits delay
+  the dated ones behind them.
+- Only a credential's current account is reported; lots and drops of a
+  previous owner are hidden.
 - A **drop** is a fall of at least 1,000 credits and at least 20% of the
   balance between two observations, which normal spending cannot explain.
 - `projected_unused` and `needed_burn_per_day` include the protected 7,500

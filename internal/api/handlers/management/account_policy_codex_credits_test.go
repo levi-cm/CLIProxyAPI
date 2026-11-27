@@ -18,6 +18,7 @@ func (p creditBalanceProvider) Discover(ctx context.Context, id accountpolicy.Id
 	snapshot, err := p.policyFixtureProvider.Discover(ctx, id)
 	balance := 62500.0
 	snapshot.CreditBalance = &balance
+	snapshot.Promo = json.RawMessage(`{"title":"Launch bonus"}`)
 	return snapshot, err
 }
 
@@ -25,6 +26,17 @@ func (p creditBalanceProvider) Discover(ctx context.Context, id accountpolicy.Id
 // arrives under its own key and endpoints.
 func TestAccountPolicyCodexCreditsAreAdditive(t *testing.T) {
 	r, service := policyTestRouter(t, true, creditBalanceProvider{})
+	// Only the owner-lock holder writes the ledger.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { service.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	for deadline := time.Now().Add(5 * time.Second); !service.Writer(); {
+		if time.Now().After(deadline) {
+			t.Fatal("service never became the writer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := service.Refresh(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +74,9 @@ func TestAccountPolicyCodexCreditsAreAdditive(t *testing.T) {
 	}
 	if opening == "" || reset == "" {
 		t.Fatalf("lots = %+v", credits.Lots)
+	}
+	if !strings.Contains(string(body["codex_credits"]), `"promo":{"title":"Launch bonus"}`) {
+		t.Fatalf("the ledger must keep the provider promo: %s", body["codex_credits"])
 	}
 	if w = policyRequest(r, http.MethodGet, "/diagnostics", "", "operator-test"); !strings.Contains(w.Body.String(), `"codex_credits"`) {
 		t.Fatal("diagnostics must carry codex_credits")

@@ -32,12 +32,12 @@ func TestCreditLedgerRecordsOpeningAndGrantsWithFIFORemaining(t *testing.T) {
 	t0 := testTime()
 	l := newCreditLedger()
 	snaps := map[string]Snapshot{"codex-a": ledgerSnapshot(t0, 0)}
-	if !l.observe(ledgerSnapshot(t0, 45000), nil) {
+	if !l.observe(ledgerSnapshot(t0, 45000), nil, nil) {
 		t.Fatal("first observation must record the opening balance")
 	}
-	l.observe(ledgerSnapshot(t0.Add(5*time.Minute), 44900), nil)   // spending
-	l.observe(ledgerSnapshot(t0.Add(7*time.Minute), 44950), nil)   // small rise: no grant
-	l.observe(ledgerSnapshot(t0.Add(10*time.Minute), 107450), nil) // +62,500 grant
+	l.observe(ledgerSnapshot(t0.Add(5*time.Minute), 44900), nil, nil)   // spending
+	l.observe(ledgerSnapshot(t0.Add(7*time.Minute), 44950), nil, nil)   // small rise: no grant
+	l.observe(ledgerSnapshot(t0.Add(10*time.Minute), 107450), nil, nil) // +62,500 grant
 
 	status := l.status(snaps, t0.Add(time.Hour))
 	opening, grants := lotsOfKind(status, CreditLotOpeningBalance), lotsOfKind(status, CreditLotBalanceGrant)
@@ -63,7 +63,9 @@ func TestCreditLedgerRecordsOpeningAndGrantsWithFIFORemaining(t *testing.T) {
 	if account.NextExpiry == nil || account.NextExpiry.Source != CreditExpiryEstimate || !near(account.UnknownExpiry, 44950) {
 		t.Fatalf("account = %+v", account)
 	}
-	if account.NeededBurnPerDay == nil || *account.NeededBurnPerDay < 2083 || *account.NeededBurnPerDay > 2090 {
+	// Oldest first: the 44,950 undated credits go before the grant, so all
+	// 107,450 must be spent within the grant's ~29.96 days.
+	if account.NeededBurnPerDay == nil || *account.NeededBurnPerDay < 3585 || *account.NeededBurnPerDay > 3587 {
 		t.Fatalf("needed burn = %v", account.NeededBurnPerDay)
 	}
 	if status.Lots[0].ID != grant.ID {
@@ -71,7 +73,7 @@ func TestCreditLedgerRecordsOpeningAndGrantsWithFIFORemaining(t *testing.T) {
 	}
 
 	// Spending drains the oldest lot first.
-	l.observe(ledgerSnapshot(t0.Add(2*time.Hour), 70000), nil)
+	l.observe(ledgerSnapshot(t0.Add(2*time.Hour), 70000), nil, nil)
 	status = l.status(snaps, t0.Add(2*time.Hour))
 	opening, grants = lotsOfKind(status, CreditLotOpeningBalance), lotsOfKind(status, CreditLotBalanceGrant)
 	if !near(grants[0].Remaining, 62500) || !near(opening[0].Remaining, 7500) {
@@ -82,11 +84,11 @@ func TestCreditLedgerRecordsOpeningAndGrantsWithFIFORemaining(t *testing.T) {
 func TestCreditLedgerBurnProjectionAndDropDetection(t *testing.T) {
 	t0 := testTime()
 	l := newCreditLedger()
-	l.observe(ledgerSnapshot(t0, 20000), nil)
+	l.observe(ledgerSnapshot(t0, 20000), nil, nil)
 	expiry := t0.Add(12*time.Hour + 2*24*time.Hour)
 	l.Lots[0].OperatorExpiresAt = &expiry
 	for h := 1; h <= 12; h++ {
-		l.observe(ledgerSnapshot(t0.Add(time.Duration(h)*time.Hour), 20000-float64(h)*100), nil)
+		l.observe(ledgerSnapshot(t0.Add(time.Duration(h)*time.Hour), 20000-float64(h)*100), nil, nil)
 	}
 	now := t0.Add(12 * time.Hour)
 	status := l.status(map[string]Snapshot{"codex-a": ledgerSnapshot(now, 0)}, now)
@@ -107,7 +109,7 @@ func TestCreditLedgerBurnProjectionAndDropDetection(t *testing.T) {
 
 	// The balance vanishes at the operator's expiry: a drop that matches it.
 	gone := expiry.Add(5 * time.Minute)
-	l.observe(ledgerSnapshot(gone, 300), nil)
+	l.observe(ledgerSnapshot(gone, 300), nil, nil)
 	status = l.status(map[string]Snapshot{"codex-a": ledgerSnapshot(gone, 0)}, gone)
 	if len(status.Drops) != 1 || !status.Drops[0].ExpectedExpiry || !near(status.Drops[0].Amount, 18500) {
 		t.Fatalf("drops = %+v", status.Drops)
@@ -125,7 +127,7 @@ func TestCreditLedgerResetCreditLifecycle(t *testing.T) {
 	snap := ledgerSnapshot(t0, 100)
 	snap.InventoryObservedAt, snap.InventoryComplete = t0, true
 	snap.Credits = []Credit{{ID: "r1", Type: "codex_rate_limits", Status: "available", Title: "Full reset", GrantedAt: t0.Add(-28 * 24 * time.Hour), ExpiresAt: &soon}, {ID: "r2", Type: "codex_rate_limits", Status: "available", GrantedAt: t0.Add(-10 * 24 * time.Hour), ExpiresAt: &later}, {ID: "r3", Type: "codex_rate_limits", Status: "available", GrantedAt: t0.Add(-time.Hour), ExpiresAt: &later}}
-	l.observe(snap, nil)
+	l.observe(snap, nil, nil)
 	status := l.status(map[string]Snapshot{"codex-a": snap}, t0)
 	resets := lotsOfKind(status, CreditLotResetCredit)
 	if len(resets) != 3 || resets[0].ExpirySource != CreditExpiryProvider || resets[0].Remaining != 1 {
@@ -139,7 +141,7 @@ func TestCreditLedgerResetCreditLifecycle(t *testing.T) {
 	// A partial inventory proves nothing.
 	partial := ledgerSnapshot(t0.Add(time.Minute), 100)
 	partial.InventoryObservedAt = partial.ObservedAt
-	l.observe(partial, nil)
+	l.observe(partial, nil, nil)
 	for _, lot := range l.Lots {
 		if lot.Kind == CreditLotResetCredit && lot.Status != "available" {
 			t.Fatalf("partial inventory changed %s to %s", lot.ProviderID, lot.Status)
@@ -150,7 +152,7 @@ func TestCreditLedgerResetCreditLifecycle(t *testing.T) {
 	after := soon.Add(time.Hour)
 	empty := ledgerSnapshot(after, 100)
 	empty.InventoryObservedAt, empty.InventoryComplete = after, true
-	l.observe(empty, func(id string) bool { return id == "r2" })
+	l.observe(empty, nil, func(id string) bool { return id == "r2" })
 	got := map[string]string{}
 	for _, lot := range l.Lots {
 		got[lot.ProviderID] = lot.Status
@@ -166,13 +168,13 @@ func TestCreditLedgerResetCreditLifecycle(t *testing.T) {
 func TestCreditLedgerReassignedCredentialStartsOver(t *testing.T) {
 	t0 := testTime()
 	l := newCreditLedger()
-	l.observe(ledgerSnapshot(t0, 5000), nil)
+	l.observe(ledgerSnapshot(t0, 5000), nil, nil)
 	moved := ledgerSnapshot(t0.Add(time.Minute), 9000)
 	moved.Identity.AccountID = "acct-b"
-	l.observe(moved, nil)
+	l.observe(moved, nil, nil)
 	status := l.status(map[string]Snapshot{"codex-a": moved}, t0.Add(time.Minute))
-	if len(lotsOfKind(status, CreditLotBalanceGrant)) != 0 || len(lotsOfKind(status, CreditLotOpeningBalance)) != 2 {
-		t.Fatalf("a reassigned credential must open a new balance, not a grant: %+v", status.Lots)
+	if len(lotsOfKind(status, CreditLotBalanceGrant)) != 0 || len(lotsOfKind(status, CreditLotOpeningBalance)) != 1 || len(l.Lots) != 2 {
+		t.Fatalf("a reassigned credential must open a new balance and hide the old one: %+v", status.Lots)
 	}
 	if account := status.Accounts["codex-a"]; !near(account.UnknownExpiry, 9000) {
 		t.Fatalf("old account's lot counted: %+v", account)
@@ -189,14 +191,23 @@ func TestCreditLedgerPersistsPatchesAndRejectsBadInput(t *testing.T) {
 	settings := DefaultSettings()
 	settings.ObservationsEnabled = true
 	service, opts := fixtureService(t, p, &now, settings)
+	if _, err := os.Stat(filepath.Join(opts.Settings.StateDir, CreditLedgerFile)); !os.IsNotExist(err) {
+		t.Fatalf("an instance without the owner lock must not write the ledger: %v", err)
+	}
+	if err := service.SetCodexGrantExpiryDays(30); err == nil {
+		t.Fatal("an instance without the owner lock must reject ledger changes")
+	}
+	service.mu.Lock()
+	service.owner = true
+	service.mu.Unlock()
 
 	status := service.CodexCredits()
 	if !status.Available || len(status.Lots) != 1 || status.Lots[0].Kind != CreditLotOpeningBalance || string(status.Lots[0].Promo) != `{"title":"Launch bonus"}` {
 		t.Fatalf("status = %+v", status)
 	}
 	lotID := status.Lots[0].ID
-	if _, err := os.Stat(filepath.Join(opts.Settings.StateDir, CreditLedgerFile)); err != nil {
-		t.Fatalf("ledger not persisted: %v", err)
+	if raw, _ := json.Marshal(service.state.Snapshots["a"]); strings.Contains(string(raw), "promo") {
+		t.Fatal("promo must stay out of the policy snapshot")
 	}
 
 	// A grant arrives.
@@ -213,6 +224,12 @@ func TestCreditLedgerPersistsPatchesAndRejectsBadInput(t *testing.T) {
 	}
 	if grants := lotsOfKind(service.CodexCredits(), CreditLotBalanceGrant); len(grants) != 1 || !near(grants[0].Amount, 62500) {
 		t.Fatalf("grants = %+v", grants)
+	}
+	if _, err := os.Stat(filepath.Join(opts.Settings.StateDir, CreditLedgerFile)); err != nil {
+		t.Fatalf("ledger not persisted: %v", err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(opts.Settings.StateDir, "state.json")); strings.Contains(string(raw), "promo") {
+		t.Fatal("promo must stay out of state.json")
 	}
 
 	// Operator dates: arrival drives the estimate, an expiry overrides it.
@@ -271,6 +288,7 @@ func TestCreditLedgerPersistsPatchesAndRejectsBadInput(t *testing.T) {
 	if status := broken.CodexCredits(); status.Available || status.Reason != "journal_unavailable" {
 		t.Fatalf("broken status = %+v", status)
 	}
+	broken.owner = true
 	if err = broken.SetCodexGrantExpiryDays(30); err == nil {
 		t.Fatal("an unavailable ledger must reject changes")
 	}
@@ -288,5 +306,91 @@ func TestCreditPromoKeepsOnlySmallObjects(t *testing.T) {
 	big := `{"a":"` + strings.Repeat("x", maxCreditPromoBytes) + `"}`
 	if creditPromo(json.RawMessage(big)) != nil {
 		t.Fatal("oversized promo kept")
+	}
+}
+
+// Twelve 5-minute polls spending 175 each fall 21% in one hour. Classified per
+// poll, that is spend, not a drop.
+func TestCreditLedgerHeavyHourIsSpendNotDrop(t *testing.T) {
+	t0 := testTime()
+	l := newCreditLedger()
+	l.observe(ledgerSnapshot(t0, 10000), nil, nil)
+	balance := 10000.0
+	at := t0
+	for i := 0; i < 12; i++ {
+		at = at.Add(5 * time.Minute)
+		balance -= 175
+		l.observe(ledgerSnapshot(at, balance), nil, nil)
+	}
+	for h := 1; h <= 5; h++ {
+		l.observe(ledgerSnapshot(at.Add(time.Duration(h)*time.Hour), balance), nil, nil)
+	}
+	now := at.Add(5 * time.Hour)
+	status := l.status(map[string]Snapshot{"codex-a": ledgerSnapshot(now, 0)}, now)
+	if len(status.Drops) != 0 {
+		t.Fatalf("ordinary spend recorded as a drop: %+v", status.Drops)
+	}
+	burn := status.Accounts["codex-a"].BurnPerDay
+	if burn == nil || !near(*burn, 2100/6.0*24) {
+		t.Fatalf("burn = %v, want %v", burn, 2100/6.0*24)
+	}
+}
+
+// Older undated credits are spent before newer dated ones, so the dated lot
+// behind them can expire unused.
+func TestCreditProjectionFollowsSpendingOrder(t *testing.T) {
+	now := testTime()
+	tomorrow := now.Add(24 * time.Hour)
+	lots := []fifoCredits{{remaining: 7500}, {expiry: &tomorrow, source: CreditExpiryEstimate, remaining: 7500}}
+	if unused := projectFIFO(lots, now, 7500.0/24); !near(unused, 7500) {
+		t.Fatalf("projected unused = %v, want 7500", unused)
+	}
+	if needed, dated := neededFIFO(lots, now); !dated || !near(needed, 15000) {
+		t.Fatalf("needed = %v, want 15000", needed)
+	}
+	if unused := projectFIFO(lots, now, 15000.0/24); !near(unused, 0) {
+		t.Fatalf("at the needed rate nothing expires, got %v", unused)
+	}
+	if unused := projectFIFO(lots, now, 0); !near(unused, 7500) {
+		t.Fatalf("without spending the dated lot expires, got %v", unused)
+	}
+}
+
+// A redemption confirmed after the reset left the inventory still upgrades it.
+func TestCreditLedgerLateConfirmationUpgradesGoneReset(t *testing.T) {
+	t0 := testTime()
+	later := t0.Add(20 * 24 * time.Hour)
+	l := newCreditLedger()
+	snap := ledgerSnapshot(t0, 100)
+	snap.InventoryObservedAt, snap.InventoryComplete = t0, true
+	snap.Credits = []Credit{{ID: "r1", Type: "codex_rate_limits", Status: "available", GrantedAt: t0.Add(-time.Hour), ExpiresAt: &later}}
+	l.observe(snap, nil, nil)
+	missing := ledgerSnapshot(t0.Add(time.Minute), 100)
+	missing.InventoryObservedAt, missing.InventoryComplete = missing.ObservedAt, true
+	l.observe(missing, nil, nil)
+	if l.Lots[1].Status != "gone" {
+		t.Fatalf("status = %s, want gone", l.Lots[1].Status)
+	}
+	confirmed := ledgerSnapshot(t0.Add(2*time.Minute), 100)
+	confirmed.InventoryObservedAt, confirmed.InventoryComplete = confirmed.ObservedAt, true
+	if !l.observe(confirmed, nil, func(id string) bool { return id == "r1" }) || l.Lots[1].Status != "redeemed" {
+		t.Fatalf("status = %s, want redeemed", l.Lots[1].Status)
+	}
+}
+
+// The view of a reassigned credential hides the previous account's drops.
+func TestCreditLedgerHidesPreviousAccountDrops(t *testing.T) {
+	t0 := testTime()
+	l := newCreditLedger()
+	l.observe(ledgerSnapshot(t0, 50000), nil, nil)
+	l.observe(ledgerSnapshot(t0.Add(time.Minute), 1000), nil, nil)
+	if len(l.Drops) != 1 {
+		t.Fatalf("drops = %+v", l.Drops)
+	}
+	moved := ledgerSnapshot(t0.Add(2*time.Minute), 9000)
+	moved.Identity.AccountID = "acct-b"
+	l.observe(moved, nil, nil)
+	if status := l.status(map[string]Snapshot{"codex-a": moved}, moved.ObservedAt); len(status.Drops) != 0 {
+		t.Fatalf("previous account's drop shown: %+v", status.Drops)
 	}
 }

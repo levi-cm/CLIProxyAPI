@@ -121,10 +121,12 @@ nothing.
 - **Opening balance:** the balance at the first observation. Its arrival is
   unknown, so its expiry stays `unknown` until the operator sets one.
 - **Balance grant:** a rise of at least 100 credits between two observations.
-  It is dated by the earlier observation (`arrived_after`), so its estimated
-  expiry (`grant_expiry_days`, default 30) is never later than the truth.
-  Automatic grants follow offer terms, and OpenAI's published promotional terms
-  use 30 days. The provider's `promo` object (≤ 4 KB) is kept when present.
+  Its estimated expiry is `grant_expiry_days` (default 30) after the earlier
+  observation (`arrived_after`), the earliest possible arrival. Only the arrival
+  side is conservative. The term is an assumption: automatic grants follow
+  their offer's terms, and OpenAI's published promotional terms use 30 days.
+  Record the real date when the provider shows one. The provider's `promo`
+  object (≤ 4 KB) is kept in the ledger only; snapshots never carry it.
 - **Saved resets:** each inventory credit becomes a lot with the provider's
   `granted_at` and `expires_at`. When it leaves a complete inventory, it is
   marked `redeemed` (a confirmed policy redemption), `expired` (past
@@ -134,12 +136,14 @@ nothing.
   expiry.
 
 Remaining credits per lot assume oldest-first spending: the balance fills the
-newest lots. Burn per day averages up to 7 days of hourly samples (14 days are
-kept), excluding rises and drops. `projected_unused` spends the dated lots in
-expiry order at that burn. `needed_burn_per_day` is the rate that uses every
-dated credit before it expires. Both include the protected floor, because
-expiring credits are lost whether reserved or not. Lots whose estimated expiry
-passed while their credits remain count as `unknown_expiry`.
+newest lots. Each observation is classified as spend, grant or drop. Burn per
+day averages the spend of up to 7 days of hourly buckets (14 days are kept).
+`projected_unused` spends all lots oldest first at that burn, so undated older
+credits delay the dated ones behind them. `needed_burn_per_day` is the rate at
+which every dated lot, and everything older, is spent before that lot
+expires. Both include the protected floor, because expiring credits are lost
+whether reserved or not. Lots whose estimated expiry passed while their
+credits remain count as `unknown_expiry`.
 
 The view is the `codex_credits` key of `/accounts` and `/diagnostics`, and
 `GET /v8/management/account-policy/codex-credits`. Corrections from the
@@ -154,10 +158,13 @@ PATCH /v8/management/account-policy/codex-credits/lots/<lot_id>
 PATCH /v8/management/account-policy/codex-credits  {"grant_expiry_days": 30}
 ```
 
-Saved resets keep their provider dates; only their note can change. Replicas
-and read-only instances never write the ledger. An unreadable ledger is
-reported as `available: false, reason: journal_unavailable` and left untouched.
-A credential that moves to another account starts a new opening balance.
+Saved resets keep their provider dates; only their note can change. Only the
+instance holding the owner lock writes the ledger, and it reloads the file when
+it takes ownership. Replicas and read-only instances keep observations in
+memory and reject changes. An unreadable ledger is reported as `available:
+false, reason: journal_unavailable` and left untouched. A credential that moves
+to another account starts a new opening balance, and the view hides the
+previous account's lots and drops.
 
 ## Claude weekly deadlines and focus mode
 

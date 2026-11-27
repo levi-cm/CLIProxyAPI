@@ -555,6 +555,8 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 			}
 		}
 	}
+	// Promo is not serialized; keep it for the credit ledger only.
+	promo := next.Promo
 	next = clone(next)
 	<-s.semaphore
 	now := s.now()
@@ -634,7 +636,6 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	}
 	s.state.Snapshots[id.CredentialID] = clone(next)
 	s.recordCreditSampleLocked(id.CredentialID, next)
-	s.observeCreditLedgerLocked(next)
 	for i, op := range s.state.Operations {
 		if op.CredentialID == id.CredentialID && unresolved(op.State) && confirmedRecovery(op, next) {
 			op.State = "confirmed"
@@ -644,6 +645,8 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 			s.state.Operations[i] = clone(op)
 		}
 	}
+	// After confirmation, so a reset redeemed in this observation reads as redeemed.
+	s.observeCreditLedgerLocked(next, promo)
 	recoveryBefore := clone(old)
 	recoveryBefore.Identity.Generation = id.Generation
 	recoveryBefore.ObservedAt = started
@@ -812,6 +815,8 @@ func (s *Service) Run(ctx context.Context) {
 			releaseOwner = unlock
 			s.mu.Lock()
 			s.owner = true
+			// Another owner may have written the ledger since startup.
+			s.creditLedger, s.creditLedgerErr = loadCreditLedger(s.stateDir)
 			s.mu.Unlock()
 		}
 	}
