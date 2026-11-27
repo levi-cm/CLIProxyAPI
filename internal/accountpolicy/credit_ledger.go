@@ -342,6 +342,9 @@ func (l *creditLedger) observe(snap Snapshot, promo json.RawMessage, redeemed fu
 		}
 		account.Balance = &balance
 		account.ObservedAt = at
+		// Persist every observation so a restart compares against the latest
+		// balance, not a checkpoint up to an hour old.
+		changed = true
 		n := len(account.Samples)
 		if n > 0 {
 			// Spend since the previous observation belongs to the bucket it started in.
@@ -354,7 +357,6 @@ func (l *creditLedger) observe(snap Snapshot, promo json.RawMessage, redeemed fu
 				cut++
 			}
 			account.Samples = append([]creditLedgerSample(nil), account.Samples[cut:]...)
-			changed = true
 		}
 	}
 	if !snap.InventoryObservedAt.IsZero() && l.observeResetCredits(cred, account.AccountID, snap, redeemed) {
@@ -391,16 +393,21 @@ func (l *creditLedger) observeResetCredits(cred, accountID string, snap Snapshot
 		id := creditLotID("reset", cred, credit.ID)
 		seen[id] = true
 		lastSeen := inventoryAt
+		// A confirmed redemption beats a stale listed row.
+		status := credit.Status
+		if redeemed != nil && redeemed(credit.ID) {
+			status = "redeemed"
+		}
 		i := l.lotIndex(id)
 		if i < 0 {
-			l.Lots = append(l.Lots, creditLot{ID: id, CredentialID: cred, AccountID: accountID, Kind: CreditLotResetCredit, ProviderID: credit.ID, Title: truncateRunes(credit.Title, maxCreditTitle), Amount: 1, ArrivedAt: credit.GrantedAt.UTC(), ProviderExpiresAt: copyTime(credit.ExpiresAt), Status: credit.Status, LastSeenAt: &lastSeen})
+			l.Lots = append(l.Lots, creditLot{ID: id, CredentialID: cred, AccountID: accountID, Kind: CreditLotResetCredit, ProviderID: credit.ID, Title: truncateRunes(credit.Title, maxCreditTitle), Amount: 1, ArrivedAt: credit.GrantedAt.UTC(), ProviderExpiresAt: copyTime(credit.ExpiresAt), Status: status, LastSeenAt: &lastSeen})
 			changed = true
 			continue
 		}
 		lot := &l.Lots[i]
 		lot.LastSeenAt = &lastSeen
-		if lot.Status != credit.Status {
-			lot.Status = credit.Status
+		if lot.Status != status {
+			lot.Status = status
 			changed = true
 		}
 		if credit.ExpiresAt != nil && (lot.ProviderExpiresAt == nil || !lot.ProviderExpiresAt.Equal(*credit.ExpiresAt)) {
@@ -555,7 +562,7 @@ func neededFIFO(lots []fifoCredits, now time.Time) (float64, bool) {
 			continue
 		}
 		dated = true
-		needed = math.Max(needed, cumulative/math.Max(lot.expiry.Sub(now).Hours()/24, 1.0/24))
+		needed = math.Max(needed, cumulative/math.Max(lot.expiry.Sub(now).Hours()/24, 1.0/1440))
 	}
 	return needed, dated
 }

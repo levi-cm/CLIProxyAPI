@@ -166,6 +166,12 @@ false, reason: journal_unavailable` and left untouched. A credential that moves
 to another account starts a new opening balance, and the view hides the
 previous account's lots and drops.
 
+Known limitations: remaining credits per lot are an oldest-first estimate. A
+drop is not attributed to the lot that expired, so if an operator dates a newer
+lot to expire before an older one, the allocation after that drop can be
+wrong. Spend during downtime is classified as one step when observations
+resume.
+
 ## Claude weekly deadlines and focus mode
 
 Claude subscription accounts have no policy snapshot. Their weekly reset and

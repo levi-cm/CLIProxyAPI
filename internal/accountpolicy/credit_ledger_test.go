@@ -394,3 +394,30 @@ func TestCreditLedgerHidesPreviousAccountDrops(t *testing.T) {
 		t.Fatalf("previous account's drop shown: %+v", status.Drops)
 	}
 }
+
+// Final-hour need uses the real time left; a confirmed redemption beats a
+// stale listed row; every balance observation is checkpointed.
+func TestCreditLedgerSecondReviewRegressions(t *testing.T) {
+	now := testTime()
+	soon := now.Add(30 * time.Minute)
+	if needed, _ := neededFIFO([]fifoCredits{{expiry: &soon, remaining: 600}}, now); !near(needed, 28800) {
+		t.Fatalf("final-hour needed = %v, want 28800", needed)
+	}
+
+	later := now.Add(20 * 24 * time.Hour)
+	l := newCreditLedger()
+	snap := ledgerSnapshot(now, 100)
+	snap.InventoryObservedAt, snap.InventoryComplete = now, true
+	snap.Credits = []Credit{{ID: "r1", Type: "codex_rate_limits", Status: "available", GrantedAt: now.Add(-time.Hour), ExpiresAt: &later}}
+	l.observe(snap, nil, nil)
+	stale := snap
+	stale.ObservedAt, stale.InventoryObservedAt = now.Add(time.Minute), now.Add(time.Minute)
+	l.observe(stale, nil, func(id string) bool { return id == "r1" })
+	if l.Lots[1].Status != "redeemed" {
+		t.Fatalf("stale available row overwrote the confirmed redemption: %s", l.Lots[1].Status)
+	}
+
+	if !l.observe(ledgerSnapshot(now.Add(2*time.Minute), 90), nil, nil) || !l.Accounts["codex-a"].ObservedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatal("every balance observation must be checkpointed")
+	}
+}
