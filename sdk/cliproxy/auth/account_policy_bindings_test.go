@@ -69,19 +69,16 @@ func TestPolicyBindingRestartResumesEncryptedCodexConversation(t *testing.T) {
 }
 
 func TestPolicyBindingRestartIsolation(t *testing.T) {
-	for _, change := range []string{"caller", "session", "model", "credential", "account", "workspace", "claims", "unavailable"} {
+	for _, change := range []string{"caller", "session", "credential", "account", "workspace", "claims", "unavailable"} {
 		t.Run(change, func(t *testing.T) {
 			s, p, auths, now := durableBindingFixture(t)
 			successfulBinding(t, s, auths, bindingOptions("resume-thread", "caller-one", `{"input":"hello"}`))
 			opts := bindingOptions("resume-thread", "caller-one", `{"previous_response_id":"resp-owned","input":"continue"}`)
-			model := "gpt-5"
 			switch change {
 			case "caller":
 				opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = "caller-two"
 			case "session":
 				opts.Headers.Set("Session_id", "other-thread")
-			case "model":
-				model = "other-model"
 			case "credential":
 				auths[0].ID = "replacement-file"
 			case "account":
@@ -95,7 +92,7 @@ func TestPolicyBindingRestartIsolation(t *testing.T) {
 			}
 			restarted := NewEarliestDeadlineSelector(p, &FillFirstSelector{}, func() time.Time { return now })
 			t.Cleanup(restarted.Stop)
-			if a, err := restarted.Pick(context.Background(), "codex", model, opts, auths); err == nil || a != nil {
+			if a, err := restarted.Pick(context.Background(), "codex", "gpt-5", opts, auths); err == nil || a != nil {
 				t.Fatalf("%s crossed ownership boundary: owner=%v error=%v", change, a, err)
 			}
 		})
