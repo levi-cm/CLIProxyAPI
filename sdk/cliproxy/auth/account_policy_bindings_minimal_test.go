@@ -162,6 +162,42 @@ func TestMinimalOwnerKeepsUnknownForIneligibleIDs(t *testing.T) {
 	}
 }
 
+func TestMinimalOwnerSubagentAndForkParentIdentity(t *testing.T) {
+	subagent := func(thread, body string) cliproxyexecutor.Options {
+		opts := minimalOptions("root", body)
+		opts.Headers.Set("X-Openai-Subagent", "collab_spawn")
+		if thread != "" {
+			opts.Headers.Set("Thread-Id", thread)
+		}
+		return opts
+	}
+	t.Run("subagent_without_thread_id_keeps_unknown", func(t *testing.T) {
+		s, p, auths, now := durableBindingFixture(t)
+		minimalComplete(t, s, "gpt-5", minimalOptions("root", minimalPlain), auths, "a")
+		addExpiringCredit(p, now)
+		minimalComplete(t, s, "gpt-5.2", subagent("child", minimalPlain), auths, "b")
+		// The root Session-Id names the root conversation, not this child.
+		got, err := minimalRestart(t, p, auths, now).Pick(context.Background(), "codex", "gpt-5.1", subagent("", "{"+minimalEncrypted+"}"), auths)
+		minimalReject(t, got, err, "account_policy_owner_unknown")
+	})
+	t.Run("subagent_with_thread_id_recovers_own_owner", func(t *testing.T) {
+		s, p, auths, now := durableBindingFixture(t)
+		minimalComplete(t, s, "gpt-5", minimalOptions("root", minimalPlain), auths, "a")
+		addExpiringCredit(p, now)
+		minimalComplete(t, s, "gpt-5.2", subagent("child", minimalPlain), auths, "b")
+		minimalPick(t, minimalRestart(t, p, auths, now), "codex", "gpt-5.1", subagent("child", "{"+minimalEncrypted+"}"), auths, "b")
+	})
+	t.Run("fork_with_unverifiable_parent_keeps_unknown", func(t *testing.T) {
+		s, p, auths, now := durableBindingFixture(t)
+		minimalComplete(t, s, "gpt-5", minimalOptions("child", minimalPlain), auths, "a")
+		addExpiringCredit(p, now)
+		parent := strings.Repeat("p", 253)
+		opts := minimalOptions("child", `{"metadata":{"forked_from_thread_id":"`+parent+`"},`+minimalEncrypted+`}`)
+		got, err := minimalRestart(t, p, auths, now).Pick(context.Background(), "codex", "gpt-5.1", opts, auths)
+		minimalReject(t, got, err, "account_policy_owner_unknown")
+	})
+}
+
 // These cases capture the production-base outcomes, including pre-existing routing behavior.
 func TestMinimalOwnerPreservesBaseDecisions(t *testing.T) {
 	t.Run("plain_model_switch_and_nonfork_parent_miss", func(t *testing.T) {

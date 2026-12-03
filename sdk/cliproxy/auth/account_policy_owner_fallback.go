@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/tidwall/gjson"
 )
 
 func recoverableCodexSession(id string) bool {
@@ -19,10 +20,41 @@ func recoverableCodexSession(id string) bool {
 		(hashAt < 0 || len(value)-hashAt-1 != 2*sha256.Size)
 }
 
-func codexSessionHeaderMatches(headers http.Header, id string) bool {
+// codexSubagentRequest reports Codex subagent signals. Without a Thread-Id such
+// a request falls back to the root Session-Id, which names the root, not the child.
+func codexSubagentRequest(headers http.Header) bool {
+	var meta string
 	for name, values := range headers {
+		if len(values) == 0 {
+			continue
+		}
+		value := strings.TrimSpace(values[0])
 		switch strings.ToLower(name) {
+		case "x-openai-subagent":
+			if value != "" && !strings.EqualFold(value, "false") && value != "0" {
+				return true
+			}
+		case "x-codex-parent-thread-id":
+			if value != "" {
+				return true
+			}
+		case "x-codex-turn-metadata":
+			meta = value
+		}
+	}
+	return meta != "" && (gjson.Get(meta, "subagent_kind").String() == "thread_spawn" || gjson.Get(meta, "parent_thread_id").String() != "")
+}
+
+// codexSessionHeaderMatches requires the id to come from a Codex header. A
+// subagent's own id must come from Thread-Id.
+func codexSessionHeaderMatches(headers http.Header, id string) bool {
+	subagent := codexSubagentRequest(headers)
+	for name, values := range headers {
+		switch lower := strings.ToLower(name); lower {
 		case "session-id", "session_id", "thread-id", "thread_id":
+			if subagent && strings.HasPrefix(lower, "session") {
+				continue
+			}
 			for _, value := range values {
 				if "codex:"+session.NormalizeExplicitID(value) == id {
 					return true
@@ -51,8 +83,11 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(provider, model string
 	if !recoverableCodexSession(primary) || !codexSessionHeaderMatches(opts.Headers, primary) {
 		return nil, nil
 	}
-	if fork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); !fork || !recoverableCodexSession(parent) {
+	if fork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); !fork {
 		parent = ""
+	} else if parent != "" && !recoverableCodexSession(parent) {
+		// An unverifiable parent could disagree with the child; keep base's refusal.
+		return nil, nil
 	}
 	store := s.durableStore()
 	if store == nil {
