@@ -375,6 +375,16 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 				return a, nil
 			}
 		}
+		if pinned == "" {
+			recovered, err := s.recoverOtherModelOwner(provider, model, opts, eligible)
+			if err != nil {
+				return nil, err
+			}
+			if recovered != nil {
+				s.decision(recovered, provider, model, "conversation_owner_other_model", evaluations[recovered.ID], false)
+				return recovered, nil
+			}
+		}
 		return nil, &Error{Code: "account_policy_owner_unknown", Message: "account-specific continuation requires an established binding or explicit account owner; if the original owner cannot be recovered, start a new conversation with a plain-text handoff", HTTPStatus: 409}
 	}
 	if preferred := s.preferredAccount(provider); preferred != "" {

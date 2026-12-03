@@ -1320,7 +1320,9 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		return nil, nil
 	}
 	bind(auth.ID, true)
-	if isFork && fallbackID != "" {
+	if opts.Metadata["account_policy_binding_lookup"] == "session_hit" {
+		entry.WithField("binding_lookup", "session_hit").Info("session-affinity: recovered conversation owner")
+	} else if isFork && fallbackID != "" {
 		entry.Infof("session-affinity: fork bound to new auth | session=%s parent=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), auth.ID, provider, model)
 	} else {
 		entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)

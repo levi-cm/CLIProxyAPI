@@ -113,7 +113,7 @@ func logPolicyRejection(ctx context.Context, model string, opts cliproxyexecutor
 	session, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
 	lookup, _ := opts.Metadata["account_policy_binding_lookup"].(string)
 	switch lookup {
-	case "hit", "miss", "error", "unavailable":
+	case "hit", "miss", "error", "unavailable", "session_hit", "session_conflict":
 	default:
 		lookup = "not_attempted"
 	}

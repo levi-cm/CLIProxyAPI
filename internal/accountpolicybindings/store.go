@@ -168,6 +168,44 @@ func (s *Store) Lookup(key Key) (Owner, bool, error) {
 	return item.Owner, found, err
 }
 
+// LookupSessionOwner returns the unanimous owner across models for the primary
+// and optional parent within one caller and provider. It reads one snapshot.
+func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Owner, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if caller == "" || provider == "" || primary == "" {
+		return Owner{}, ErrUnavailable
+	}
+	root, err := s.open(false)
+	if err != nil {
+		return Owner{}, err
+	}
+	if root != nil {
+		defer func() { _ = root.Close() }()
+	}
+	items, err := load(root)
+	if err != nil {
+		return Owner{}, err
+	}
+	callerHash, primaryHash := hash(caller), hash(primary)
+	var parentHash string
+	if parent != "" {
+		parentHash = hash(parent)
+	}
+	var owner Owner
+	for _, item := range items {
+		key := item.Key
+		if key.CallerHash != callerHash || key.Provider != provider || key.SessionHash != primaryHash && key.SessionHash != parentHash {
+			continue
+		}
+		if owner != (Owner{}) && owner != item.Owner {
+			return Owner{}, ErrConflict
+		}
+		owner = item.Owner
+	}
+	return owner, nil
+}
+
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
 // newer owner. Never evict established ownership just to admit a new session.
 func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
