@@ -135,7 +135,7 @@ func TestDeadlineCreditOwnerPaths(t *testing.T) {
 				stateful, hold bool
 			}{
 				{"stateful", "", true, false},
-				{"replayable", "b", false, false},
+				{"replayable", "", false, false},
 				{"no_alternative", "a", true, true},
 			} {
 				if path == "execution_session" && !tc.stateful || path == "other_model" && !tc.stateful {
@@ -210,18 +210,8 @@ func TestDeadlineCreditOwnerPaths(t *testing.T) {
 						t.Fatalf("owner=%v error=%v, want %s", got, err, tc.want)
 					}
 					last := p.decisions[len(p.decisions)-1]
-					if tc.want == "" && last.Reason != "account_policy_owner_on_credits" ||
-						tc.want == "b" && last.Reason != "credit_avoidance_migration_from_a" {
+					if tc.want == "" && last.Reason != "account_policy_owner_on_credits" {
 						t.Fatalf("decision = %+v", last)
-					}
-					if path == "durable" && tc.want == "b" {
-						// A failed attempt must leave the saved owner usable for a retry.
-						s.OnResult(Result{AuthID: "b", Provider: "codex", Model: model, Options: opts})
-						opts = minimalOptions("parent", minimalPlain)
-						minimalPick(t, s, provider, model, opts, auths, "b")
-						s.OnResult(Result{AuthID: "b", Provider: "codex", Model: model, Success: true, Options: opts})
-						minimalPick(t, minimalRestart(t, p, auths, now), provider, model,
-							minimalOptions("parent", "{"+minimalEncrypted+"}"), auths, "b")
 					}
 				})
 			}
@@ -283,7 +273,7 @@ func TestManagerPinnedCodexCreditOwner(t *testing.T) {
 		}{
 			{"websocket", "", "account_policy_owner_on_credits"},
 			{"websocket_floor", "", "account_policy_owner_credit_floor"},
-			{"replayable", "b", ""},
+			{"replayable", "", "account_policy_owner_on_credits"},
 			{"no_alternative", "a", ""},
 			{"claude_owner", "a", ""},
 		} {

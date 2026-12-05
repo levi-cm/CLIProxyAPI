@@ -12,122 +12,72 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-func TestCreditMigrationCommitsOnlyOnSuccess(t *testing.T) {
-	for _, path := range []string{"live", "lcp", "fork", "namespace"} {
-		for _, action := range []string{"fail", "success", "conflict"} {
-			t.Run(path+"/"+action, func(t *testing.T) {
-				s, p, auths, now := durableBindingFixture(t)
-				ctx := context.Background()
-				const model = "gpt-5"
-				provider := "codex"
-				options := func(thread string, stateful bool) cliproxyexecutor.Options {
-					body := minimalPlain
-					if stateful {
-						body = "{" + minimalEncrypted + "}"
-					}
-					if path == "fork" && thread == "child" {
-						body = `{"metadata":{"forked_from_thread_id":"parent"},` + body[1:]
-					}
-					if path == "lcp" {
-						opts := cliproxyexecutor.Options{
-							SourceFormat:    sdktranslator.FormatOpenAI,
-							OriginalRequest: []byte(`{"messages":[{"role":"system","content":"fixed"},{"role":"user","content":"first"}]}`),
-							Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller"},
-						}
-						if stateful {
-							opts.Metadata["previous_response_id"] = "bound-state"
-						}
-						return opts
-					}
-					return minimalOptions(thread, body)
+func TestCreditRefusalPreservesConversationOwnership(t *testing.T) {
+	for _, path := range []string{"live", "durable_restart", "lcp", "fork"} {
+		t.Run(path, func(t *testing.T) {
+			s, p, auths, now := durableBindingFixture(t)
+			ctx := context.Background()
+			const model = "gpt-5"
+			lcpOptions := func(body string) cliproxyexecutor.Options {
+				return cliproxyexecutor.Options{
+					SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: []byte(body),
+					Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "caller"},
 				}
-				if path == "live" || path == "lcp" {
-					p.settings.StateDir = ""
-				}
-				minimalComplete(t, s, model, options("parent", false), auths, "a")
-				thread := "parent"
-				switch path {
-				case "fork":
-					thread = "child"
-				case "namespace":
-					provider = "mixed"
-					minimalPick(t, s, provider, model, options(thread, true), auths, "a")
-				}
-				enableCreditSpending(p)
-				s.SetIdleCheck(func(string) bool { return false })
-				exhaustCreditAccount(p, now, 16000)
+			}
+			const transcript = `{"messages":[{"role":"system","content":"fixed"},{"role":"user","content":"first conversation"}]}`
+			if path == "live" || path == "lcp" {
+				p.settings.StateDir = ""
+			}
+			initial := minimalOptions("parent", minimalPlain)
+			if path == "lcp" {
+				initial = lcpOptions(transcript)
+			}
+			minimalComplete(t, s, model, initial, auths, "a")
+			if path == "durable_restart" || path == "fork" {
+				s = minimalRestart(t, p, auths, now)
+			}
+			enableCreditSpending(p)
+			exhaustCreditAccount(p, now, 16000)
 
-				opts := options(thread, false)
-				minimalPick(t, s, provider, model, opts, auths, "b")
-				if action == "fail" && path != "namespace" {
-					got, err := s.Pick(ctx, provider, model, options(thread, true), auths)
-					minimalReject(t, got, err, ownerOnCreditsCode)
-				}
-				if action == "conflict" {
-					// A second request completes a migration to C while B is in flight.
-					c := auths[1].Clone()
-					c.ID, c.Metadata = "c", map[string]any{"account_id": "account-c", "workspace_id": "account-c"}
-					p.snapshots["c"] = p.snapshots["b"]
-					cs := p.snapshots["c"]
-					cs.Identity = accountpolicy.Identity{CredentialID: "c", Provider: "codex", AccountID: "account-c", WorkspaceID: "account-c"}
-					p.snapshots["c"] = cs
-					auths = append(auths, c)
-					setBindingResolver(s, auths)
-					p.settings.Accounts["b"] = accountpolicy.AccountControl{Hold: true}
-					second := options(thread, false)
-					minimalPick(t, s, provider, model, second, auths, "c")
-					s.OnResult(Result{AuthID: "c", Provider: "codex", Model: model, Success: true, Options: second})
-					delete(p.settings.Accounts, "b")
-				}
-				s.OnResult(Result{AuthID: "b", Provider: "codex", Model: model, Success: action != "fail", Options: opts})
-				if path == "namespace" {
-					provider = "codex"
-				}
-				if action == "fail" {
-					p.settings.Accounts["b"] = accountpolicy.AccountControl{Hold: true}
-					minimalPick(t, s, provider, model, options(thread, true), auths, "a")
-				} else {
-					want := "b"
-					if action == "conflict" {
-						want = "c"
-					}
-					minimalPick(t, s, provider, model, options(thread, true), auths, want)
-				}
-				if path == "fork" {
-					p.settings.Accounts["b"] = accountpolicy.AccountControl{Hold: true}
-					p.settings.Accounts["c"] = accountpolicy.AccountControl{Hold: true}
-					minimalPick(t, s, provider, model, options("parent", true), auths, "a")
-				}
-			})
-		}
-	}
-}
+			opts := minimalOptions("parent", minimalPlain)
+			if path == "lcp" {
+				opts = lcpOptions(transcript)
+			}
+			if path == "fork" {
+				opts = minimalOptions("child", `{"metadata":{"forked_from_thread_id":"parent"},"input":"continue"}`)
+			}
+			got, err := s.Pick(ctx, "codex", model, opts, auths)
+			minimalReject(t, got, err, ownerOnCreditsCode)
 
-func TestCreditForkCannotCommitAfterDurableParentMoves(t *testing.T) {
-	s, p, auths, now := durableBindingFixture(t)
-	const model = "gpt-5"
-	parent := minimalOptions("parent", minimalPlain)
-	minimalComplete(t, s, model, parent, auths, "a")
-	enableCreditSpending(p)
-	exhaustCreditAccount(p, now, 16000)
-	child := minimalOptions("child", `{"metadata":{"forked_from_thread_id":"parent"},"input":"hello"}`)
-	minimalPick(t, s, "mixed", model, child, auths, "b")
-
-	// Another completed writer moved the parent before the child finished.
-	store := s.durableStore()
-	a, _ := durableOwner(auths[0])
-	b, _ := durableOwner(auths[1])
-	parentKey := accountpolicybindings.NewKey(policyClientScope(parent), "codex", "codex:parent", model)
-	if err := store.Put(parentKey, b, &a); err != nil {
-		t.Fatal(err)
-	}
-	s.OnResult(Result{AuthID: "b", Provider: "codex", Model: model, Success: true, Options: child})
-	childKey := accountpolicybindings.NewKey(policyClientScope(child), "codex", "codex:child", model)
-	if _, exists, err := store.Lookup(childKey); exists || err != nil {
-		t.Fatalf("child persisted across an intervening parent change: exists=%v err=%v", exists, err)
-	}
-	if owner, exists := s.affinity.cache.Get(policyBindingKey("mixed", model, child)); exists {
-		t.Fatalf("child cache was prematurely established on %q", owner)
+			switch path {
+			case "live":
+				key := policyBindingKey("codex", model, initial)
+				if owner, found := s.affinity.cache.Get(key); !found || owner != "a" || s.bindings[key].authID != "a" {
+					t.Fatalf("live binding changed after refusal: %q, found=%v", owner, found)
+				}
+			case "durable_restart", "fork":
+				if s.affinity.cache.Len() != 0 || len(s.bindings) != 0 {
+					t.Fatal("refusal populated a live binding")
+				}
+				store := s.durableStore()
+				key := accountpolicybindings.NewKey(policyClientScope(initial), "codex", "codex:parent", model)
+				if owner, found, errLookup := store.Lookup(key); errLookup != nil || !found || owner.CredentialID != "a" {
+					t.Fatalf("durable parent=%+v found=%v error=%v, want a", owner, found, errLookup)
+				}
+				child := accountpolicybindings.NewKey(policyClientScope(opts), "codex", "codex:child", model)
+				if _, found, errLookup := store.Lookup(child); errLookup != nil || found {
+					t.Fatalf("refusal persisted a child: found=%v error=%v", found, errLookup)
+				}
+			case "lcp":
+				namespace := lcpAffinityNamespace("codex", model, opts.Metadata)
+				fingerprints, minPrefix := lcpFingerprintsFromMetadata(opts.Metadata)
+				if match, found := s.affinity.matcher.MatchFingerprints(namespace, fingerprints, minPrefix); !found || match.AuthID != "a" {
+					t.Fatalf("LCP owner=%q found=%v, want a", match.AuthID, found)
+				}
+				fresh := lcpOptions(`{"messages":[{"role":"system","content":"fixed"},{"role":"user","content":"separate conversation"}]}`)
+				minimalPick(t, s, "codex", model, fresh, auths, "b")
+			}
+		})
 	}
 }
 
