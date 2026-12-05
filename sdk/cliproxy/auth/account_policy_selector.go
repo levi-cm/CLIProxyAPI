@@ -527,8 +527,13 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 			return nil, err
 		}
 	}
-	if err := s.rejectOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); err != nil {
+	target, err := s.ownerCreditTarget(ctx, provider, model, opts, bound, eligible, evaluations)
+	if err != nil {
 		return nil, err
+	}
+	if target != nil {
+		s.decision(target, provider, model, "credit_migration_from_"+bound.ID, evaluations[target.ID], false)
+		return target, nil
 	}
 	splitID, _ := s.routingSplit(provider)
 	pressureID, _ := s.routingPressure(provider)

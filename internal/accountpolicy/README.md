@@ -94,7 +94,10 @@ comparisons with other providers. Eligible Codex allowance takes priority
 within the Codex pool.
 
 When another eligible Codex account has fresh allowance for the request model,
-requests for a conversation whose owner is spending credits receive HTTP 409
+a conversation whose owner is spending credits does not continue there.
+Self-contained work moves to that account under the same conditions as a
+`deadline_at_boundary` migration: no account-bound state, no parent, fork or
+pin, and an idle owner. Every other request receives HTTP 409
 `account_policy_owner_on_credits`. Start a new conversation with a plain-text
 handoff to use the other account. Without fresh allowance elsewhere, an
 eligible owner can continue spending down to its protected floor. An

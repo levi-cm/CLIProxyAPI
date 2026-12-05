@@ -177,28 +177,48 @@ func (s *EarliestDeadlineSelector) ownerCreditState(id string, auth *Auth, model
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) error {
+	_, err := s.ownerCreditTarget(ctx, provider, model, opts, owner, eligible, evaluations)
+	return err
+}
+
+// ownerCreditTarget returns the allowance account that replaces an owner on
+// credits for self-contained work, or the refusal for account-bound work.
+func (s *EarliestDeadlineSelector) ownerCreditTarget(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) (*Auth, error) {
 	ownerEvaluation := evaluations[owner.ID]
 	if owner.Provider != "codex" || !ownerEvaluation.Credits {
-		return nil
+		return nil, nil
 	}
+	pinned := pinnedAuthIDFromMetadata(opts.Metadata)
 	// The manager validates transport and model eligibility before passing
 	// alternatives to an explicitly pinned selection.
-	if ctx != nil && pinnedAuthIDFromMetadata(opts.Metadata) == owner.ID {
+	if ctx != nil && pinned == owner.ID {
 		if alternatives, _ := ctx.Value(pinnedCodexAlternativesKey{}).([]*Auth); len(alternatives) != 0 {
 			eligible, evaluations, _ = s.evaluate(provider, model, alternatives)
 		}
 	}
+	var target *Auth
 	for _, candidate := range eligible {
 		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !authWebsocketsEnabled(candidate)) {
 			continue
 		}
-		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) {
-			s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
-			return &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
-				Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
+		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) && (target == nil || earlierPolicyAuth(candidate, target, evaluations)) {
+			target = candidate
 		}
 	}
-	return nil
+	if target == nil {
+		return nil, nil
+	}
+	// Same conditions as the deadline-boundary migration in PickBound.
+	parent, _ := opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string)
+	s.mu.Lock()
+	idle := s.idle
+	s.mu.Unlock()
+	if pinned == "" && parent == "" && s.policy.Settings().Affinity == "deadline_at_boundary" && policyCreditRequestReplayable(ctx, opts) && idle != nil && idle(owner.ID) {
+		return target, nil
+	}
+	s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
+	return nil, &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
+		Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCreditFloor(ctx context.Context, model string, opts cliproxyexecutor.Options, id string, auth *Auth) error {

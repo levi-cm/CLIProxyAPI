@@ -36,6 +36,8 @@ func TestCreditRefusalPreservesConversationOwnership(t *testing.T) {
 			if path == "durable_restart" || path == "fork" {
 				s = minimalRestart(t, p, auths, now)
 			}
+			// A busy owner keeps even self-contained work from moving.
+			s.SetIdleCheck(func(string) bool { return false })
 			enableCreditSpending(p)
 			exhaustCreditAccount(p, now, 16000)
 
