@@ -129,14 +129,51 @@ func (s *EarliestDeadlineSelector) codexCreditPolicyEnabled() bool {
 	return settings.Enabled && settings.CreditSpending.Enabled
 }
 
-// Codex forwards opaque turn state that belongs to the upstream account.
+// Codex forwards opaque turn state that belongs to the upstream account, and a
+// fork inherits its parent's upstream thread even when its input is plain.
 func policyCreditRequestReplayable(ctx context.Context, opts cliproxyexecutor.Options) bool {
 	for name, values := range opts.Headers {
 		if strings.EqualFold(name, "X-Codex-Turn-State") && len(values) != 0 && values[0] != "" {
 			return false
 		}
 	}
+	if fork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); fork {
+		return false
+	}
+	if info, ok := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata); ok && info.IsFork {
+		return false
+	}
 	return policyRequestReplayable(ctx, opts)
+}
+
+// ownerCreditState resolves the owner's quota model like evaluate and returns
+// its credit routing state, or "" when credit policy does not apply to it.
+func (s *EarliestDeadlineSelector) ownerCreditState(id string, auth *Auth, model string) string {
+	if s.policy == nil || id == "" {
+		return ""
+	}
+	settings := s.policy.Settings()
+	if !settings.Enabled || !settings.CreditSpending.Enabled {
+		return ""
+	}
+	snapshot, ok := s.policy.Snapshot(id)
+	if !ok || snapshot.Identity.CredentialID != id || snapshot.Identity.Provider != "codex" {
+		return ""
+	}
+	s.mu.Lock()
+	resolveModel, resolveAuth := s.modelResolver, s.bindingAuth
+	s.mu.Unlock()
+	quotaModel := canonicalModelKey(model)
+	if resolveModel != nil {
+		if auth == nil && resolveAuth != nil {
+			auth, _ = resolveAuth(id)
+		}
+		if auth == nil || auth.Provider != "codex" {
+			return ""
+		}
+		quotaModel = resolveModel(auth, model)
+	}
+	return accountpolicy.CreditState(snapshot, quotaModel, settings, s.now()).State
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) error {
@@ -165,32 +202,10 @@ func (s *EarliestDeadlineSelector) rejectOwnerCredits(ctx context.Context, provi
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCreditFloor(ctx context.Context, model string, opts cliproxyexecutor.Options, id string, auth *Auth) error {
-	settings := s.policy.Settings()
-	if !settings.Enabled || !settings.CreditSpending.Enabled || id == "" || policyCreditRequestReplayable(ctx, opts) {
+	if s.ownerCreditState(id, auth, model) != accountpolicy.CreditStateFloorReached || policyCreditRequestReplayable(ctx, opts) {
 		return nil
 	}
-	snapshot, ok := s.policy.Snapshot(id)
-	if !ok || snapshot.Identity.CredentialID != id || snapshot.Identity.Provider != "codex" {
-		return nil
-	}
-	s.mu.Lock()
-	resolveModel, resolveAuth := s.modelResolver, s.bindingAuth
-	s.mu.Unlock()
-	quotaModel := canonicalModelKey(model)
-	if resolveModel != nil {
-		if auth == nil && resolveAuth != nil {
-			auth, _ = resolveAuth(id)
-		}
-		if auth == nil || auth.Provider != "codex" {
-			return nil
-		}
-		quotaModel = resolveModel(auth, model)
-	}
-	now := s.now()
-	if accountpolicy.CreditState(snapshot, quotaModel, settings, now).State != accountpolicy.CreditStateFloorReached {
-		return nil
-	}
-	s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: "codex", Model: model, Reason: ownerCreditFloorCode, At: now})
+	s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: "codex", Model: model, Reason: ownerCreditFloorCode, At: s.now()})
 	return &Error{Code: ownerCreditFloorCode, HTTPStatus: http.StatusConflict,
 		Message: "This conversation's Codex account has used up its weekly allowance and reached its protected credit floor. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on another account."}
 }
@@ -273,6 +288,10 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) error {
 	policy, ok := m.Selector().(*EarliestDeadlineSelector)
 	if !ok || !policy.codexCreditPolicyEnabled() {
+		return nil
+	}
+	// Only an owner spending credits or at its floor needs the fleet scan.
+	if state := policy.ownerCreditState(owner.ID, owner, model); state != accountpolicy.CreditStateCredits && state != accountpolicy.CreditStateFloorReached {
 		return nil
 	}
 	m.mu.RLock()

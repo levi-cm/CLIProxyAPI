@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -1872,6 +1873,14 @@ func (m *Manager) pinnedCodexCreditContext(ctx context.Context, selector Selecto
 		m.mu.RUnlock()
 		return ctx
 	}
+	owner = owner.Clone()
+	m.mu.RUnlock()
+	// Policy state is read outside the manager lock; only an owner spending
+	// credits needs the alternatives scan.
+	if policy.ownerCreditState(ownerID, owner, model) != accountpolicy.CreditStateCredits {
+		return ctx
+	}
+	m.mu.RLock()
 	alternatives := m.codexCreditAlternativesLocked(ctx, model, ownerID, opts, tried, now)
 	m.mu.RUnlock()
 	if len(alternatives) == 0 {

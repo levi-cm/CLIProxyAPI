@@ -101,10 +101,17 @@ eligible owner can continue spending down to its protected floor. An
 account-bound continuation whose owner has reached that floor receives HTTP 409
 `account_policy_owner_credit_floor`.
 
-A plain-input or turn-state-only request on a model the session has never used
-follows cold ranking and can select an account with allowance. Other-model
-owner recovery requires account-specific continuation state recognized by the
-selector.
+Known limitations of credit avoidance:
+- A plain-input or turn-state-only request whose owner cannot be resolved
+  follows cold ranking and can select an account with allowance. This covers a
+  model the session has never used, and a request with no session or thread id
+  whose input misses the prompt-prefix match. Other-model owner recovery
+  requires account-specific continuation state recognized by the selector.
+  Codex CLI always sends `Session-Id`/`Thread-Id`, so its conversations resolve.
+- A native duplex follow-up frame on a socket opened without the
+  required-upstream-WebSocket flag counts an HTTP-only allowance account as an
+  alternative. This only matters when Codex accounts differ in WebSocket
+  support.
 
 Under `auto_all_saved`, saved non-expiring resets are deferred while the account
 is serving on credits and resume their previous timing once the floor is
