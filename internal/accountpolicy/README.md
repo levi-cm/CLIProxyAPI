@@ -87,8 +87,8 @@ The floor is never spent automatically. A per-account
 floor to zero; the margin still applies. `credit-value-usd` and `usd-to-eur` only
 drive estimated value displays. Burn rates come from the last two hours of
 in-memory balance observations and reset on restart. Nothing here purchases,
-reloads or redeems anything. A zero floor selects the default. Use the manual
-unlock for temporary access to the reserve. The `allowance-guard-hours`
+reloads or redeems anything. Zero numeric values select the defaults, so a zero
+floor or guard cannot be configured; use the manual unlock instead. The `allowance-guard-hours`
 setting (`allowance_guard_hours` in the API) sets the credit deadline for
 comparisons with other providers. Eligible Codex allowance takes priority
 within the Codex pool.
