@@ -188,15 +188,15 @@ func TestCreditStatusAmounts(t *testing.T) {
 	}
 }
 
-func TestEvaluateCreditEligibilityIgnoresLegacyAllowanceGuard(t *testing.T) {
+func TestEvaluateCreditDeadlinePreservesConfiguredGuard(t *testing.T) {
 	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
 	for _, guard := range []float64{0, 12, 168} {
 		settings := creditTestSettings()
 		settings.CreditSpending.AllowanceGuardHours = guard
 		credit := Evaluate(exhaustedCreditSnapshot(now, 16000), "", settings, now)
-		baseline := Evaluate(exhaustedCreditSnapshot(now, 16000), "", creditTestSettings(), now)
-		if !credit.Eligible || !credit.Known || !credit.Credits || credit.Reason != "credit_balance" || credit != baseline {
-			t.Errorf("guard %g changed credit evaluation: %+v, want %+v", guard, credit, baseline)
+		want := now.Add(time.Duration(settings.CreditSpending.Effective().AllowanceGuardHours * float64(time.Hour)))
+		if !credit.Eligible || !credit.Known || !credit.Credits || credit.Reason != "credit_balance" || !credit.Deadline.Equal(want) {
+			t.Errorf("guard %g yielded %+v, want credit deadline %s", guard, credit, want)
 		}
 	}
 }

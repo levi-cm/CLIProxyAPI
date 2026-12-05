@@ -38,8 +38,8 @@ func TestDeadlineSelectorPrefersFreshCodexAllowance(t *testing.T) {
 		{"quota_blocked", "a"},
 		{"held", "a"},
 		{"cooling_down", "a"},
-		{"stale", "a"},
-		{"unknown", "a"},
+		{"stale", "b"},
+		{"unknown", "b"},
 		{"claude_allowance", "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
