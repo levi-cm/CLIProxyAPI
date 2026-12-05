@@ -132,6 +132,10 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
+	case http.StatusConflict:
+		if refusal := coreauth.CodexCreditOwnerConflict(err); refusal != nil {
+			code, errText = refusal.Code, refusal.Message
+		}
 	case http.StatusNotFound:
 		errType = "invalid_request_error"
 		code = "model_not_found"

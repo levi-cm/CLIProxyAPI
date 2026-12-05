@@ -1190,6 +1190,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		fallbackKey = cacheNamespace + "::" + fallbackID + "::" + modelKey
 	}
 	bind := func(authID string, recordSelection bool) {
+		// A credit migration of a saved owner takes effect after a successful
+		// result persists it. Failed attempts must preserve the previous owner.
+		if pending, _ := opts.Metadata[deferCreditRebindKey].(bool); pending {
+			return
+		}
 		keys := []string{cacheKey}
 		if fallbackKey != "" && !isSubagent && !isFork {
 			keys = append(keys, fallbackKey)
@@ -1276,11 +1281,16 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			for _, auth := range available {
 				if auth.ID == cachedAuthID {
 					if !isSubagent || s.subagentAffinity {
-						// Child sessions inherit the parent binding without deadline migration.
+						// Let policy validate the inherited owner before binding the child.
+						parentProvider := auth.Provider
 						var errParent error
 						auth, errParent = s.pickParent(ctx, provider, model, opts, fallbackID, auth, available)
 						if errParent != nil || auth == nil {
 							return auth, errParent
+						}
+						if parentProvider == "codex" && auth.ID != cachedAuthID {
+							// A child migration must leave the parent on its owner.
+							fallbackKey = ""
 						}
 						bind(auth.ID, true)
 						if isFork {
@@ -1409,7 +1419,7 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 				return selected, true, errBound
 			}
 			if selected.ID != boundID {
-				// Only a policy-approved completed boundary may replace this owner.
+				// Only the policy may authorize replacing this owner.
 				s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, selected.ID)
 			}
 			return selected, true, nil

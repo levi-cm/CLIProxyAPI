@@ -14,10 +14,11 @@ const durableBindingSelectionKey = "account_policy_durable_selection"
 const durableBindingExpectedKey = "account_policy_durable_expected"
 
 type durableSelection struct {
-	key      accountpolicybindings.Key
-	owner    accountpolicybindings.Owner
-	expected *accountpolicybindings.Owner
-	epoch    uint64
+	key              accountpolicybindings.Key
+	owner            accountpolicybindings.Owner
+	expected         *accountpolicybindings.Owner
+	epoch            uint64
+	deferredCacheKey string
 }
 
 // SetBindingAuthResolver supplies a fresh registered credential at completion.
@@ -126,6 +127,9 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 				s.affinity.cache.CompareAndDelete(cacheKey, owner.CredentialID)
 				return nil // Preserve existing migration of self-contained work only.
 			}
+			if errFloor := s.rejectOwnerCreditFloor(ctx, model, opts, owner.CredentialID, auth); errFloor != nil {
+				return errFloor
+			}
 			if errTransport := s.ownerTransportCooldown(auth, model); errTransport != nil {
 				return errTransport
 			}
@@ -158,7 +162,11 @@ func (s *EarliestDeadlineSelector) captureDurableBinding(provider, model string,
 		return
 	}
 	expected, _ := opts.Metadata[durableBindingExpectedKey].(*accountpolicybindings.Owner)
-	opts.Metadata[durableBindingSelectionKey] = durableSelection{key: accountpolicybindings.NewKey(policyClientScope(opts), a.Provider, session.BoundSessionIdentity(primary), canonicalModelKey(model)), owner: owner, expected: expected, epoch: a.RegistrationEpoch}
+	selection := durableSelection{key: accountpolicybindings.NewKey(policyClientScope(opts), a.Provider, session.BoundSessionIdentity(primary), canonicalModelKey(model)), owner: owner, expected: expected, epoch: a.RegistrationEpoch}
+	if pending, _ := opts.Metadata[deferCreditRebindKey].(bool); pending {
+		selection.deferredCacheKey = policyBindingKey(provider, model, opts)
+	}
+	opts.Metadata[durableBindingSelectionKey] = selection
 }
 
 func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) {
@@ -186,5 +194,9 @@ func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) {
 	}
 	if err := store.Put(selection.key, selection.owner, selection.expected); err != nil {
 		log.WithField("component", "account-policy-bindings").Error("conversation owner was not persisted; resume after restart may require recovery")
+		return
+	}
+	if selection.deferredCacheKey != "" && selection.expected != nil {
+		s.affinity.cache.CompareAndDelete(selection.deferredCacheKey, selection.expected.CredentialID)
 	}
 }

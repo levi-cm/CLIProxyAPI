@@ -1824,6 +1824,65 @@ func (m *Manager) routeAwareSelectionRequired(auth *Auth, routeModel string) boo
 	return m.selectionModelKeyForAuth(auth, routeModel) != canonicalModelKey(routeModel)
 }
 
+// The caller holds the manager read lock. Use the same model, credential, and
+// cooldown checks as ordinary selection before comparing account-policy evidence.
+func (m *Manager) codexCreditAlternativesLocked(ctx context.Context, model, ownerID string, opts cliproxyexecutor.Options, tried map[string]struct{}, now time.Time) []*Auth {
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	registryRef := registry.GetGlobalRegistry()
+	var candidates []*Auth
+	for _, candidate := range m.auths {
+		if candidate == nil || candidate.ID == ownerID || candidate.Disabled || candidate.Provider != "codex" || !eligibility.allows(candidate) {
+			continue
+		}
+		if _, used := tried[candidate.ID]; used {
+			continue
+		}
+		if strings.TrimSpace(model) != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	available, _ := m.availableAuthsForRouteModelAcrossPriorities(candidates, "codex", model, now)
+	return cloneAuthSlice(available)
+}
+
+// A pin still constrains normal selection. Collect other Codex candidates only
+// to let account policy evaluate whether the pinned owner should spend credits.
+func (m *Manager) pinnedCodexCreditContext(ctx context.Context, selector Selector, model, ownerID string, opts cliproxyexecutor.Options, tried map[string]struct{}, now time.Time) context.Context {
+	policy, ok := selector.(*EarliestDeadlineSelector)
+	if ownerID == "" || !ok || !policy.codexCreditPolicyEnabled() {
+		return ctx
+	}
+	m.mu.RLock()
+	owner := m.auths[ownerID]
+	if owner == nil || owner.Provider != "codex" {
+		m.mu.RUnlock()
+		return ctx
+	}
+	alternatives := m.codexCreditAlternativesLocked(ctx, model, ownerID, opts, tried, now)
+	m.mu.RUnlock()
+	if len(alternatives) == 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, pinnedCodexAlternativesKey{}, alternatives)
+}
+
+func unavailablePolicyCreditFloor(ctx context.Context, selector Selector, provider, model string, opts cliproxyexecutor.Options) error {
+	policy, ok := selector.(*EarliestDeadlineSelector)
+	if !ok || policy.policy == nil {
+		return nil
+	}
+	err := policy.unavailableOwnerCreditFloor(ctx, provider, model, opts)
+	logPolicyRejection(ctx, model, opts, err)
+	return err
+}
+
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	if m.HomeEnabled() {
 		auth, exec, _, err := m.pickNextViaHome(ctx, model, opts, tried)
@@ -1885,12 +1944,18 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if len(candidates) == 0 {
 		m.mu.RUnlock()
+		if errFloor := unavailablePolicyCreditFloor(ctx, selector, provider, model, opts); errFloor != nil {
+			return nil, nil, errFloor
+		}
 		return nil, nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	now := time.Now()
 	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, provider, model, now, schedulerAcross)
 	if errAvailable != nil {
 		m.mu.RUnlock()
+		if errFloor := unavailablePolicyCreditFloor(ctx, selector, provider, model, opts); errFloor != nil {
+			return nil, nil, errFloor
+		}
 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errAvailable)
 		return nil, nil, errAvailable
 	}
@@ -1903,7 +1968,8 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		return nil, nil, errPick
 	}
 	if !handled {
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		policyCtx := m.pinnedCodexCreditContext(ctx, selector, model, pinnedAuthID, opts, tried, now)
+		selectorCtx := selectorContextForAvailableAuths(policyCtx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
@@ -2297,12 +2363,18 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	if len(candidates) == 0 {
 		m.mu.RUnlock()
+		if errFloor := unavailablePolicyCreditFloor(ctx, selector, "mixed", model, opts); errFloor != nil {
+			return nil, nil, "", errFloor
+		}
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	now := time.Now()
 	available, selectorAuths, errAvailable := m.availableAuthsForSelector(selector, candidates, "mixed", model, now, schedulerAcross)
 	if errAvailable != nil {
 		m.mu.RUnlock()
+		if errFloor := unavailablePolicyCreditFloor(ctx, selector, "mixed", model, opts); errFloor != nil {
+			return nil, nil, "", errFloor
+		}
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
 		return nil, nil, "", errAvailable
 	}
@@ -2315,7 +2387,8 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		return nil, nil, "", errPick
 	}
 	if !handled {
-		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
+		policyCtx := m.pinnedCodexCreditContext(ctx, selector, model, pinnedAuthID, opts, tried, now)
+		selectorCtx := selectorContextForAvailableAuths(policyCtx, selector, model)
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {

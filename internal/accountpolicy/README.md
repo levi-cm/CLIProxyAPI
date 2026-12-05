@@ -77,30 +77,34 @@ there is no request option to spend credits earlier.
 
 When enabled, an account whose ordinary allowance is exhausted stays eligible
 while its balance is fresh (`max-balance-age-seconds`) and above
-`floor-credits + margin-credits`. Its routing deadline becomes
-`now + allowance-guard-hours`, so it ranks before allowance that renews later
-(credit-first) and after allowance that renews sooner and would otherwise be
-lost. Holds, forced accounts, authentication or identity failures, spend
-controls, model-specific limits and stale or unknown balances never use credits.
-
+`floor-credits + margin-credits`. Fresh, eligible Codex allowance takes priority
+regardless of its renewal time. Held and excluded accounts, authentication or
+identity failures, spend controls, model-specific limits, and stale or unknown
+balances cannot authorize credit spending.
 The floor is never spent automatically. A per-account
 `credit-reserve-unlocked-until` (at most 24 hours ahead) temporarily lowers the
 floor to zero; the margin still applies. `credit-value-usd` and `usd-to-eur` only
 drive estimated value displays. Burn rates come from the last two hours of
 in-memory balance observations and reset on restart. Nothing here purchases,
-reloads or redeems anything. Zero numeric values select the defaults, so a zero
-floor or guard cannot be configured; use the manual unlock instead.
+reloads or redeems anything. A zero floor selects the default. Use the manual
+unlock for temporary access to the reserve. The legacy `allowance-guard-hours`
+setting and `allowance_guard_hours` API field are still accepted and have no
+effect on routing.
 
-Every credit-serving account ranks at `now + allowance-guard-hours`. Credits are
-therefore spent before any allowance renewing later than that, however much of it
-remains; allowance renewing inside the window is used first. Under
-`auto_all_saved`, saved non-expiring resets are not redeemed early while the
-account is serving on credits; they keep their previous timing once the floor is
-reached. Expiring resets are unaffected.
+When another eligible Codex account has fresh allowance for the request model,
+a replayable continuation moves to the best such account immediately.
+Account-bound continuations receive HTTP 409 `account_policy_owner_on_credits`
+and can use a plain-text handoff in a new conversation. An account-bound
+continuation whose owner has reached its protected floor receives HTTP 409
+`account_policy_owner_credit_floor`. Without fresh allowance elsewhere, an
+eligible owner can continue spending down to its protected floor.
 
-The floor is a routing threshold, not a provider limit. Streams and account-bound
-continuations already on the account may finish after a later poll shows the
-floor reached; the margin absorbs this. If upstream answers a credit-served
+Under `auto_all_saved`, saved non-expiring resets are deferred while the account
+is serving on credits and resume their previous timing once the floor is
+reached. Expiring resets keep their existing timing.
+
+The floor controls new routing decisions. In-flight requests may finish after
+a later poll shows the floor reached, and the margin absorbs that spending. If upstream answers a credit-served
 request with `usage_limit_reached` (429), the existing credential cooldown applies
 until the provider's reset time and other accounts take over. A credit top-up
 does not clear that cooldown.

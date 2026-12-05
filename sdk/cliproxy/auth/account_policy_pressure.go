@@ -37,6 +37,32 @@ func lastKnownWeeklyDeadline(snapshot accountpolicy.Snapshot, model string, now 
 	return deadline
 }
 
+func hasCodexAllowance(a *Auth, e accountpolicy.Evaluation) bool {
+	return a.Provider == "codex" && e.Eligible && e.Known && !e.Credits
+}
+
+// Apply the Codex tiers before deadlines or spreading. Filtering only Codex
+// candidates preserves the deadline ordering for other providers.
+func policyRankingCandidates(eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) []*Auth {
+	hasAllowance, hasCredits := false, false
+	for _, a := range eligible {
+		e := evaluations[a.ID]
+		hasAllowance = hasAllowance || hasCodexAllowance(a, e)
+		hasCredits = hasCredits || e.Credits
+	}
+	if !hasCredits {
+		return eligible
+	}
+	allowCredits := !hasAllowance
+	ranked := make([]*Auth, 0, len(eligible))
+	for _, a := range eligible {
+		if a.Provider != "codex" || evaluations[a.ID].Credits == allowCredits {
+			ranked = append(ranked, a)
+		}
+	}
+	return ranked
+}
+
 func earlierPolicyAuth(a, b *Auth, evaluations map[string]accountpolicy.Evaluation) bool {
 	left, right := evaluations[a.ID].Deadline, evaluations[b.ID].Deadline
 	if left.IsZero() != right.IsZero() {

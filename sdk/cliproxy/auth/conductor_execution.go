@@ -1241,6 +1241,9 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			}
 		}
 		streamResult, errStream := runCapacityRecovery(execCtx, m, auth, capacityReq, execOpts, func(attemptCtx context.Context, selected *Auth) (*cliproxyexecutor.StreamResult, error) {
+			if !homeMode && provider == "codex" && cliproxyexecutor.WebsocketInputFromContext(attemptCtx) != nil {
+				attemptCtx = m.withCodexDuplexCreditPolicy(attemptCtx, routeModel, execOpts, selected)
+			}
 			return m.executeStreamWithModelPool(attemptCtx, executor, selected, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil)
 		})
 		if errStream != nil {

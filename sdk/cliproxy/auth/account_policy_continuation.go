@@ -6,10 +6,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -98,6 +102,178 @@ func continuationItemCategory(item map[string]any) string {
 		}
 	}
 	return ""
+}
+
+const (
+	ownerOnCreditsCode   = "account_policy_owner_on_credits"
+	ownerCreditFloorCode = "account_policy_owner_credit_floor"
+	deferCreditRebindKey = "account_policy_defer_credit_rebind"
+)
+
+type pinnedCodexAlternativesKey struct{}
+
+// CodexCreditOwnerConflict returns the structured, client-facing credit refusal.
+func CodexCreditOwnerConflict(err error) *Error {
+	var rejection *Error
+	if errors.As(err, &rejection) && rejection != nil && (rejection.Code == ownerOnCreditsCode || rejection.Code == ownerCreditFloorCode) {
+		return rejection
+	}
+	return nil
+}
+
+// Read settings outside the manager lock. Observation can call back into the
+// manager while holding the policy lock.
+func (s *EarliestDeadlineSelector) codexCreditPolicyEnabled() bool {
+	if s.policy == nil {
+		return false
+	}
+	settings := s.policy.Settings()
+	return settings.Enabled && settings.CreditSpending.Enabled
+}
+
+func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) (*Auth, error) {
+	if owner.Provider != "codex" || !evaluations[owner.ID].Credits {
+		return nil, nil
+	}
+	ownerEvaluation := evaluations[owner.ID]
+	// The manager validates transport and model eligibility before passing
+	// alternatives to an explicitly pinned selection.
+	if ctx != nil && pinnedAuthIDFromMetadata(opts.Metadata) == owner.ID {
+		if alternatives, _ := ctx.Value(pinnedCodexAlternativesKey{}).([]*Auth); len(alternatives) != 0 {
+			eligible, evaluations, _ = s.evaluate(provider, model, alternatives)
+		}
+	}
+	var best *Auth
+	for _, candidate := range eligible {
+		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) &&
+			(best == nil || earlierPolicyAuth(candidate, best, evaluations)) {
+			best = candidate
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	if !policyRequestReplayable(ctx, opts) {
+		s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
+		return nil, &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
+			Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
+	}
+	if expected, _ := opts.Metadata[durableBindingExpectedKey].(*accountpolicybindings.Owner); expected != nil && expected.CredentialID == owner.ID {
+		opts.Metadata[deferCreditRebindKey] = true
+	}
+	s.decision(best, provider, model, "credit_avoidance_migration_from_"+owner.ID, evaluations[best.ID], false)
+	return best, nil
+}
+
+func (s *EarliestDeadlineSelector) rejectOwnerCreditFloor(ctx context.Context, model string, opts cliproxyexecutor.Options, id string, auth *Auth) error {
+	settings := s.policy.Settings()
+	if !settings.Enabled || !settings.CreditSpending.Enabled || id == "" || policyRequestReplayable(ctx, opts) {
+		return nil
+	}
+	snapshot, ok := s.policy.Snapshot(id)
+	if !ok || snapshot.Identity.CredentialID != id || snapshot.Identity.Provider != "codex" {
+		return nil
+	}
+	s.mu.Lock()
+	resolveModel, resolveAuth := s.modelResolver, s.bindingAuth
+	s.mu.Unlock()
+	quotaModel := canonicalModelKey(model)
+	if resolveModel != nil {
+		if auth == nil && resolveAuth != nil {
+			auth, _ = resolveAuth(id)
+		}
+		if auth == nil || auth.Provider != "codex" {
+			return nil
+		}
+		quotaModel = resolveModel(auth, model)
+	}
+	now := s.now()
+	if accountpolicy.CreditState(snapshot, quotaModel, settings, now).State != accountpolicy.CreditStateFloorReached {
+		return nil
+	}
+	s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: "codex", Model: model, Reason: ownerCreditFloorCode, At: now})
+	return &Error{Code: ownerCreditFloorCode, HTTPStatus: http.StatusConflict,
+		Message: "This conversation's Codex account has used up its weekly allowance and reached its protected credit floor. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on another account."}
+}
+
+// Availability can fail before the affinity selector gets to examine the owner.
+func (s *EarliestDeadlineSelector) unavailableOwnerCreditFloor(ctx context.Context, provider, model string, opts cliproxyexecutor.Options) error {
+	if provider != "codex" && provider != "mixed" {
+		return nil
+	}
+	settings := s.policy.Settings()
+	if !settings.Enabled || !settings.CreditSpending.Enabled || policyRequestReplayable(ctx, opts) {
+		return nil
+	}
+	if pinned := pinnedAuthIDFromMetadata(opts.Metadata); pinned != "" {
+		return s.rejectOwnerCreditFloor(ctx, model, opts, pinned, nil)
+	}
+	if policyClientScope(opts) == "" {
+		return nil
+	}
+	if err := s.restoreDurableBindings(ctx, provider, model, opts, nil); err != nil {
+		if rejection := CodexCreditOwnerConflict(err); rejection != nil {
+			return rejection
+		}
+		return nil
+	}
+	primary, parent := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	for _, id := range []string{primary, parent} {
+		if id == "" {
+			continue
+		}
+		key := policyAffinityNamespace(provider, opts) + "::" + cliproxysession.BoundSessionIdentity(id) + "::" + canonicalModelKey(model)
+		if owner, ok := s.affinity.cache.Get(key); ok {
+			return s.rejectOwnerCreditFloor(ctx, model, opts, owner, nil)
+		}
+	}
+	return nil
+}
+
+// Native duplex follow-ups are written on the existing upstream connection.
+// Recheck the live owner before admitting each new frame on that connection.
+func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) context.Context {
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	return cliproxyexecutor.WithWebsocketTurnAuthorizer(ctx, func(frame []byte) ([]byte, error) {
+		reply, err := cliproxyexecutor.AuthorizeWebsocketTurn(ctx, frame)
+		if len(reply) != 0 || err != nil {
+			return reply, err
+		}
+		turn := opts
+		turn.OriginalRequest = frame
+		err = m.codexDuplexCreditConflict(ctx, model, turn, owner)
+		if refusal := CodexCreditOwnerConflict(err); refusal != nil {
+			logPolicyRejection(ctx, model, turn, refusal)
+			return json.Marshal(map[string]any{
+				"type": "error", "status": refusal.HTTPStatus,
+				"error": map[string]string{"type": "invalid_request_error", "code": refusal.Code, "message": refusal.Message},
+			})
+		}
+		return nil, err
+	})
+}
+
+func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) error {
+	policy, ok := m.Selector().(*EarliestDeadlineSelector)
+	if !ok || !policy.codexCreditPolicyEnabled() {
+		return nil
+	}
+	m.mu.RLock()
+	current := m.auths[owner.ID]
+	if m.selector != policy || current == nil || current.Provider != "codex" || current.RegistrationEpoch != owner.RegistrationEpoch {
+		m.mu.RUnlock()
+		return nil
+	}
+	available := m.codexCreditAlternativesLocked(ctx, model, owner.ID, opts, nil, policy.now())
+	available = append(available, current.Clone())
+	m.mu.RUnlock()
+
+	if err := policy.rejectOwnerCreditFloor(ctx, model, opts, owner.ID, owner); err != nil {
+		return err
+	}
+	eligible, evaluations, _ := policy.evaluate("mixed", model, available)
+	_, err := policy.avoidOwnerCredits(ctx, "mixed", model, opts, owner, eligible, evaluations)
+	return err
 }
 
 func policyDiagnosticHash(value string) string {
