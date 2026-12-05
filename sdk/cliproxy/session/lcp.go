@@ -922,36 +922,6 @@ func (m *MerklePrefixMatcher) BindFingerprintsWithContext(namespace string, fing
 	return m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, strings.TrimSpace(authID), m.now())
 }
 
-// RebindFingerprintsWithContext commits a completed migration only while the
-// request still matches the same owner and trajectory. An empty expected match
-// allows a new sequence only when no owner has appeared in the meantime.
-func (m *MerklePrefixMatcher) RebindFingerprintsWithContext(namespace string, fingerprints, tailFingerprints []string, envDigest string, minPrefixLength int, expected MerklePrefixMatch, authID string) bool {
-	if m == nil || namespace == "" || authID == "" {
-		return false
-	}
-	if len(tailFingerprints) == 0 {
-		tailFingerprints = extractTailFingerprints(fingerprints)
-	}
-	if envDigest == "" {
-		envDigest = fallbackEnvironmentDigest(fingerprints, minPrefixLength)
-	}
-	var ok bool
-	if fingerprints, minPrefixLength, ok = m.sanitizeFingerprints(fingerprints, minPrefixLength); !ok {
-		return false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.prepareLocked()
-	now := m.now()
-	current, found := m.matchLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, now)
-	if found != (expected.AuthID != "") || current.AuthID != expected.AuthID || current.SessionID != expected.SessionID ||
-		current.ParentSessionID != expected.ParentSessionID {
-		return false
-	}
-	m.bindLocked(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, authID, now)
-	return true
-}
-
 // Touch refreshes an existing sequence or binds it to authID when it is a new extension.
 func (m *MerklePrefixMatcher) Touch(namespace string, turns []CanonicalTurn, authID string) bool {
 	fingerprints, minPrefixLength, tailFingerprints, envDigest := m.PrepareExt(turns)

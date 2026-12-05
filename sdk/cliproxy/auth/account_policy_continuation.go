@@ -106,7 +106,6 @@ func continuationItemCategory(item map[string]any) string {
 const (
 	ownerOnCreditsCode   = "account_policy_owner_on_credits"
 	ownerCreditFloorCode = "account_policy_owner_credit_floor"
-	creditMigrationKey   = "account_policy_credit_migration"
 )
 
 type pinnedCodexAlternativesKey struct{}
@@ -140,11 +139,11 @@ func policyCreditRequestReplayable(ctx context.Context, opts cliproxyexecutor.Op
 	return policyRequestReplayable(ctx, opts)
 }
 
-func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) (*Auth, error) {
-	if owner.Provider != "codex" || !evaluations[owner.ID].Credits {
-		return nil, nil
-	}
+func (s *EarliestDeadlineSelector) rejectOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) error {
 	ownerEvaluation := evaluations[owner.ID]
+	if owner.Provider != "codex" || !ownerEvaluation.Credits {
+		return nil
+	}
 	// The manager validates transport and model eligibility before passing
 	// alternatives to an explicitly pinned selection.
 	if ctx != nil && pinnedAuthIDFromMetadata(opts.Metadata) == owner.ID {
@@ -152,29 +151,17 @@ func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provid
 			eligible, evaluations, _ = s.evaluate(provider, model, alternatives)
 		}
 	}
-	var best *Auth
 	for _, candidate := range eligible {
 		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !authWebsocketsEnabled(candidate)) {
 			continue
 		}
-		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) &&
-			(best == nil || earlierPolicyAuth(candidate, best, evaluations)) {
-			best = candidate
+		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) {
+			s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
+			return &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
+				Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
 		}
 	}
-	if best == nil {
-		return nil, nil
-	}
-	if !policyCreditRequestReplayable(ctx, opts) {
-		s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
-		return nil, &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
-			Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
-	}
-	if opts.Metadata != nil {
-		opts.Metadata[creditMigrationKey] = &creditMigration{from: owner.ID, to: best.ID}
-	}
-	s.decision(best, provider, model, "credit_avoidance_migration_from_"+owner.ID, evaluations[best.ID], false)
-	return best, nil
+	return nil
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCreditFloor(ctx context.Context, model string, opts cliproxyexecutor.Options, id string, auth *Auth) error {
@@ -223,7 +210,8 @@ func (s *EarliestDeadlineSelector) unavailableOwnerCreditFloor(ctx context.Conte
 	if policyClientScope(opts) == "" {
 		return nil
 	}
-	if err := s.restoreDurableBindings(ctx, provider, model, opts, nil); err != nil {
+	opts.EnsureMetadata()
+	if err := s.restoreDurableBindings(ctx, provider, model, opts, nil, nil); err != nil {
 		if rejection := CodexCreditOwnerConflict(err); rejection != nil {
 			return rejection
 		}
@@ -301,8 +289,7 @@ func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, o
 		return err
 	}
 	eligible, evaluations, _ := policy.evaluate("mixed", model, available)
-	_, err := policy.avoidOwnerCredits(ctx, "mixed", model, opts, owner, eligible, evaluations)
-	return err
+	return policy.rejectOwnerCredits(ctx, "mixed", model, opts, owner, eligible, evaluations)
 }
 
 func policyDiagnosticHash(value string) string {

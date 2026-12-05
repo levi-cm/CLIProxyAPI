@@ -40,7 +40,6 @@ type EarliestDeadlineSelector struct {
 	affinity         *SessionAffinitySelector
 	now              func() time.Time
 	mu               sync.Mutex
-	durableMu        sync.Mutex
 	idle             func(string) bool
 	modelResolver    func(*Auth, string) string
 	bindings         map[string]policyBinding
@@ -128,10 +127,6 @@ func (s *EarliestDeadlineSelector) OnResult(result Result) {
 	}
 	// A failed account remains the thread's owner until a subsequent request
 	// proves that failover can preserve its conversation state.
-	if migration, _ := result.Options.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-		s.completeCreditMigration(result, migration)
-		return
-	}
 	if result.Success {
 		s.persistDurableBinding(result)
 		s.affinity.OnResult(result)
@@ -209,10 +204,6 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		}
 		return fallback.Pick(ctx, provider, model, opts, auths)
 	}
-	opts.EnsureMetadata()
-	delete(opts.Metadata, creditMigrationKey)
-	delete(opts.Metadata, durableBindingExpectedKey)
-	delete(opts.Metadata, durableBindingParentKey)
 	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, s.now())
 	if err != nil {
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
@@ -220,13 +211,14 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		}
 		return nil, err
 	}
-	eligible, _, _ := s.evaluate(provider, model, available)
+	eligible, evaluations, _ := s.evaluate(provider, model, available)
 	if len(eligible) == 0 {
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 			return nil, floor
 		}
 		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
 	}
+	opts.EnsureMetadata()
 	// Missing client identity cannot safely share persistent conversation state.
 	if policyClientScope(opts) == "" {
 		if policyRequestHasLocalState(opts) && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
@@ -234,7 +226,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		}
 		return (&deadlineRankingSelector{owner: s}).Pick(ctx, provider, model, opts, eligible)
 	}
-	if errRestore := s.restoreDurableBindings(ctx, provider, model, opts, eligible); errRestore != nil {
+	if errRestore := s.restoreDurableBindings(ctx, provider, model, opts, eligible, evaluations); errRestore != nil {
 		return nil, errRestore
 	}
 	selected, errPick := s.affinity.Pick(ctx, provider, model, opts, eligible)
@@ -242,13 +234,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		return selected, errPick
 	}
 	key := policyBindingKey(provider, model, opts)
-	if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-		snapshot, _ := s.policy.Snapshot(selected.ID)
-		migration.binding = policyBinding{authID: selected.ID, epoch: selected.RegistrationEpoch, account: snapshot.Identity.AccountID, workspace: snapshot.Identity.WorkspaceID}
-		migration.model = model
-		migration.provider = provider
-		delete(opts.Metadata, durableBindingSelectionKey)
-	} else if key != "" {
+	if key != "" {
 		snapshot, _ := s.policy.Snapshot(selected.ID)
 		s.mu.Lock()
 		// Bounded by the session cache's capacity and TTL, without storing prompts.
@@ -264,7 +250,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		}
 		s.mu.Unlock()
 	}
-	s.captureDurableBinding(model, opts, selected)
+	s.captureDurableBinding(provider, model, opts, selected)
 	return selected, nil
 }
 
@@ -396,8 +382,8 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 				continue
 			}
 			e := evaluations[a.ID]
-			if selected, err := s.avoidOwnerCredits(ctx, provider, model, opts, a, eligible, evaluations); selected != nil || err != nil {
-				return selected, err
+			if err := s.rejectOwnerCredits(ctx, provider, model, opts, a, eligible, evaluations); err != nil {
+				return nil, err
 			}
 			if localState || e.Credits {
 				s.decision(a, provider, model, "explicit_continuation_owner", e, false)
@@ -418,8 +404,8 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 				return nil, err
 			}
 			if recovered != nil {
-				if selected, errCredit := s.avoidOwnerCredits(ctx, provider, model, opts, recovered, eligible, evaluations); selected != nil || errCredit != nil {
-					return selected, errCredit
+				if errCredit := s.rejectOwnerCredits(ctx, provider, model, opts, recovered, eligible, evaluations); errCredit != nil {
+					return nil, errCredit
 				}
 				s.decision(recovered, provider, model, "conversation_owner_other_model", evaluations[recovered.ID], false)
 				return recovered, nil
@@ -541,8 +527,8 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 			return nil, err
 		}
 	}
-	if selected, err := s.avoidOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); selected != nil || err != nil {
-		return selected, err
+	if err := s.rejectOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); err != nil {
+		return nil, err
 	}
 	splitID, _ := s.routingSplit(provider)
 	pressureID, _ := s.routingPressure(provider)
@@ -593,7 +579,7 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 }
 
 // PickParent verifies the parent's credential generation and logical ownership
-// before inheritance. Credit avoidance is the only migration on inheritance.
+// before inheritance. It deliberately does not apply deadline migration.
 func (r *deadlineRankingSelector) PickParent(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, parent string, bound *Auth, auths []*Auth) (*Auth, error) {
 	s := r.owner
 	key := policyAffinityNamespace(provider, opts) + "::" + cliproxysession.BoundSessionIdentity(parent) + "::" + canonicalModelKey(model)
@@ -613,8 +599,8 @@ func (r *deadlineRankingSelector) PickParent(ctx context.Context, provider, mode
 			return nil, err
 		}
 	}
-	if selected, err := s.avoidOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); selected != nil || err != nil {
-		return selected, err
+	if err := s.rejectOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); err != nil {
+		return nil, err
 	}
 	s.decision(bound, provider, model, "parent_affinity", evaluations[bound.ID], false)
 	return bound, nil

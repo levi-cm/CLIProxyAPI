@@ -1190,13 +1190,6 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		fallbackKey = cacheNamespace + "::" + fallbackID + "::" + modelKey
 	}
 	bind := func(authID string, recordSelection bool) {
-		if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-			migration.key = cacheKey
-			migration.sessionID = primaryID
-			_, exists := s.cache.Get(cacheKey)
-			migration.create = !exists && pinnedAuthIDFromMetadata(opts.Metadata) == migration.from
-			return
-		}
 		keys := []string{cacheKey}
 		if fallbackKey != "" && !isSubagent && !isFork {
 			keys = append(keys, fallbackKey)
@@ -1283,14 +1276,11 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			for _, auth := range available {
 				if auth.ID == cachedAuthID {
 					if !isSubagent || s.subagentAffinity {
-						// Let policy validate the inherited owner before binding the child.
+						// Child sessions inherit the parent binding without deadline migration.
 						var errParent error
 						auth, errParent = s.pickParent(ctx, provider, model, opts, fallbackID, auth, available)
 						if errParent != nil || auth == nil {
 							return auth, errParent
-						}
-						if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-							migration.parentKey = fallbackKey
 						}
 						bind(auth.ID, true)
 						if isFork {
@@ -1418,10 +1408,8 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 			if errBound != nil || selected == nil {
 				return selected, true, errBound
 			}
-			if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-				migration.lcp = &match
-			} else if selected.ID != boundID {
-				// Only the policy may authorize replacing this owner.
+			if selected.ID != boundID {
+				// Only a policy-approved completed boundary may replace this owner.
 				s.matcher.BindFingerprintsWithContext(namespace, fingerprints, tailFingerprints, envDigest, minPrefixLength, selected.ID)
 			}
 			return selected, true, nil
@@ -1441,11 +1429,6 @@ func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model s
 	}
 	if auth == nil {
 		return nil, true, &Error{Code: "auth_not_found", Message: "selector returned no auth"}
-	}
-	if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
-		// An explicit pin can supply the owner even before an LCP match exists.
-		migration.lcp = &cliproxysession.MerklePrefixMatch{}
-		return auth, true, nil
 	}
 	bindAuthID := auth.ID
 	if preservedAuthID != "" {

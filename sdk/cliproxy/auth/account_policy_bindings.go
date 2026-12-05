@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -12,23 +13,12 @@ import (
 
 const durableBindingSelectionKey = "account_policy_durable_selection"
 const durableBindingExpectedKey = "account_policy_durable_expected"
-const durableBindingParentKey = "account_policy_durable_parent"
 
 type durableSelection struct {
 	key      accountpolicybindings.Key
 	owner    accountpolicybindings.Owner
 	expected *accountpolicybindings.Owner
-	parent   *accountpolicybindings.ParentBinding
 	epoch    uint64
-}
-
-type creditMigration struct {
-	from, to                  string
-	key, parentKey, sessionID string
-	provider, model           string
-	binding                   policyBinding
-	lcp                       *session.MerklePrefixMatch
-	create                    bool
 }
 
 // SetBindingAuthResolver supplies a fresh registered credential at completion.
@@ -60,12 +50,10 @@ func durableOwner(a *Auth) (accountpolicybindings.Owner, bool) {
 	return accountpolicybindings.Owner{CredentialID: id.CredentialID, AccountID: id.AccountID, WorkspaceID: id.WorkspaceID}, true
 }
 
-func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) error {
+func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, evaluations map[string]accountpolicy.Evaluation) error {
 	if (provider != "codex" && provider != "mixed") || policyClientScope(opts) == "" {
 		return nil
 	}
-	s.durableMu.Lock()
-	defer s.durableMu.Unlock()
 	store := s.durableStore()
 	opts.Metadata["account_policy_binding_lookup"] = "unavailable"
 	if store == nil {
@@ -77,6 +65,8 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 	} // Never infer a lost owner from prompt similarity.
 	primary = session.BoundSessionIdentity(primary)
 	modelKey := canonicalModelKey(model)
+	cachePrefix := policyAffinityNamespace(provider, opts) + "::"
+	primaryKey := cachePrefix + primary + "::" + modelKey
 	for _, id := range []string{primary, session.BoundSessionIdentity(parent)} {
 		if id == "" {
 			continue
@@ -130,7 +120,7 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 		if pinned := pinnedAuthIDFromMetadata(opts.Metadata); id == primary && pinned != "" && pinned != owner.CredentialID {
 			return &Error{Code: "account_policy_owner_mismatch", Message: "explicit account conflicts with the saved conversation owner", HTTPStatus: http.StatusConflict}
 		}
-		cacheKey := policyAffinityNamespace(provider, opts) + "::" + id + "::" + modelKey
+		cacheKey := cachePrefix + id + "::" + modelKey
 		if !available {
 			if errFloor := s.rejectOwnerCreditFloor(ctx, model, opts, owner.CredentialID, auth); errFloor != nil {
 				return errFloor
@@ -152,6 +142,27 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 			return &Error{Code: "account_policy_owner_conflict", Message: "local and durable conversation owners conflict; continuation cannot be routed safely", HTTPStatus: http.StatusConflict}
 		}
 		if !exists {
+			// Refuse before restoring anything to the live cache. A live child
+			// takes precedence over a parent that is only now being restored.
+			creditOwner := auth
+			if id != primary {
+				if child, found := s.affinity.cache.Get(primaryKey); found {
+					creditOwner = nil
+					for _, candidate := range auths {
+						if candidate.ID == child {
+							creditOwner = candidate
+							break
+						}
+					}
+				} else if isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool); !isFork && !s.affinity.subagentAffinity && isSubagentSession(primary, id) {
+					creditOwner = nil
+				}
+			}
+			if creditOwner != nil {
+				if errCredit := s.rejectOwnerCredits(ctx, provider, model, opts, creditOwner, auths, evaluations); errCredit != nil {
+					return errCredit
+				}
+			}
 			s.affinity.cache.Set(cacheKey, auth.ID)
 			s.mu.Lock()
 			s.bindings[cacheKey] = policyBinding{authID: auth.ID, epoch: auth.RegistrationEpoch, account: owner.AccountID, workspace: owner.WorkspaceID, seen: s.now()}
@@ -160,12 +171,11 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 		if id == primary {
 			return nil // A known child owns its continuation independently of its parent.
 		}
-		opts.Metadata[durableBindingParentKey] = &accountpolicybindings.ParentBinding{Key: key, Owner: owner}
 	}
 	return nil
 }
 
-func (s *EarliestDeadlineSelector) captureDurableBinding(model string, opts cliproxyexecutor.Options, a *Auth) {
+func (s *EarliestDeadlineSelector) captureDurableBinding(provider, model string, opts cliproxyexecutor.Options, a *Auth) {
 	if a.Provider != "codex" || policyClientScope(opts) == "" || s.durableStore() == nil {
 		return
 	}
@@ -175,106 +185,33 @@ func (s *EarliestDeadlineSelector) captureDurableBinding(model string, opts clip
 		return
 	}
 	expected, _ := opts.Metadata[durableBindingExpectedKey].(*accountpolicybindings.Owner)
-	selection := durableSelection{key: accountpolicybindings.NewKey(policyClientScope(opts), a.Provider, session.BoundSessionIdentity(primary), canonicalModelKey(model)), owner: owner, expected: expected, epoch: a.RegistrationEpoch}
-	if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil && migration.parentKey != "" {
-		selection.parent, _ = opts.Metadata[durableBindingParentKey].(*accountpolicybindings.ParentBinding)
-	}
-	opts.Metadata[durableBindingSelectionKey] = selection
+	opts.Metadata[durableBindingSelectionKey] = durableSelection{key: accountpolicybindings.NewKey(policyClientScope(opts), a.Provider, session.BoundSessionIdentity(primary), canonicalModelKey(model)), owner: owner, expected: expected, epoch: a.RegistrationEpoch}
 }
 
-func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) bool {
+func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) {
 	if !result.Success || result.SkipQuotaObservation || result.Provider != "codex" {
-		return false
+		return
 	}
 	selection, found := result.Options.Metadata[durableBindingSelectionKey].(durableSelection)
 	if !found || selection.owner.CredentialID != result.AuthID {
-		return false
+		return
 	}
 	s.mu.Lock()
 	resolve := s.bindingAuth
 	s.mu.Unlock()
 	if resolve == nil {
-		return false
+		return
 	}
 	a, exists := resolve(result.AuthID)
 	owner, valid := durableOwner(a)
 	if !exists || !valid || owner != selection.owner || a.RegistrationEpoch != selection.epoch {
-		return false
+		return
 	}
 	store := s.durableStore()
 	if store == nil {
-		return false
+		return
 	}
-	if err := store.PutWithParent(selection.key, selection.owner, selection.expected, selection.parent); err != nil {
+	if err := store.Put(selection.key, selection.owner, selection.expected); err != nil {
 		log.WithField("component", "account-policy-bindings").Error("conversation owner was not persisted; resume after restart may require recovery")
-		return false
-	}
-	return true
-}
-
-// completeCreditMigration publishes only a successful attempt. Durable
-// ownership is authoritative for both route namespaces.
-func (s *EarliestDeadlineSelector) completeCreditMigration(result Result, migration *creditMigration) {
-	if !result.Success || result.SkipQuotaObservation || result.AuthID != migration.to || result.Provider != "codex" {
-		return
-	}
-	s.durableMu.Lock()
-	defer s.durableMu.Unlock()
-	opts := result.Options
-	_, durable := opts.Metadata[durableBindingSelectionKey].(durableSelection)
-	if durable {
-		if !s.persistDurableBinding(result) {
-			return
-		}
-	} else {
-		if expected, _ := opts.Metadata[durableBindingExpectedKey].(*accountpolicybindings.Owner); expected != nil || opts.Metadata[durableBindingParentKey] != nil {
-			return
-		}
-		s.mu.Lock()
-		resolve := s.bindingAuth
-		s.mu.Unlock()
-		if resolve != nil {
-			current, exists := resolve(migration.to)
-			if !exists || current == nil || current.RegistrationEpoch != migration.binding.epoch {
-				return
-			}
-		}
-	}
-	binding := migration.binding
-	binding.seen = s.now()
-	// In-memory mutations and their identity bookkeeping must agree before the
-	// next bound selection checks the replacement credential.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if migration.lcp != nil {
-		fingerprints, minPrefix := lcpFingerprintsFromMetadata(opts.Metadata)
-		tail, _ := opts.Metadata[cliproxyexecutor.LCPTailFingerprintsMetadataKey].([]string)
-		env, _ := opts.Metadata[cliproxyexecutor.LCPEnvironmentDigestMetadataKey].(string)
-		namespace := lcpAffinityNamespace(migration.provider, migration.model, opts.Metadata)
-		if s.affinity.matcher.RebindFingerprintsWithContext(namespace, fingerprints, tail, env, minPrefix, *migration.lcp, migration.to) {
-			key := policyBindingKey(migration.provider, migration.model, opts)
-			if old, exists := s.bindings[key]; key != "" && (!exists || old.authID == migration.from) && len(s.bindings) < defaultMaxSessionEntries {
-				s.bindings[key] = binding
-			}
-		}
-		return
-	}
-	if migration.key == "" {
-		return
-	}
-	keys := s.affinity.cache.rebindCreditOwner(migration.key, migration.parentKey, migration.from, migration.to, migration.sessionID, migration.create)
-	if len(keys) == 0 && !durable {
-		return
-	}
-	for _, provider := range []string{"codex", "mixed"} {
-		key := policyBindingKey(provider, migration.model, opts)
-		if key != "" && key != migration.key {
-			keys = append(keys, s.affinity.cache.rebindCreditOwner(key, "", migration.from, migration.to, migration.sessionID, false)...)
-		}
-	}
-	for _, key := range keys {
-		if _, exists := s.bindings[key]; exists || len(s.bindings) < defaultMaxSessionEntries {
-			s.bindings[key] = binding
-		}
 	}
 }

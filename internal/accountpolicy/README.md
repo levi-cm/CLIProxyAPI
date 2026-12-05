@@ -94,12 +94,17 @@ comparisons with other providers. Eligible Codex allowance takes priority
 within the Codex pool.
 
 When another eligible Codex account has fresh allowance for the request model,
-a replayable continuation moves to the best such account immediately.
-Account-bound continuations receive HTTP 409 `account_policy_owner_on_credits`
-and can use a plain-text handoff in a new conversation. An account-bound
-continuation whose owner has reached its protected floor receives HTTP 409
-`account_policy_owner_credit_floor`. Without fresh allowance elsewhere, an
-eligible owner can continue spending down to its protected floor.
+requests for a conversation whose owner is spending credits receive HTTP 409
+`account_policy_owner_on_credits`. Start a new conversation with a plain-text
+handoff to use the other account. Without fresh allowance elsewhere, an
+eligible owner can continue spending down to its protected floor. An
+account-bound continuation whose owner has reached that floor receives HTTP 409
+`account_policy_owner_credit_floor`.
+
+A plain-input or turn-state-only request on a model the session has never used
+follows cold ranking and can select an account with allowance. Other-model
+owner recovery requires account-specific continuation state recognized by the
+selector.
 
 Under `auto_all_saved`, saved non-expiring resets are deferred while the account
 is serving on credits and resume their previous timing once the floor is
