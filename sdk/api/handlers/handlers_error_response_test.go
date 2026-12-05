@@ -946,3 +946,19 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
 }
+
+func TestBuildErrorResponseBodyWithError_CodexCreditOwnerConflict(t *testing.T) {
+	for _, code := range []string{"account_policy_owner_on_credits", "account_policy_owner_credit_floor"} {
+		t.Run(code, func(t *testing.T) {
+			err := &coreauth.Error{Code: code, Message: "start a new conversation with a plain-text handoff", HTTPStatus: http.StatusConflict}
+			body := BuildErrorResponseBodyWithError(http.StatusConflict, err.Error(), err)
+			var got ErrorResponse
+			if errDecode := json.Unmarshal(body, &got); errDecode != nil {
+				t.Fatal(errDecode)
+			}
+			if got.Error.Code != code || got.Error.Message != err.Message || got.Error.Type != "invalid_request_error" {
+				t.Fatalf("unexpected API error: %s", body)
+			}
+		})
+	}
+}

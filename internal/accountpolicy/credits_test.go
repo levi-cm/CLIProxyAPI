@@ -188,27 +188,16 @@ func TestCreditStatusAmounts(t *testing.T) {
 	}
 }
 
-func TestEvaluateCreditRankingAndGuard(t *testing.T) {
+func TestEvaluateCreditEligibilityIgnoresLegacyAllowanceGuard(t *testing.T) {
 	now := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
-	settings := creditTestSettings()
-	credit := Evaluate(exhaustedCreditSnapshot(now, 62454.42), "", settings, now)
-	if !credit.Eligible || !credit.Known || !credit.Credits || credit.Reason != "credit_balance" || !credit.Deadline.Equal(now.Add(36*time.Hour)) {
-		t.Fatalf("unexpected credit evaluation %+v", credit)
-	}
-	// Allowance renewing after the guard horizon ranks behind credit spending.
-	later := Evaluate(readySnapshot(now, "codex-b", 7, 6*24*time.Hour), "", settings, now)
-	if !later.Eligible || !credit.Deadline.Before(later.Deadline) {
-		t.Fatalf("credit account must rank first: credit=%v allowance=%v", credit.Deadline, later.Deadline)
-	}
-	// Allowance renewing within the guard horizon would be lost; it ranks first.
-	soon := Evaluate(readySnapshot(now, "codex-b", 40, 20*time.Hour), "", settings, now)
-	if !soon.Deadline.Before(credit.Deadline) {
-		t.Fatalf("renewing allowance must rank first: credit=%v allowance=%v", credit.Deadline, soon.Deadline)
-	}
-	settings.CreditSpending.AllowanceGuardHours = 12
-	shorter := Evaluate(exhaustedCreditSnapshot(now, 62454.42), "", settings, now)
-	if !shorter.Deadline.Equal(now.Add(12 * time.Hour)) {
-		t.Fatalf("guard horizon not applied: %v", shorter.Deadline)
+	for _, guard := range []float64{0, 12, 168} {
+		settings := creditTestSettings()
+		settings.CreditSpending.AllowanceGuardHours = guard
+		credit := Evaluate(exhaustedCreditSnapshot(now, 16000), "", settings, now)
+		baseline := Evaluate(exhaustedCreditSnapshot(now, 16000), "", creditTestSettings(), now)
+		if !credit.Eligible || !credit.Known || !credit.Credits || credit.Reason != "credit_balance" || credit != baseline {
+			t.Errorf("guard %g changed credit evaluation: %+v, want %+v", guard, credit, baseline)
+		}
 	}
 }
 
