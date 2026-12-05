@@ -206,9 +206,21 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 	return owner, nil
 }
 
+// ParentBinding guards a new child against a concurrently migrated parent.
+type ParentBinding struct {
+	Key   Key
+	Owner Owner
+}
+
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
 // newer owner. Never evict established ownership just to admit a new session.
 func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
+	return s.PutWithParent(key, owner, expected, nil)
+}
+
+// PutWithParent checks an inherited parent while holding the same filesystem
+// lock used to publish the child.
+func (s *Store) PutWithParent(key Key, owner Owner, expected *Owner, parent *ParentBinding) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() || !owner.valid() {
@@ -227,6 +239,12 @@ func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
 	items, err := load(root)
 	if err != nil {
 		return err
+	}
+	if parent != nil {
+		source, found := items[parent.Key.id()]
+		if !found || source.Owner != parent.Owner {
+			return ErrConflict
+		}
 	}
 	id := key.id()
 	previous, found := items[id]

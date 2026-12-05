@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"net/http"
@@ -68,11 +69,12 @@ func codexSessionHeaderMatches(headers http.Header, id string) bool {
 // recoverOtherModelOwner attributes state to the unique saved session owner.
 // A same-key migration or an unrecorded turn on another account can make that
 // attribution wrong for a request this path would otherwise refuse as unknown.
-func (s *EarliestDeadlineSelector) recoverOtherModelOwner(provider, model string, opts cliproxyexecutor.Options, eligible []*Auth) (*Auth, error) {
+func (s *EarliestDeadlineSelector) recoverOtherModelOwner(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, eligible []*Auth, floorOnly bool) (*Auth, error) {
 	if provider != "codex" && provider != "mixed" {
 		return nil, nil
 	}
-	if !slices.ContainsFunc(eligible, func(a *Auth) bool { return a.Provider == "codex" }) {
+	floorOnly = floorOnly || !slices.ContainsFunc(eligible, func(a *Auth) bool { return a.Provider == "codex" })
+	if floorOnly && (!s.codexCreditPolicyEnabled() || policyCreditRequestReplayable(ctx, opts)) {
 		return nil, nil
 	}
 	caller := policyClientScope(opts)
@@ -95,6 +97,9 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(provider, model string
 	}
 	owner, err := store.LookupSessionOwner(caller, "codex", primary, parent)
 	if errors.Is(err, accountpolicybindings.ErrConflict) {
+		if floorOnly {
+			return nil, nil
+		}
 		opts.Metadata["account_policy_binding_lookup"] = "session_conflict"
 		return nil, &Error{Code: "account_policy_owner_conflict", Message: "saved conversation owners disagree; continuation cannot be routed safely", HTTPStatus: http.StatusConflict}
 	}
@@ -122,7 +127,16 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(provider, model string
 	identity, valid := durableOwner(auth)
 	snapshot, exists := s.policy.Snapshot(owner.CredentialID)
 	if !valid || identity != owner || !exists || snapshot.Identity.CredentialID != owner.CredentialID || snapshot.Identity.Provider != "codex" || snapshot.Identity.AccountID != owner.AccountID || snapshot.Identity.WorkspaceID != owner.WorkspaceID {
+		if floorOnly {
+			return nil, nil
+		}
 		return nil, &Error{Code: "account_policy_owner_mismatch", Message: "saved conversation owner is unavailable or its credential/account/workspace identity changed", HTTPStatus: http.StatusConflict}
+	}
+	if errFloor := s.rejectOwnerCreditFloor(ctx, model, opts, owner.CredentialID, auth); errFloor != nil {
+		return nil, errFloor
+	}
+	if floorOnly {
+		return nil, nil
 	}
 	if available {
 		return auth, nil

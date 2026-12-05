@@ -420,6 +420,41 @@ func (c *SessionCache) CompareAndDelete(sessionID, expectedAuthID string) bool {
 	return true
 }
 
+// rebindCreditOwner moves an existing alias group or establishes a child
+// whose parent still has the expected owner. It returns the keys it changed.
+func (c *SessionCache) rebindCreditOwner(key, parentKey, from, to, sessionID string, allowNew bool) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitializedLocked()
+	now := time.Now()
+	entry, exists := c.entries[key]
+	if exists && !now.Before(entry.expiresAt) {
+		c.removeAliasGroupLocked(entry)
+		exists = false
+	}
+	if parentKey != "" {
+		parent, ok := c.entries[parentKey]
+		if !ok || parent.authID != from || !now.Before(parent.expiresAt) || exists {
+			return nil
+		}
+		allowNew = true
+	}
+	if exists {
+		if entry.authID != from {
+			return nil
+		}
+		c.replaceAliasGroupsLocked(to, now.Add(c.ttl), entry.aliases, entry.binding, entry)
+		return entry.aliases
+	}
+	if !allowNew {
+		return nil
+	}
+	keys := []string{key}
+	c.bindingSequence++
+	c.replaceAliasGroupsLocked(to, now.Add(c.ttl), keys, sessionBinding{sessionID: sessionID, provider: "codex", sequence: c.bindingSequence})
+	return keys
+}
+
 // Invalidate removes a specific session binding without allowing another alias
 // in the same group to recreate it on its next refresh.
 func (c *SessionCache) Invalidate(sessionID string) {

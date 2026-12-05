@@ -45,7 +45,7 @@ account-policy:
     floor-credits: 7500 # protected per-account reserve; manual unlock only
     margin-credits: 250 # absorbs in-flight requests and balance reporting delay
     max-balance-age-seconds: 600 # older balances never authorize spending
-    allowance-guard-hours: 36 # legacy setting with no routing effect
+    allowance-guard-hours: 36 # credit deadline for comparisons with other providers
     credit-value-usd: 0.04 # display-only estimate; no official price is published
     usd-to-eur: 0.87 # display-only
 

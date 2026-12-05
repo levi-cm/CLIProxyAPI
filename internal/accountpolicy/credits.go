@@ -17,7 +17,8 @@ type CreditSpending struct {
 	MarginCredits float64 `json:"margin_credits" yaml:"margin-credits"`
 	// MaxBalanceAgeSeconds bounds how old the observed balance may be (max 600).
 	MaxBalanceAgeSeconds int `json:"max_balance_age_seconds" yaml:"max-balance-age-seconds"`
-	// AllowanceGuardHours is retained for configuration and API compatibility.
+	// AllowanceGuardHours orders credit spending against other providers.
+	// Eligible Codex allowance always wins within the Codex tier.
 	AllowanceGuardHours float64 `json:"allowance_guard_hours" yaml:"allowance-guard-hours"`
 	// CreditValueUSD and USDToEUR only drive estimated value displays.
 	CreditValueUSD float64 `json:"credit_value_usd" yaml:"credit-value-usd"`
@@ -170,13 +171,14 @@ func CreditState(snapshot Snapshot, model string, s Settings, now time.Time) Cre
 }
 
 // creditEvaluation keeps an exhausted account eligible above the floor.
-// Routing uses Credits to prefer fresh Codex allowance. Keep the default
-// deadline for comparisons with other providers and for decision telemetry.
+// Routing uses Credits to tier Codex accounts and the configured deadline
+// to order credit spending against other providers.
 func creditEvaluation(snapshot Snapshot, model string, s Settings, now time.Time) (Evaluation, bool) {
 	if CreditState(snapshot, model, s, now).State != CreditStateCredits {
 		return Evaluation{}, false
 	}
-	return Evaluation{Eligible: true, Known: true, Credits: true, Deadline: now.Add(defaultCreditAllowanceGuard * time.Hour), Reason: "credit_balance"}, true
+	guard := time.Duration(s.CreditSpending.Effective().AllowanceGuardHours * float64(time.Hour))
+	return Evaluation{Eligible: true, Known: true, Credits: true, Deadline: now.Add(guard), Reason: "credit_balance"}, true
 }
 
 type creditSample struct {

@@ -1827,11 +1827,21 @@ func (m *Manager) routeAwareSelectionRequired(auth *Auth, routeModel string) boo
 // The caller holds the manager read lock. Use the same model, credential, and
 // cooldown checks as ordinary selection before comparing account-policy evidence.
 func (m *Manager) codexCreditAlternativesLocked(ctx context.Context, model, ownerID string, opts cliproxyexecutor.Options, tried map[string]struct{}, now time.Time) []*Auth {
+	if _, registered := m.executorLocked("codex"); !registered {
+		return nil
+	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	registryRef := registry.GetGlobalRegistry()
+	requireWebsocket := cliproxyexecutor.RequiredUpstreamWebsocket(ctx)
 	var candidates []*Auth
 	for _, candidate := range m.auths {
 		if candidate == nil || candidate.ID == ownerID || candidate.Disabled || candidate.Provider != "codex" || !eligibility.allows(candidate) {
+			continue
+		}
+		if executorKeyFromAuth(candidate) != "codex" {
+			continue
+		}
+		if requireWebsocket && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !authWebsocketsEnabled(candidate)) {
 			continue
 		}
 		if _, used := tried[candidate.ID]; used {

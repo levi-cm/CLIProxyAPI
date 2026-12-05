@@ -40,6 +40,7 @@ type EarliestDeadlineSelector struct {
 	affinity         *SessionAffinitySelector
 	now              func() time.Time
 	mu               sync.Mutex
+	durableMu        sync.Mutex
 	idle             func(string) bool
 	modelResolver    func(*Auth, string) string
 	bindings         map[string]policyBinding
@@ -127,6 +128,10 @@ func (s *EarliestDeadlineSelector) OnResult(result Result) {
 	}
 	// A failed account remains the thread's owner until a subsequent request
 	// proves that failover can preserve its conversation state.
+	if migration, _ := result.Options.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
+		s.completeCreditMigration(result, migration)
+		return
+	}
 	if result.Success {
 		s.persistDurableBinding(result)
 		s.affinity.OnResult(result)
@@ -205,8 +210,9 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		return fallback.Pick(ctx, provider, model, opts, auths)
 	}
 	opts.EnsureMetadata()
-	delete(opts.Metadata, deferCreditRebindKey)
+	delete(opts.Metadata, creditMigrationKey)
 	delete(opts.Metadata, durableBindingExpectedKey)
+	delete(opts.Metadata, durableBindingParentKey)
 	available, err := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, s.now())
 	if err != nil {
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
@@ -236,7 +242,13 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		return selected, errPick
 	}
 	key := policyBindingKey(provider, model, opts)
-	if pending, _ := opts.Metadata[deferCreditRebindKey].(bool); key != "" && !pending {
+	if migration, _ := opts.Metadata[creditMigrationKey].(*creditMigration); migration != nil {
+		snapshot, _ := s.policy.Snapshot(selected.ID)
+		migration.binding = policyBinding{authID: selected.ID, epoch: selected.RegistrationEpoch, account: snapshot.Identity.AccountID, workspace: snapshot.Identity.WorkspaceID}
+		migration.model = model
+		migration.provider = provider
+		delete(opts.Metadata, durableBindingSelectionKey)
+	} else if key != "" {
 		snapshot, _ := s.policy.Snapshot(selected.ID)
 		s.mu.Lock()
 		// Bounded by the session cache's capacity and TTL, without storing prompts.
@@ -252,7 +264,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		}
 		s.mu.Unlock()
 	}
-	s.captureDurableBinding(provider, model, opts, selected)
+	s.captureDurableBinding(model, opts, selected)
 	return selected, nil
 }
 
@@ -371,6 +383,9 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 	s := r.owner
 	eligible, evaluations, _ := s.evaluate(provider, model, auths)
 	if len(eligible) == 0 {
+		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
+			return nil, floor
+		}
 		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
 	}
 	localState := policyRequestHasLocalState(opts)
@@ -398,7 +413,7 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 	}
 	if localState {
 		if pinned == "" {
-			recovered, err := s.recoverOtherModelOwner(provider, model, opts, eligible)
+			recovered, err := s.recoverOtherModelOwner(ctx, provider, model, opts, eligible, false)
 			if err != nil {
 				return nil, err
 			}
@@ -445,6 +460,9 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 	// fallback evidence instead of selecting from the superseded evaluation.
 	eligible, evaluations, _ = s.evaluate(provider, model, eligible)
 	if len(eligible) == 0 {
+		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
+			return nil, floor
+		}
 		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
 	}
 	eligible = policyRankingCandidates(eligible, evaluations)
@@ -519,10 +537,9 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 		return r.Pick(ctx, provider, model, opts, auths)
 	}
 	if bound.Provider == "codex" && !e.Eligible {
-		if err := r.PickUnavailable(ctx, provider, model, opts, bound.ID); err != nil {
+		if err := s.rejectOwnerCreditFloor(ctx, model, opts, bound.ID, bound); err != nil {
 			return nil, err
 		}
-		return r.Pick(ctx, provider, model, opts, auths)
 	}
 	if selected, err := s.avoidOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); selected != nil || err != nil {
 		return selected, err
@@ -547,7 +564,7 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 	if s.policy.Settings().Affinity == "deadline_at_boundary" {
 		reason = "unsafe_or_unknown_continuation"
 		parent, _ := opts.Metadata[cliproxyexecutor.ParentSessionIDMetadataKey].(string)
-		if parent == "" && !unknown && !e.Credits && policyRequestReplayable(ctx, opts) && idle != nil && idle(bound.ID) {
+		if parent == "" && !unknown && policyRequestReplayable(ctx, opts) && idle != nil && idle(bound.ID) {
 			rankedCandidates := policyRankingCandidates(eligible, evaluations)
 			preferred := s.preferredAccount(provider)
 			for _, candidate := range rankedCandidates {
@@ -592,10 +609,9 @@ func (r *deadlineRankingSelector) PickParent(ctx context.Context, provider, mode
 	}
 	eligible, evaluations, _ := s.evaluate(provider, model, auths)
 	if bound.Provider == "codex" && !evaluations[bound.ID].Eligible {
-		if err := r.PickUnavailable(ctx, provider, model, opts, bound.ID); err != nil {
+		if err := s.rejectOwnerCreditFloor(ctx, model, opts, bound.ID, bound); err != nil {
 			return nil, err
 		}
-		return r.Pick(ctx, provider, model, opts, auths)
 	}
 	if selected, err := s.avoidOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); selected != nil || err != nil {
 		return selected, err

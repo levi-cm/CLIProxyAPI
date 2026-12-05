@@ -81,15 +81,17 @@ while its balance is fresh (`max-balance-age-seconds`) and above
 regardless of its renewal time. Held and excluded accounts, authentication or
 identity failures, spend controls, model-specific limits, and stale or unknown
 balances cannot authorize credit spending.
+
 The floor is never spent automatically. A per-account
 `credit-reserve-unlocked-until` (at most 24 hours ahead) temporarily lowers the
 floor to zero; the margin still applies. `credit-value-usd` and `usd-to-eur` only
 drive estimated value displays. Burn rates come from the last two hours of
 in-memory balance observations and reset on restart. Nothing here purchases,
 reloads or redeems anything. A zero floor selects the default. Use the manual
-unlock for temporary access to the reserve. The legacy `allowance-guard-hours`
-setting and `allowance_guard_hours` API field are still accepted and have no
-effect on routing.
+unlock for temporary access to the reserve. The `allowance-guard-hours`
+setting (`allowance_guard_hours` in the API) sets the credit deadline for
+comparisons with other providers. Eligible Codex allowance takes priority
+within the Codex pool.
 
 When another eligible Codex account has fresh allowance for the request model,
 a replayable continuation moves to the best such account immediately.

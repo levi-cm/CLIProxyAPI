@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -107,7 +106,7 @@ func continuationItemCategory(item map[string]any) string {
 const (
 	ownerOnCreditsCode   = "account_policy_owner_on_credits"
 	ownerCreditFloorCode = "account_policy_owner_credit_floor"
-	deferCreditRebindKey = "account_policy_defer_credit_rebind"
+	creditMigrationKey   = "account_policy_credit_migration"
 )
 
 type pinnedCodexAlternativesKey struct{}
@@ -131,6 +130,16 @@ func (s *EarliestDeadlineSelector) codexCreditPolicyEnabled() bool {
 	return settings.Enabled && settings.CreditSpending.Enabled
 }
 
+// Codex forwards opaque turn state that belongs to the upstream account.
+func policyCreditRequestReplayable(ctx context.Context, opts cliproxyexecutor.Options) bool {
+	for name, values := range opts.Headers {
+		if strings.EqualFold(name, "X-Codex-Turn-State") && len(values) != 0 && values[0] != "" {
+			return false
+		}
+	}
+	return policyRequestReplayable(ctx, opts)
+}
+
 func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) (*Auth, error) {
 	if owner.Provider != "codex" || !evaluations[owner.ID].Credits {
 		return nil, nil
@@ -145,6 +154,9 @@ func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provid
 	}
 	var best *Auth
 	for _, candidate := range eligible {
+		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !authWebsocketsEnabled(candidate)) {
+			continue
+		}
 		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) &&
 			(best == nil || earlierPolicyAuth(candidate, best, evaluations)) {
 			best = candidate
@@ -153,13 +165,13 @@ func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provid
 	if best == nil {
 		return nil, nil
 	}
-	if !policyRequestReplayable(ctx, opts) {
+	if !policyCreditRequestReplayable(ctx, opts) {
 		s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
 		return nil, &Error{Code: ownerOnCreditsCode, HTTPStatus: http.StatusConflict,
 			Message: "This conversation's Codex account has used up its weekly allowance and would now spend credits while another Codex account still has weekly allowance. Account-bound state cannot move, so start a new conversation with a plain-text handoff to continue on the other account."}
 	}
-	if expected, _ := opts.Metadata[durableBindingExpectedKey].(*accountpolicybindings.Owner); expected != nil && expected.CredentialID == owner.ID {
-		opts.Metadata[deferCreditRebindKey] = true
+	if opts.Metadata != nil {
+		opts.Metadata[creditMigrationKey] = &creditMigration{from: owner.ID, to: best.ID}
 	}
 	s.decision(best, provider, model, "credit_avoidance_migration_from_"+owner.ID, evaluations[best.ID], false)
 	return best, nil
@@ -167,7 +179,7 @@ func (s *EarliestDeadlineSelector) avoidOwnerCredits(ctx context.Context, provid
 
 func (s *EarliestDeadlineSelector) rejectOwnerCreditFloor(ctx context.Context, model string, opts cliproxyexecutor.Options, id string, auth *Auth) error {
 	settings := s.policy.Settings()
-	if !settings.Enabled || !settings.CreditSpending.Enabled || id == "" || policyRequestReplayable(ctx, opts) {
+	if !settings.Enabled || !settings.CreditSpending.Enabled || id == "" || policyCreditRequestReplayable(ctx, opts) {
 		return nil
 	}
 	snapshot, ok := s.policy.Snapshot(id)
@@ -202,7 +214,7 @@ func (s *EarliestDeadlineSelector) unavailableOwnerCreditFloor(ctx context.Conte
 		return nil
 	}
 	settings := s.policy.Settings()
-	if !settings.Enabled || !settings.CreditSpending.Enabled || policyRequestReplayable(ctx, opts) {
+	if !settings.Enabled || !settings.CreditSpending.Enabled || policyCreditRequestReplayable(ctx, opts) {
 		return nil
 	}
 	if pinned := pinnedAuthIDFromMetadata(opts.Metadata); pinned != "" {
@@ -217,7 +229,24 @@ func (s *EarliestDeadlineSelector) unavailableOwnerCreditFloor(ctx context.Conte
 		}
 		return nil
 	}
+	if _, err := s.recoverOtherModelOwner(ctx, provider, model, opts, nil, true); err != nil {
+		return err
+	}
 	primary, parent := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	if primary == "" {
+		matcher := s.affinity.matcher
+		if namespace := lcpAffinityNamespace(provider, model, opts.Metadata); matcher != nil && namespace != "" {
+			turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
+			fingerprints, minPrefix, tail, env := matcher.PrepareExt(turns)
+			if match, ok := matcher.MatchFingerprintsWithContext(namespace, fingerprints, tail, env, minPrefix); ok {
+				return s.rejectOwnerCreditFloor(ctx, model, opts, match.AuthID, nil)
+			}
+		}
+		primary, parent = extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		if primary == "" {
+			primary = CanonicalSessionID(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		}
+	}
 	for _, id := range []string{primary, parent} {
 		if id == "" {
 			continue

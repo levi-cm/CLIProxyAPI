@@ -44,19 +44,18 @@ func hasCodexAllowance(a *Auth, e accountpolicy.Evaluation) bool {
 // Apply the Codex tiers before deadlines or spreading. Filtering only Codex
 // candidates preserves the deadline ordering for other providers.
 func policyRankingCandidates(eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) []*Auth {
-	hasAllowance, hasCredits := false, false
+	hasNonCreditCodex, hasCredits := false, false
 	for _, a := range eligible {
 		e := evaluations[a.ID]
-		hasAllowance = hasAllowance || hasCodexAllowance(a, e)
+		hasNonCreditCodex = hasNonCreditCodex || a.Provider == "codex" && e.Eligible && !e.Credits
 		hasCredits = hasCredits || e.Credits
 	}
-	if !hasCredits {
+	if !hasCredits || !hasNonCreditCodex {
 		return eligible
 	}
-	allowCredits := !hasAllowance
 	ranked := make([]*Auth, 0, len(eligible))
 	for _, a := range eligible {
-		if a.Provider != "codex" || evaluations[a.ID].Credits == allowCredits {
+		if a.Provider != "codex" || !evaluations[a.ID].Credits {
 			ranked = append(ranked, a)
 		}
 	}
