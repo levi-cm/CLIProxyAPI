@@ -99,6 +99,10 @@ func preferredExecutionAttemptError(fallback, upstream error) error {
 	if errors.Is(fallback, context.Canceled) || errors.Is(fallback, context.DeadlineExceeded) {
 		return fallback
 	}
+	// A credit refusal tells the caller to restart; an older upstream error must not hide it.
+	if CodexCreditOwnerConflict(fallback) != nil {
+		return fallback
+	}
 	if upstream == nil {
 		return fallback
 	}
