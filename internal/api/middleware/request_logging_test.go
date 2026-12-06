@@ -154,6 +154,28 @@ func TestShouldCaptureRequestBody(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name:          "audio transcription upload skipped with full logging",
+			loggerEnabled: true,
+			req: &http.Request{
+				URL:           &url.URL{Path: "/v1/audio/transcriptions"},
+				Body:          io.NopCloser(strings.NewReader("x")),
+				ContentLength: 1,
+				Header:        http.Header{"Content-Type": []string{"multipart/form-data; boundary=abc"}},
+			},
+			want: false,
+		},
+		{
+			name:          "other multipart upload still captured with full logging",
+			loggerEnabled: true,
+			req: &http.Request{
+				URL:           &url.URL{Path: "/v1/images/edits"},
+				Body:          io.NopCloser(strings.NewReader("x")),
+				ContentLength: 1,
+				Header:        http.Header{"Content-Type": []string{"multipart/form-data; boundary=abc"}},
+			},
+			want: true,
+		},
 	}
 
 	for i := range tests {

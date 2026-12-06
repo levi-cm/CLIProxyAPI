@@ -87,6 +87,11 @@ func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Aut
 	return nil
 }
 
+// CodexClientIdentity returns the User-Agent and Originator the router presents to the Codex backend.
+func CodexClientIdentity() (userAgent, originator string) {
+	return codexUserAgent, codexOriginator
+}
+
 // HttpRequest injects Codex credentials into the request and executes it.
 func (e *CodexExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth, req *http.Request) (*http.Response, error) {
 	if req == nil {

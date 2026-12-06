@@ -376,10 +376,11 @@ func isResponsesWebsocketUpgrade(req *http.Request) bool {
 }
 
 func shouldCaptureRequestBody(loggerEnabled bool, req *http.Request) bool {
-	if !loggerEnabled {
+	if !loggerEnabled || req == nil || req.Body == nil {
 		return false
 	}
-	return req != nil && req.Body != nil
+	// Voice recordings for transcription never go into request logs.
+	return req.URL == nil || req.URL.Path != "/v1/audio/transcriptions"
 }
 
 // captureRequestInfo extracts relevant information from the incoming HTTP request.
