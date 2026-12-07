@@ -1858,3 +1858,217 @@ func TestClaudeResetClaimsWhileTheAccountServes(t *testing.T) {
 		t.Fatalf("active requests on b = %d, want the running request kept", got)
 	}
 }
+
+// lastCallFixture is the usual fleet with every grant ending in 8 minutes and
+// no refused request: only the last call can spend.
+func lastCallFixture(t *testing.T) *claudeResetFixture {
+	f := newClaudeResetFixture(t)
+	f.clearRefusals()
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Grants[0].EndsAt = f.now.Add(8 * time.Minute)
+		f.client.statuses[id] = obs
+	}
+	return f
+}
+
+// TestClaudeResetLastCallSpendsEveryGrant: three grants end together while no
+// account can serve (held, forced elsewhere, no usage, no demand); one tick
+// spends each, and a refused one never starves the others.
+func TestClaudeResetLastCallSpendsEveryGrant(t *testing.T) {
+	f := lastCallFixture(t)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 0
+		f.client.statuses[id] = obs
+	}
+	f.held["a"] = true
+	f.c.opts.Forced = func() string { return "zz-elsewhere" }
+	f.client.results = []string{"not_eligible", "reset", "reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 3 {
+		t.Fatalf("claims = %v, want three in one tick", f.client.claims)
+	}
+	for i, want := range []string{"a/", "b/", "c/"} {
+		if !strings.HasPrefix(f.client.claims[i], want+"full-reset-2611/") {
+			t.Fatalf("claims = %v", f.client.claims)
+		}
+	}
+	for _, id := range []string{"b", "c"} {
+		if op := f.op(t, id); op.State != claudereset.OpDone || op.Trigger != claudereset.TriggerLastCall {
+			t.Fatalf("%s op = %+v", id, op)
+		}
+	}
+	// The refused account is retried on the next tick despite its backoff.
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 4 || !strings.HasPrefix(f.client.claims[3], "a/") {
+		t.Fatalf("claims = %v, want a retried", f.client.claims)
+	}
+	// Nothing is left to spend.
+	f.now = f.now.Add(time.Minute)
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 4 {
+		t.Fatalf("claims = %v, want no more", f.client.claims)
+	}
+}
+
+// TestClaudeResetLastCallWaitsForItsWindow: a partly used account keeps its
+// grant until the last call opens.
+func TestClaudeResetLastCallWaitsForItsWindow(t *testing.T) {
+	f := lastCallFixture(t)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(3 * time.Hour)
+		f.client.statuses[id] = obs
+	}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims = %v, want none hours before the end", f.client.claims)
+	}
+}
+
+// TestClaudeResetLastCallResendsEachPendingClaim: unknown outcomes on all
+// accounts are each resent with their own request ID.
+func TestClaudeResetLastCallResendsEachPendingClaim(t *testing.T) {
+	f := lastCallFixture(t)
+	f.client.results = []string{"", "", ""}
+	f.c.tick(context.Background()) // a, b, c: unknown
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"", "reset", "reset"}
+	f.c.tick(context.Background()) // all resent; a unknown again
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background()) // a resent
+	byAuth := map[string][]string{}
+	for _, claim := range f.client.claims {
+		parts := strings.Split(claim, "/")
+		byAuth[parts[0]] = append(byAuth[parts[0]], parts[2])
+	}
+	for id, n := range map[string]int{"a": 3, "b": 2, "c": 2} {
+		reqs := byAuth[id]
+		if len(reqs) != n {
+			t.Fatalf("%s claims = %v (all %v)", id, reqs, f.client.claims)
+		}
+		for _, r := range reqs {
+			if r != reqs[0] {
+				t.Fatalf("%s resent with a new request id: %v", id, reqs)
+			}
+		}
+		if op := f.op(t, id); op.State != claudereset.OpDone {
+			t.Fatalf("%s op = %+v", id, op)
+		}
+	}
+}
+
+// TestClaudeResetLastCallSurvivesAccountFailingLocally: a's reads start
+// failing in the last call (no refusal, so no backoff); b and c are still
+// spent in the same tick.
+func TestClaudeResetLastCallSurvivesAccountFailingLocally(t *testing.T) {
+	f := lastCallFixture(t)
+	ends := f.now.Add(30 * time.Minute)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = ends
+		f.client.statuses[id] = obs
+	}
+	f.c.tick(context.Background()) // verified reads, nothing due yet
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims before the last call: %v", f.client.claims)
+	}
+	f.now = ends.Add(-8 * time.Minute)
+	f.client.failStatus["a"] = true
+	f.client.results = []string{"reset", "reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || !strings.HasPrefix(f.client.claims[0], "b/") || !strings.HasPrefix(f.client.claims[1], "c/") {
+		t.Fatalf("claims = %v, want b and c despite a failing", f.client.claims)
+	}
+	// a is spent as soon as it can be read again.
+	f.client.failStatus["a"] = false
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 3 || !strings.HasPrefix(f.client.claims[2], "a/") {
+		t.Fatalf("claims = %v, want a after it recovers", f.client.claims)
+	}
+}
+
+type lastCallRefreshExecutor struct {
+	mockOAuthErrorExecutor
+	onRefresh func(*Auth)
+}
+
+func (e *lastCallRefreshExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) {
+	e.refreshCalls.Add(1)
+	if e.onRefresh != nil {
+		e.onRefresh(a)
+	}
+	a.Metadata["access_token"] = "renewed-" + a.ID
+	a.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	return a, nil
+}
+
+// TestClaudeResetLastCallRefreshesNeverReadToken: after a restart, an account
+// whose token expired and that routing does not refresh is still read and
+// spent: the controller refreshes its token to learn its grants.
+func TestClaudeResetLastCallRefreshesNeverReadToken(t *testing.T) {
+	f := lastCallFixture(t)
+	e := &lastCallRefreshExecutor{mockOAuthErrorExecutor: mockOAuthErrorExecutor{id: "claude"}}
+	f.m.RegisterExecutor(e)
+	a, _ := f.m.GetByID("a")
+	a.Metadata["expired"] = f.now.Add(-time.Minute).Format(time.RFC3339)
+	if _, err := f.m.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.client.results = []string{"reset", "reset", "reset"}
+	f.c.tick(context.Background())
+	if e.refreshCalls.Load() == 0 {
+		t.Fatal("a's expired token was never refreshed")
+	}
+	if len(f.client.claims) != 3 || !strings.HasPrefix(f.client.claims[0], "a/") {
+		t.Fatalf("claims = %v, want a, b and c", f.client.claims)
+	}
+}
+
+// TestClaudeResetLastCallRenewsRejectedToken: a's token looks valid but was
+// rejected (unauthorized, reads fail); near the last call the controller
+// renews it, reads a again and spends its grant.
+func TestClaudeResetLastCallRenewsRejectedToken(t *testing.T) {
+	f := lastCallFixture(t)
+	ends := f.now.Add(30 * time.Minute)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = ends
+		f.client.statuses[id] = obs
+	}
+	f.c.tick(context.Background()) // verified reads, nothing due yet
+	e := &lastCallRefreshExecutor{mockOAuthErrorExecutor: mockOAuthErrorExecutor{id: "claude"}}
+	e.onRefresh = func(a *Auth) {
+		f.client.mu.Lock()
+		f.client.failStatus[a.ID] = false
+		f.client.mu.Unlock()
+	}
+	f.m.RegisterExecutor(e)
+	a, _ := f.m.GetByID("a")
+	a.Unavailable, a.Status, a.LastError = true, StatusError, &Error{HTTPStatus: 401, Code: "unauthorized", Message: "rejected"}
+	if _, err := f.m.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ = f.m.GetByID("a"); !hasUnauthorizedAuthFailure(a) || !a.HasValidAccessToken(f.now.Add(time.Hour)) {
+		t.Fatal("fixture: a must look valid but be marked unauthorized")
+	}
+	f.client.failStatus["a"] = true
+	f.now = ends.Add(-8 * time.Minute)
+	f.client.results = []string{"reset", "reset", "reset"}
+	f.c.tick(context.Background())
+	if e.refreshCalls.Load() == 0 {
+		t.Fatal("a's rejected token was never renewed")
+	}
+	if len(f.client.claims) != 3 || !strings.HasPrefix(f.client.claims[0], "a/") {
+		t.Fatalf("claims = %v, want a, b and c", f.client.claims)
+	}
+}

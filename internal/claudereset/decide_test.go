@@ -190,18 +190,22 @@ func TestExpiringGrantIsSpentInItsLastHours(t *testing.T) {
 	soon := testNow.Add(5 * time.Hour)
 	fleet := []Account{
 		account("a", 30, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
-		account("b", 60, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
+		account("b", 100, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
 		account("c", 0, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
 	}
 	plan := Decide(Input{Now: testNow, Accounts: fleet})
 	if plan.Claim == nil || plan.Claim.AccountID != "b" || plan.Claim.Trigger != TriggerExpiry {
-		t.Fatalf("claim = %+v, want expiry claim on b (most usage)", plan.Claim)
+		t.Fatalf("claim = %+v, want expiry claim on the fully used b", plan.Claim)
 	}
-	fleet[1].Weekly.Used, fleet[0].Weekly.Used = 0, 0
+	// Open allowance is used first: partly used accounts wait for the last call.
+	fleet[1].Weekly.Used, fleet[0].Weekly.Used = 99, 60
 	if plan = Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim != nil {
-		t.Fatalf("claim = %+v, want none with nothing to clear", plan.Claim)
+		t.Fatalf("claim = %+v, want none while allowance is open", plan.Claim)
 	}
-	fleet[0].Weekly.Used = 40
+	if plan = Decide(Input{Now: soon.Add(-LastCall + time.Minute), Accounts: fleet}); plan.Claim == nil || plan.Claim.Trigger != TriggerLastCall {
+		t.Fatalf("claim = %+v, want the last call", plan.Claim)
+	}
+	fleet[0].Weekly.Used = 100
 	fleet[0].Grants[0].EndsAt = testNow.Add(time.Minute)
 	if plan = Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim != nil {
 		t.Fatalf("claim = %+v, want none inside the expiry cutoff", plan.Claim)
@@ -231,8 +235,8 @@ func TestExpiryScoresOnlyClearedWindows(t *testing.T) {
 func TestPendingAccountIsQuarantinedOnly(t *testing.T) {
 	soon := testNow.Add(5 * time.Hour)
 	fleet := []Account{
-		account("a", 50, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
-		account("b", 40, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
+		account("a", 100, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
+		account("b", 100, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
 	}
 	fleet[0].Pending = true
 	plan := Decide(Input{Now: testNow, Accounts: fleet})
@@ -347,5 +351,80 @@ func TestSessionBlockedNeedsAKnownLaterRenewal(t *testing.T) {
 	a.Session = Window{Known: true, Used: 100, ObservedAt: testNow}
 	if !sessionFull(a, testNow) {
 		t.Fatal("full session without a renewal time is not excluded as a target")
+	}
+}
+
+// lastCallFleet has three accounts whose weekly grant ends in 20 minutes, in
+// states that keep the ordinary expiry rule from spending any of them.
+func lastCallFleet() []Account {
+	ends := testNow.Add(8 * time.Minute)
+	unhealthy := account("a", 100, 3*24*time.Hour, 0, weeklyGrant("full", ends))
+	unhealthy.Healthy = false
+	unused := account("b", 0, 3*24*time.Hour, 0, weeklyGrant("full", ends))
+	unused.Weekly.ObservedAt = testNow.Add(-2 * time.Hour) // stale usage
+	busy := account("c", 60, 3*24*time.Hour, 0, weeklyGrant("full", ends))
+	busy.Session = Window{Known: true, Used: 100, ResetAt: testNow.Add(3 * time.Hour), ObservedAt: testNow}
+	busy.Unrecovered = true
+	busy.LastClaimAt = testNow.Add(-time.Minute)
+	return []Account{unhealthy, unused, busy}
+}
+
+func TestLastCallSpendsWhateverTheLocalState(t *testing.T) {
+	fleet := lastCallFleet()
+	if c := expiryTarget(Input{Now: testNow, Accounts: fleet}); c != nil {
+		t.Fatalf("ordinary expiry claim = %+v; the fixture must defeat it", c)
+	}
+	for i := range fleet {
+		in := Input{Now: testNow, Accounts: fleet[i : i+1]}
+		plan := Decide(in)
+		if plan.Claim == nil || plan.Claim.AccountID != fleet[i].ID || plan.Claim.Trigger != TriggerLastCall {
+			t.Fatalf("account %s: claim = %+v, want last call", fleet[i].ID, plan.Claim)
+		}
+	}
+	// Before the last call opens nothing is forced.
+	if plan := Decide(Input{Now: testNow.Add(-3 * time.Minute), Accounts: fleet}); plan.Claim != nil {
+		t.Fatalf("claim %+v before the last call", plan.Claim)
+	}
+}
+
+func TestLastCallKeepsProviderConditionsAndPending(t *testing.T) {
+	for name, mutate := range map[string]func(*Account){
+		"ineligible": func(a *Account) { a.Eligible = false },
+		"cooldown":   func(a *Account) { a.CooldownUntil = testNow.Add(time.Hour) },
+		"spent":      func(a *Account) { a.Grants[0].ResetsLeft = 0 },
+		"blocked":    func(a *Account) { a.Grants[0].Blocked = true },
+		"not usable": func(a *Account) { a.Grants[0].UsableNow = false },
+		"cutoff":     func(a *Account) { a.Grants[0].EndsAt = testNow.Add(ExpiryCutoff) },
+		"pending":    func(a *Account) { a.Pending = true },
+	} {
+		a := lastCallFleet()[0]
+		a.Grants = append([]Grant(nil), a.Grants...)
+		mutate(&a)
+		if plan := Decide(Input{Now: testNow, Accounts: []Account{a}}); plan.Claim != nil {
+			t.Fatalf("%s: claim = %+v", name, plan.Claim)
+		}
+	}
+}
+
+func TestLastCallFailedAccountNeverStarvesOthers(t *testing.T) {
+	fleet := lastCallFleet()
+	fleet[0].BackoffUntil = testNow.Add(time.Hour)
+	plan := Decide(Input{Now: testNow, Accounts: fleet})
+	if plan.Claim == nil || plan.Claim.AccountID != "b" {
+		t.Fatalf("claim = %+v, want b before the refused a", plan.Claim)
+	}
+	// Alone, the refused account is still retried.
+	plan = Decide(Input{Now: testNow, Accounts: fleet[:1]})
+	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.Trigger != TriggerLastCall {
+		t.Fatalf("claim = %+v, want a retried", plan.Claim)
+	}
+}
+
+func TestLastCallPrecedesNeed(t *testing.T) {
+	fleet := exhaustedFleet()
+	fleet[0].Grants = append(fleet[0].Grants, weeklyGrant("ending", testNow.Add(5*time.Minute)))
+	plan := Decide(Input{Now: testNow, Accounts: fleet, ClaudeDemandAt: testNow})
+	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.GrantID != "ending" || plan.Claim.Trigger != TriggerLastCall {
+		t.Fatalf("claim = %+v, want the ending grant first", plan.Claim)
 	}
 }

@@ -7,7 +7,11 @@
 // matching request arrived recently. It is spent on the exhausted account whose
 // natural reset is furthest away, which leaves the restored allowance the longest
 // time to be used. A grant that would otherwise expire unused is spent in its
-// last hours on an account with usage to clear, because doing so costs nothing.
+// last hours on an account whose allowance it restores is fully used, since
+// that account cannot serve anyway. Any other expiring grant waits for its last
+// minutes, so the allowance still open is used first, and is then spent
+// whatever the account's local state, so no grant the provider still accepts
+// expires unused.
 package claudereset
 
 import (
@@ -40,6 +44,7 @@ const (
 	TriggerWeeklyNeed = "weekly_need"
 	TriggerFableNeed  = "fable_need"
 	TriggerExpiry     = "expiry"
+	TriggerLastCall   = "last_call"
 )
 
 // Tuning. Usage is measured in percentage points of one account's window, so
@@ -59,13 +64,19 @@ const (
 	DemandWindow = 15 * time.Minute
 	// ExpiryGuard raises the inventory refresh rate before a grant expires.
 	ExpiryGuard = 24 * time.Hour
-	// ExpiryFinal is the window before a grant's end in which it is spent.
-	// Spending later clears more usage; the window leaves room for retries.
+	// ExpiryFinal is the window before a grant's end in which it is spent on
+	// an account whose restored allowance is fully used (ExpiryFullUsed).
 	ExpiryFinal = 6 * time.Hour
+	// LastCall is the final stretch before a grant's end in which it is spent
+	// unconditionally: only the provider's own conditions are checked, so local
+	// health, holds, usage, 5-hour limits and earlier failures never let it
+	// expire unused. Claims are retried each minute until ExpiryCutoff.
+	LastCall = 10 * time.Minute
 	// ExpiryCutoff stops claims this close to a grant's end.
 	ExpiryCutoff = 2 * time.Minute
-	// ExpiryMinClear is the usage an expiring grant must have to clear.
-	ExpiryMinClear = 1.0
+	// ExpiryFullUsed is the usage at which an expiring grant is spent before
+	// its last call: below it, the open allowance is used up first.
+	ExpiryFullUsed = 100.0
 	// NeedSettle separates need-triggered claims, so the next decision sees the
 	// restored allowance.
 	NeedSettle = 10 * time.Minute
@@ -253,7 +264,9 @@ func Decide(in Input) Plan {
 			plan.Fable.State, plan.Fable.Reason = StateNoGrant, reason
 		}
 	}
-	if plan.Claim == nil {
+	if last := lastCallTarget(in); last != nil {
+		plan.Claim = last
+	} else if plan.Claim == nil {
 		plan.Claim = expiryTarget(in)
 	}
 	return plan
@@ -516,7 +529,8 @@ func cleared(a Account, g Grant, now time.Time) (float64, bool) {
 }
 
 // expiryTarget spends a grant in its last hours when it would otherwise expire
-// unused and still clears usage.
+// unused and the allowance it restores is fully used: the weekly window for a
+// grant that clears it, else the Fable window.
 func expiryTarget(in Input) *Claim {
 	now := in.Now
 	var best *candidate
@@ -532,7 +546,7 @@ func expiryTarget(in Input) *Claim {
 				continue
 			}
 			used, ok := cleared(a, g, now)
-			if !ok || used < ExpiryMinClear {
+			if !ok || !fullyUsed(a, g) {
 				continue
 			}
 			c := candidate{account: a, grant: g, score: used}
@@ -546,4 +560,80 @@ func expiryTarget(in Input) *Claim {
 	}
 	return &Claim{AccountID: best.account.ID, GrantID: best.grant.ID, Class: best.grant.Class, Trigger: TriggerExpiry,
 		Reason: fmt.Sprintf("grant expires %s unused otherwise; clears %.0f%% usage", best.grant.EndsAt.UTC().Format(time.RFC3339), best.score)}
+}
+
+func fullyUsed(a Account, g Grant) bool {
+	if g.ClearsWeek {
+		return a.Weekly.Used >= ExpiryFullUsed
+	}
+	return g.ClearsFable && a.Fable.Used >= ExpiryFullUsed
+}
+
+// LastCallUsable reports whether grant g on account a may be spent by the last
+// call now: it ends within LastCall, the provider still accepts it, and no
+// unresolved claim on the account may already have spent it. Local state
+// (health, holds, force-account, usage, 5-hour limits, failure backoff, claim
+// settling) is deliberately ignored, since the grant is lost otherwise.
+func LastCallUsable(a Account, g Grant, now time.Time) bool {
+	switch {
+	case g.EndsAt.IsZero() || g.EndsAt.Sub(now) > LastCall || g.EndsAt.Sub(now) <= ExpiryCutoff:
+		return false
+	case !a.Eligible, !a.CooldownUntil.IsZero() && a.CooldownUntil.After(now):
+		return false
+	case g.Class == ClassUnsupported, g.ResetsLeft <= 0, g.Paused, !g.UsableNow, g.Blocked:
+		return false
+	case !g.StartsAt.IsZero() && g.StartsAt.After(now):
+		return false
+	case g.RequiresLimit && !a.AtLimit:
+		return false
+	}
+	return !a.Pending
+}
+
+// LastCallClaims lists every grant in its last minutes, to be spent
+// unconditionally. Accounts without a recent failed claim go first, so one
+// account the provider keeps refusing never delays the others; then the grant
+// that ends first.
+func LastCallClaims(in Input) []Claim {
+	now := in.Now
+	type due struct {
+		candidate
+		backoff bool
+	}
+	var all []due
+	for _, a := range in.Accounts {
+		backoff := !a.BackoffUntil.IsZero() && a.BackoffUntil.After(now)
+		for _, g := range a.Grants {
+			if LastCallUsable(a, g, now) {
+				all = append(all, due{candidate{account: a, grant: g}, backoff})
+			}
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if a.backoff != b.backoff {
+			return !a.backoff
+		}
+		if endsBefore(a.grant, b.grant) != endsBefore(b.grant, a.grant) {
+			return endsBefore(a.grant, b.grant)
+		}
+		if a.account.ID != b.account.ID {
+			return a.account.ID < b.account.ID
+		}
+		return a.grant.ID < b.grant.ID
+	})
+	out := make([]Claim, 0, len(all))
+	for _, d := range all {
+		out = append(out, Claim{AccountID: d.account.ID, GrantID: d.grant.ID, Class: d.grant.Class, Trigger: TriggerLastCall,
+			Reason: fmt.Sprintf("last call: grant expires %s; spent unconditionally so it is not lost", d.grant.EndsAt.UTC().Format(time.RFC3339))})
+	}
+	return out
+}
+
+// lastCallTarget is the first grant the last call spends.
+func lastCallTarget(in Input) *Claim {
+	if claims := LastCallClaims(in); len(claims) > 0 {
+		return &claims[0]
+	}
+	return nil
 }
