@@ -12,6 +12,8 @@ class Protected(unittest.TestCase):
                      'sdk/auth/codex.go', 'internal/watcher/synthesizer/file.go', 'ops/idle-deploy/main.py',
                      'sdk/cliproxy/service_account_policy.go', 'internal/api/server_account_policy.go',
                      'internal/api/handlers/management/account_policy_companion.go', 'config.example.yaml',
+                     'internal/claudereset/decide.go', 'sdk/cliproxy/service_claude_reset.go',
+                     'sdk/cliproxy/claude_reset_observe.go',
                      'go.mod', 'go.sum'):
             self.assertTrue(bc.protected(path), path)
 

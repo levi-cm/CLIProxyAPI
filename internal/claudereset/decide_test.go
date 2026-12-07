@@ -186,7 +186,7 @@ func TestFableNeedNeverSpendsWeeklyGrant(t *testing.T) {
 	}
 }
 
-func TestExpiringGrantIsSpentInItsLastHours(t *testing.T) {
+func TestExpiringGrantIsSpentOnceFullyUsed(t *testing.T) {
 	soon := testNow.Add(5 * time.Hour)
 	fleet := []Account{
 		account("a", 30, 3*24*time.Hour, 0, weeklyGrant("full", soon)),
@@ -210,9 +210,16 @@ func TestExpiringGrantIsSpentInItsLastHours(t *testing.T) {
 	if plan = Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim != nil {
 		t.Fatalf("claim = %+v, want none inside the expiry cutoff", plan.Claim)
 	}
-	fleet[0].Grants[0].EndsAt = testNow.Add(10 * time.Hour)
+	// A fully used account spends a grant that ends before its renewal at
+	// once, however far off the grant's end is.
+	fleet[0].Grants[0].EndsAt = testNow.Add(2 * 24 * time.Hour)
+	if plan = Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.Trigger != TriggerExpiry {
+		t.Fatalf("claim = %+v, want an immediate expiry claim on the fully used a", plan.Claim)
+	}
+	// Not when the account renews before the grant ends: the last call does.
+	fleet[0].Weekly.ResetAt = testNow.Add(24 * time.Hour)
 	if plan = Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim != nil {
-		t.Fatalf("claim = %+v, want none before the final hours", plan.Claim)
+		t.Fatalf("claim = %+v, want none: a renews before its grant ends", plan.Claim)
 	}
 }
 
@@ -354,7 +361,7 @@ func TestSessionBlockedNeedsAKnownLaterRenewal(t *testing.T) {
 	}
 }
 
-// lastCallFleet has three accounts whose weekly grant ends in 20 minutes, in
+// lastCallFleet has three accounts whose weekly grant ends in 8 minutes, in
 // states that keep the ordinary expiry rule from spending any of them.
 func lastCallFleet() []Account {
 	ends := testNow.Add(8 * time.Minute)
@@ -382,7 +389,7 @@ func TestLastCallSpendsWhateverTheLocalState(t *testing.T) {
 		}
 	}
 	// Before the last call opens nothing is forced.
-	if plan := Decide(Input{Now: testNow.Add(-3 * time.Minute), Accounts: fleet}); plan.Claim != nil {
+	if plan := Decide(Input{Now: testNow.Add(-LastCall), Accounts: fleet}); plan.Claim != nil {
 		t.Fatalf("claim %+v before the last call", plan.Claim)
 	}
 }
@@ -426,5 +433,68 @@ func TestLastCallPrecedesNeed(t *testing.T) {
 	plan := Decide(Input{Now: testNow, Accounts: fleet, ClaudeDemandAt: testNow})
 	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.GrantID != "ending" || plan.Claim.Trigger != TriggerLastCall {
 		t.Fatalf("claim = %+v, want the ending grant first", plan.Claim)
+	}
+}
+
+// A pending claim on one grant holds back only that grant in the last call.
+func TestLastCallPendingIsPerGrant(t *testing.T) {
+	ends := testNow.Add(8 * time.Minute)
+	a := account("a", 60, 3*24*time.Hour, 100, weeklyGrant("full", ends))
+	a.Pending = true
+	a.PendingGrants = map[string]bool{"fable-only": true}
+	if claims := LastCallClaims(Input{Now: testNow, Accounts: []Account{a}}); len(claims) != 1 || claims[0].GrantID != "full" {
+		t.Fatalf("claims = %+v, want the full reset despite another grant's pending claim", claims)
+	}
+	a.PendingGrants["full"] = true
+	if claims := LastCallClaims(Input{Now: testNow, Accounts: []Account{a}}); len(claims) != 0 {
+		t.Fatalf("claims = %+v, want none: the grant's own claim is resent instead", claims)
+	}
+}
+
+// A fully used account's expiring grant goes before a need claim that would
+// draw on another account's grant that lasts.
+func TestExpiringGrantPrecedesNeed(t *testing.T) {
+	fleet := []Account{
+		account("a", 100, 3*24*time.Hour, 0, weeklyGrant("expiring", testNow.Add(2*24*time.Hour))),
+		account("b", 99, 5*24*time.Hour, 0, weeklyGrant("long-lived", testNow.Add(30*24*time.Hour))),
+	}
+	plan := Decide(Input{Now: testNow, Accounts: fleet, ClaudeDemandAt: testNow})
+	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.Trigger != TriggerExpiry {
+		t.Fatalf("claim = %+v, want the expiring grant on a before b's lasting one", plan.Claim)
+	}
+}
+
+// The last call opens 20 minutes before a grant ends, not earlier.
+func TestLastCallOpensTwentyMinutesBeforeTheEnd(t *testing.T) {
+	ends := testNow.Add(20 * time.Minute)
+	fleet := []Account{account("a", 60, 3*24*time.Hour, 0, weeklyGrant("full", ends))}
+	if plan := Decide(Input{Now: ends.Add(-21 * time.Minute), Accounts: fleet}); plan.Claim != nil {
+		t.Fatalf("claim = %+v, want none 21 minutes before the end", plan.Claim)
+	}
+	if plan := Decide(Input{Now: ends.Add(-19 * time.Minute), Accounts: fleet}); plan.Claim == nil || plan.Claim.Trigger != TriggerLastCall {
+		t.Fatalf("claim = %+v, want the last call 19 minutes before the end", plan.Claim)
+	}
+}
+
+// Immediate spend needs a fresh read of the full window.
+func TestImmediateSpendIgnoresStaleFullUse(t *testing.T) {
+	a := account("a", 100, 3*24*time.Hour, 0, weeklyGrant("full", testNow.Add(2*24*time.Hour)))
+	a.Weekly.ObservedAt = testNow.Add(-2 * time.Hour)
+	if plan := Decide(Input{Now: testNow, Accounts: []Account{a}}); plan.Claim != nil {
+		t.Fatalf("claim = %+v, want none on a stale 100%% read", plan.Claim)
+	}
+}
+
+// A grant claimed after the account's last read is not claimed again in its
+// last call until a later read shows resets left.
+func TestLastCallWaitsForAReadAfterAClaim(t *testing.T) {
+	a := account("a", 60, 3*24*time.Hour, 0, weeklyGrant("full", testNow.Add(8*time.Minute)))
+	a.GrantClaimedAt = map[string]time.Time{"full": testNow}
+	if claims := LastCallClaims(Input{Now: testNow, Accounts: []Account{a}}); len(claims) != 0 {
+		t.Fatalf("claims = %+v, want none on a read older than the claim", claims)
+	}
+	a.ObservedAt = testNow.Add(time.Second)
+	if claims := LastCallClaims(Input{Now: testNow, Accounts: []Account{a}}); len(claims) != 1 {
+		t.Fatalf("claims = %+v, want the grant once a later read lists it", claims)
 	}
 }

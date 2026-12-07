@@ -305,10 +305,15 @@ cases:
 - **Fable need.** The same check for the Fable window (`7d_oi`), with a
   refused Fable request. Only Fable grants are spent, on a Fable-exhausted account that has
   weekly allowance left right now, because Fable also draws the weekly window.
-- **Expiry.** In the last 6 hours before a grant ends, it is spent if the exact
-  windows it clears hold at least 1% usage and none of them renews before the
-  grant ends. An expiring grant costs nothing. Inventory reads speed up 24
-  hours ahead.
+- **Expiry.** A grant that ends before the windows it clears renew is spent as
+  soon as those windows are fully used (100%), on a fresh verified read; an
+  account at 75% or more is read every 5 minutes for it. Any other expiring
+  grant waits for its **last call**, the final 20 minutes before it ends, so
+  open allowance is used first. The last call reads the account every minute
+  and claims each due grant until 2 minutes before the end, whatever the
+  account's local state (health, holds, force-account, usage, backoff); only
+  the provider's own conditions, or an unresolved claim on that grant, stop
+  it. Inventory reads speed up 24 hours ahead.
 
 **Safety rules:**
 - While routing is forced to one credential (`force-account`), no other

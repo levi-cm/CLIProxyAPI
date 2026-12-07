@@ -607,8 +607,17 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	next.ObservedAt = next.ObservedAt.UTC()
 	next.InventoryObservedAt = next.InventoryObservedAt.UTC()
 	if code := s.state.WriteFailures[id.CredentialID]; code != "" {
-		next.WritesDisabled = true
-		next.LastError = code
+		if next.WritesDisabled || next.LastError != "" || code == "consume_schema_changed" {
+			next.WritesDisabled = true
+			next.LastError = code
+		} else {
+			// A clean discovery disproves a failure that a discovery reported
+			// (identity, usage or inventory format), as a stray error page can.
+			// Kept for good, it would let every later credit of the account
+			// expire. A changed consume answer stays: no read disproves it.
+			delete(s.state.WriteFailures, id.CredentialID)
+			log.WithFields(log.Fields{"auth": id.CredentialID, "code": code}).Warn("account policy: write failure cleared after a clean discovery; redemption resumes")
+		}
 	}
 	for i := range next.Buckets {
 		next.Buckets[i].ObservedAt = next.Buckets[i].ObservedAt.UTC()

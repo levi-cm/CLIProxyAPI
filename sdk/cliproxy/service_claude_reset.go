@@ -2,6 +2,8 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -52,9 +54,18 @@ func (c claudeResetClient) client(a *coreauth.Auth) *claudeauth.ClaudeAuth {
 func (c claudeResetClient) Status(ctx context.Context, a *coreauth.Auth, accessToken string) (claudereset.Observation, http.Header, error) {
 	usage, err := c.client(a).FetchOAuthUsageWithResets(ctx, accessToken)
 	if err != nil {
-		return claudereset.Observation{}, nil, err
+		return claudereset.Observation{}, nil, claudeResetReadErr(err)
 	}
 	return claudeResetObservation(usage, time.Now()), usage.RateLimitHeaders(), nil
+}
+
+// claudeResetReadErr marks a usage read the provider refused for the access
+// token, so the controller renews the token.
+func claudeResetReadErr(err error) error {
+	if errors.Is(err, claudeauth.ErrResetTokenRejected) {
+		return fmt.Errorf("%w: %w", coreauth.ErrClaudeResetTokenRejected, err)
+	}
+	return err
 }
 
 func (c claudeResetClient) Identity(ctx context.Context, a *coreauth.Auth, accessToken string) (string, string, error) {

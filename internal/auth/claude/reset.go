@@ -55,6 +55,10 @@ var (
 // caller must retry with the same request ID or reconcile from the inventory.
 var ErrResetOutcomeUnknown = errors.New("claude reset claim outcome is unknown")
 
+// ErrResetTokenRejected marks a reset-program read the provider refused for
+// the access token (401 or 403).
+var ErrResetTokenRejected = errors.New("claude access token rejected")
+
 // ResetGrant is one reset grant. Clears names the usage windows it empties,
 // for example "seven_day" (weekly) or "seven_day_overage_included" (Fable).
 type ResetGrant struct {
@@ -107,6 +111,10 @@ func (o *ClaudeAuth) OAuthProfileForResets(ctx context.Context, accessToken stri
 // reset-grant inventory. It never spends anything.
 func (o *ClaudeAuth) FetchOAuthUsageWithResets(ctx context.Context, accessToken string) (*Usage, error) {
 	body, status, errDo := o.doResetRequest(ctx, http.MethodGet, UsageWithResetsURL, accessToken, nil)
+	// The status decides even when the body could not be read.
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: fetch Claude OAuth usage failed with status %d", ErrResetTokenRejected, status)
+	}
 	if errDo != nil {
 		return nil, errDo
 	}

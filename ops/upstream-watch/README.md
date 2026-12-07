@@ -103,6 +103,8 @@ only be proposed. `ops/upstream-watch/batch_check.py` implements this list
 - `sdk/cliproxy/auth/**` (selector, conductor, cooldown, scheduler, leases, account policy)
 - `internal/accountpolicy*/**`, `sdk/cliproxy/service_account_policy.go`,
   `internal/api/server_account_policy.go`, `internal/api/handlers/management/account_policy*.go`
+- `internal/claudereset/**`, `sdk/cliproxy/service_claude_reset.go`,
+  `sdk/cliproxy/claude_reset_observe.go` (Claude reset redemption)
 - `internal/config/**`, `sdk/config/**`, `config.example.yaml` (defaults)
 - `internal/registry/**` (model and provider resolution feeds routing)
 - `internal/store/**`, `internal/auth/**`, `sdk/auth/**`, `internal/watcher/**` (credential identity, refresh and synthesis)

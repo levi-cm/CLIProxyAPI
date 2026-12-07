@@ -289,7 +289,12 @@ type History struct {
 	NeedClaims24h   int
 	BackoffUntil    map[string]time.Time
 	Pending         map[string]bool
-	LastClaimAt     map[string]time.Time
+	// PendingGrants lists, per account, the grants with an unresolved claim.
+	PendingGrants map[string]map[string]bool
+	// GrantClaimAt is, per account and grant, the latest claim that may have
+	// spent it.
+	GrantClaimAt map[string]map[string]time.Time
+	LastClaimAt  map[string]time.Time
 	// Unrecovered marks spent resets whose local recovery has not confirmed
 	// the restored allowance yet.
 	Unrecovered map[string]bool
@@ -299,13 +304,17 @@ type History struct {
 // spent a reset (pending or unresolved) counts against the settle period and
 // the daily cap, so an unconfirmed reset never leads to extra spending.
 func Summarize(ops []Operation, now time.Time) History {
-	h := History{BackoffUntil: map[string]time.Time{}, Pending: map[string]bool{}, LastClaimAt: map[string]time.Time{}, Unrecovered: map[string]bool{}}
+	h := History{BackoffUntil: map[string]time.Time{}, Pending: map[string]bool{}, PendingGrants: map[string]map[string]bool{}, GrantClaimAt: map[string]map[string]time.Time{}, LastClaimAt: map[string]time.Time{}, Unrecovered: map[string]bool{}}
 	for _, op := range ops {
 		key := AccountKey(op.AccountUUID, op.CredentialID)
 		at := op.UpdatedAt
 		if op.State == OpPending {
 			at = op.CreatedAt
 			h.Pending[key] = true
+			if h.PendingGrants[key] == nil {
+				h.PendingGrants[key] = map[string]bool{}
+			}
+			h.PendingGrants[key][op.GrantID] = true
 		}
 		if op.State == OpDone && !op.Recovered && now.Before(RecoveryUntil(op)) {
 			h.Unrecovered[key] = true
@@ -313,6 +322,12 @@ func Summarize(ops []Operation, now time.Time) History {
 		if op.mayHaveSpent() {
 			if at.After(h.LastClaimAt[key]) {
 				h.LastClaimAt[key] = at
+			}
+			if h.GrantClaimAt[key] == nil {
+				h.GrantClaimAt[key] = map[string]time.Time{}
+			}
+			if at.After(h.GrantClaimAt[key][op.GrantID]) {
+				h.GrantClaimAt[key][op.GrantID] = at
 			}
 			if op.Trigger == TriggerWeeklyNeed || op.Trigger == TriggerFableNeed {
 				if at.After(h.LastNeedClaimAt) {

@@ -43,6 +43,13 @@ const (
 	claudeResetDropPoints = 10.0
 )
 
+// A busy redemption lock is retried every claudeResetLockRetry, up to
+// claudeResetLockAttempts tries (about 30s) per tick. Tests shorten the wait.
+var (
+	claudeResetLockRetry    = 2 * time.Second
+	claudeResetLockAttempts = 15
+)
+
 // ClaudeResetClient talks to Anthropic's reset program for one account.
 type ClaudeResetClient interface {
 	// Status reads usage and the reset inventory, plus the same usage rendered
@@ -564,14 +571,19 @@ func (c *claudeResetController) tick(ctx context.Context) {
 	// Passive usage only decides when to read early; decisions use verified reads.
 	if allowed && (c.near(plan) || c.near(c.estimate(auths))) {
 		now = c.now()
-		c.refresh(ctx, auths, func(e claudeResetStatusEntry) bool { return now.Sub(e.obs.ObservedAt) >= claudeResetNearAge })
+		c.refresh(ctx, auths, func(e claudeResetStatusEntry) bool {
+			age := now.Sub(e.obs.ObservedAt)
+			// In a last call every minute counts: such accounts are read each
+			// tick, so a grant the provider accepts again is seen at once.
+			return age >= claudeResetNearAge || age >= claudeResetTick/2 && inLastCall(e.obs, now)
+		})
 		auths = c.claudeAuths()
 		plan = c.evaluate(auths, "")
 	}
 	if !allowed || ctx.Err() != nil || (plan.Claim == nil && !c.hasJournalWork()) {
 		return
 	}
-	unlock, err := c.opts.Lock()
+	unlock, err := c.lock(ctx)
 	if err != nil {
 		log.Debugf("claude reset: redemption lock unavailable: %v", err)
 		return
@@ -598,6 +610,25 @@ func (c *claudeResetController) tick(ctx context.Context) {
 		return
 	}
 	c.claim(ctx, *plan.Claim)
+}
+
+// lock takes the redemption lock. Codex redemption and the deployment runner
+// hold it only briefly, so a busy lock is retried for a while instead of
+// costing the whole tick: the last call has few ticks.
+func (c *claudeResetController) lock(ctx context.Context) (func(), error) {
+	for attempt := 1; ; attempt++ {
+		unlock, err := c.opts.Lock()
+		if err == nil || attempt >= claudeResetLockAttempts {
+			return unlock, err
+		}
+		timer := time.NewTimer(claudeResetLockRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *claudeResetController) gateOpen() bool {
@@ -646,9 +677,29 @@ func (c *claudeResetController) near(plan claudereset.Plan) bool {
 	now := c.now()
 	for _, e := range c.statuses {
 		for _, g := range e.obs.Grants {
-			if !g.EndsAt.IsZero() && g.ResetsLeft > 0 && g.EndsAt.Sub(now) <= claudereset.ExpiryGuard {
+			if g.EndsAt.IsZero() || g.ResetsLeft <= 0 || !g.EndsAt.After(now) {
+				continue
+			}
+			if g.EndsAt.Sub(now) <= claudereset.ExpiryGuard {
 				return true
 			}
+			// A grant that ends before its account renews is spent as soon as
+			// the account is fully used: a nearly used one is read often.
+			if g.ClearsWeek && e.obs.Weekly.ResetAt.After(g.EndsAt) && e.obs.Weekly.Used >= 100-limit ||
+				g.ClearsFable && e.obs.Fable.ResetAt.After(g.EndsAt) && e.obs.Fable.Used >= 100-limit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inLastCall reports whether obs lists a grant with resets left whose last
+// call is open or opens within a tick.
+func inLastCall(obs claudereset.Observation, now time.Time) bool {
+	for _, g := range obs.Grants {
+		if g.ResetsLeft > 0 && g.EndsAt.After(now) && g.EndsAt.Sub(now) <= claudereset.LastCall+claudeResetTick {
+			return true
 		}
 	}
 	return false
@@ -755,7 +806,9 @@ func (c *claudeResetController) refresh(ctx context.Context, auths []*Auth, due 
 		e, ok := c.statuses[a.ID]
 		c.mu.Unlock()
 		retryAfter := time.Minute
-		if e.err != "" {
+		// A failed read is retried less often, but never in a last call,
+		// where each minute is an attempt.
+		if e.err != "" && !inLastCall(e.obs, c.now()) {
 			retryAfter = claudeResetNearAge
 		}
 		same := ok && e.epoch == a.RegistrationEpoch && e.account == account && e.org == org && e.bearer == claudeResetBearerKey(authAccessToken(a))
@@ -781,7 +834,14 @@ func (c *claudeResetController) readableToken(ctx context.Context, a *Auth) (*Au
 	last := c.tokenTried[a.ID]
 	c.mu.Unlock()
 	expiring := !a.HasValidAccessToken(now.Add(2 * time.Minute))
-	rejected := soon && (hasUnauthorizedAuthFailure(a) || e.err != "")
+	// A rejected token is renewed near a last call, and on an account never
+	// read yet: after a restart no grant is known, so "near" cannot be told.
+	// There only the token checks count (a 401 on the credential, a failed
+	// identity check of the token, a 401/403 from the usage endpoint), not a
+	// busy or failing usage endpoint. Renewals stay at most every 5 minutes.
+	unauthorized := hasUnauthorizedAuthFailure(a)
+	rejected := soon && (unauthorized || e.err != "") ||
+		e.obs.ObservedAt.IsZero() && (unauthorized || e.err == claudeResetErrTokenIdentity || e.err == claudeResetErrTokenRejected)
 	spacing := claudeResetNearAge
 	switch {
 	case expiring && soon:
@@ -809,6 +869,18 @@ func (c *claudeResetController) readableToken(ctx context.Context, a *Auth) (*Au
 	}
 	return refreshed, true
 }
+
+// claudeResetErrTokenIdentity is the read error of a token the provider does
+// not accept for the credential's identity, such as a revoked one.
+const claudeResetErrTokenIdentity = "token identity does not match the credential"
+
+// claudeResetErrTokenRejected is the read error of a token the usage endpoint
+// refused (401 or 403).
+const claudeResetErrTokenRejected = "access token rejected by the usage endpoint"
+
+// ErrClaudeResetTokenRejected marks a ClaudeResetClient read refused for the
+// access token, so the controller can renew it.
+var ErrClaudeResetTokenRejected = errors.New("claude reset: access token rejected")
 
 // claudeResetLastCallLead starts reading accounts outside routing this long
 // before their grants' last call, so a verified read is ready when it opens.
@@ -879,7 +951,7 @@ func (c *claudeResetController) readStatus(ctx context.Context, a *Auth, wantAcc
 	}
 	bearer, ok := c.bearerIdentity(ctx, a, token)
 	if !ok || bearer.account != account || bearer.org != org {
-		c.setStatusError(a.ID, "token identity does not match the credential")
+		c.setStatusError(a.ID, claudeResetErrTokenIdentity)
 		return claudereset.Observation{}, false
 	}
 	callCtx, cancel := context.WithTimeout(ctx, claudeResetCallTimeout)
@@ -887,7 +959,11 @@ func (c *claudeResetController) readStatus(ctx context.Context, a *Auth, wantAcc
 	cancel()
 	if err != nil {
 		log.Debugf("claude reset: inventory read failed for %s: %v", a.ID, err)
-		c.setStatusError(a.ID, "inventory read failed")
+		msg := "inventory read failed"
+		if errors.Is(err, ErrClaudeResetTokenRejected) {
+			msg = claudeResetErrTokenRejected
+		}
+		c.setStatusError(a.ID, msg)
 		return claudereset.Observation{}, false
 	}
 	obs.ObservedAt = started
@@ -941,6 +1017,20 @@ func (c *claudeResetController) accounts(auths []*Auth, history claudereset.Hist
 		for _, key := range []string{claudereset.AccountKey(account, a.ID), claudereset.AccountKey("", a.ID)} {
 			if history.Pending[key] {
 				acct.Pending = true
+			}
+			for grant := range history.PendingGrants[key] {
+				if acct.PendingGrants == nil {
+					acct.PendingGrants = map[string]bool{}
+				}
+				acct.PendingGrants[grant] = true
+			}
+			for grant, at := range history.GrantClaimAt[key] {
+				if acct.GrantClaimedAt == nil {
+					acct.GrantClaimedAt = map[string]time.Time{}
+				}
+				if at.After(acct.GrantClaimedAt[grant]) {
+					acct.GrantClaimedAt[grant] = at
+				}
 			}
 			if history.Unrecovered[key] {
 				acct.Unrecovered = true
@@ -1361,7 +1451,10 @@ func (c *claudeResetController) submit(ctx context.Context, t claimTarget, op cl
 		return
 	}
 	deadline := op.CreatedAt.Add(claudereset.ClaimRetryWindow)
-	if !c.gateOpen() || !c.unchanged(t, op.Trigger != claudereset.TriggerLastCall) || c.poolChanged(t, op) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge {
+	// A claim whose grant has reached its last call is sent on last-call terms,
+	// whatever first triggered it.
+	lastCall := op.Trigger == claudereset.TriggerLastCall || c.lastCallDue(op.CredentialID, op.GrantID, op.ID)
+	if !c.gateOpen() || !c.unchanged(t, !lastCall) || (!lastCall && c.poolChanged(t, op)) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge {
 		if op.Attempts == 1 {
 			op.State, op.Result, op.UpdatedAt = claudereset.OpFailed, claudereset.ResultNotSent, c.now()
 			_ = c.saveOp(op)
@@ -1456,7 +1549,7 @@ func (c *claudeResetController) recoverPending(ctx context.Context) {
 		now := c.now()
 		age := now.Sub(op.CreatedAt)
 		every := claudeResetRetryEvery
-		if op.Trigger == claudereset.TriggerLastCall {
+		if op.Trigger == claudereset.TriggerLastCall || c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
 			// Every tick: the cutoff leaves few attempts.
 			every = claudeResetRetryEvery / 2
 		}
@@ -1474,13 +1567,16 @@ func (c *claudeResetController) recoverPending(ctx context.Context) {
 				c.settle(ctx, op, claudereset.OpFailed, claudereset.ResultNotConsumed)
 				continue
 			case known:
+				// Several grants can be in their last call at once, so the
+				// resend only needs this grant to still qualify, not to be the
+				// one the decision would pick first. That holds for a claim
+				// first made on another trigger too: the decision now names the
+				// last call, so the trigger check below would strand it.
+				if c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
+					c.submit(ctx, t, op)
+					continue
+				}
 				if op.Trigger == claudereset.TriggerLastCall {
-					// Several grants can be in their last call at once, so the
-					// resend only needs this grant to still qualify, not to be
-					// the one the decision would pick first.
-					if c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
-						c.submit(ctx, t, op)
-					}
 					continue
 				}
 				replanned, views := c.evaluatePool(c.claudeAuths(), op.ID)

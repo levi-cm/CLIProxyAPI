@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	log "github.com/sirupsen/logrus"
 )
 
 func unresolved(state string) bool {
@@ -91,12 +92,41 @@ func permanentConsumeFailure(err error) string {
 		return ""
 	}
 	code := coded.FailureCode()
-	if strings.Contains(code, "schema") || strings.Contains(code, "identity") || code == "workspace_identity_unsupported" || code == "automatic_writes_disabled" || code == "authentication_rejected" {
+	// A rejected token (401/403) or a discovery that briefly reports writes as
+	// unavailable can clear on its own. Latching either would stop every later
+	// redemption of the account for good, so those stay retryable.
+	if strings.Contains(code, "schema") || strings.Contains(code, "identity") || code == "workspace_identity_unsupported" {
 		return code
 	}
 	return ""
 }
+
+// observedTogether reports whether two reads of one snapshot are close enough
+// to describe the same moment. Inventory is read after usage, so either may be
+// the later one.
+func observedTogether(a, b time.Time, seconds int) bool {
+	if a.IsZero() || b.IsZero() {
+		return false
+	}
+	d := a.Sub(b)
+	if d < 0 {
+		d = -d
+	}
+	return d <= time.Duration(seconds)*time.Second
+}
+
+// inExpiryGuard reports whether a credit expires within the expiry guard. Such
+// a credit is lost unless it is spent now.
+func inExpiryGuard(c Credit, s Settings, now time.Time) bool {
+	return c.ExpiresAt != nil && !c.ExpiresAt.Add(-time.Duration(s.ExpiryGuardSeconds)*time.Second).After(now)
+}
 func (s *Service) disableWrites(id, code string) {
+	fields := log.Fields{"auth": id, "code": code}
+	if code == "consume_schema_changed" {
+		log.WithFields(fields).Error("account policy: reset writes stopped; the provider's consume answer changed and needs an operator")
+	} else {
+		log.WithFields(fields).Warn("account policy: reset writes paused until a clean discovery")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state.WriteFailures == nil {
@@ -132,6 +162,24 @@ func confirmedRecovery(op Operation, after Snapshot) bool {
 	}
 	before := clone(*op.Before)
 	before.Identity.Generation = after.Identity.Generation
+	credit, found := findCredit(after, op.CreditID)
+	if !after.InventoryComplete || !observedTogether(after.InventoryObservedAt, after.ObservedAt, 120) || (found && credit.Status == "available") {
+		return false
+	}
+	// Without the provider's answer, a vanished credit shows a spend only if
+	// the inventory read that misses it was taken while it was still valid:
+	// an expired credit followed by a natural renewal looks like a reset.
+	if op.Result != "reset" && op.Result != "already_redeemed" {
+		if prior, ok := findCredit(*op.Before, op.CreditID); !ok || prior.ExpiresAt != nil && !after.InventoryObservedAt.Before(*prior.ExpiresAt) {
+			return false
+		}
+	}
+	// The provider recognises the request as redeemed and the credit is spent:
+	// nothing is left to reconcile. Leaving the operation open would hold back
+	// every later credit of the account.
+	if op.Result == "already_redeemed" && sameIdentity(before.Identity, after.Identity) {
+		return true
+	}
 	if !recovered(before, after) {
 		quotaChanged := false
 		if (op.Result == "reset" || op.Result == "already_redeemed") && sameIdentity(before.Identity, after.Identity) && !after.ObservedAt.Before(before.ObservedAt) {
@@ -150,8 +198,24 @@ func confirmedRecovery(op Operation, after Snapshot) bool {
 			return false
 		}
 	}
+	return true
+}
+
+// expiredOpen reports whether an open operation's credit has expired and is
+// no longer offered. No resend can change anything then, and resending would
+// only keep the operation open; its outcome stays unknown.
+func expiredOpen(op Operation, after Snapshot, now time.Time) bool {
+	if op.Before == nil {
+		return false
+	}
+	before, ok := findCredit(*op.Before, op.CreditID)
+	if !ok || before.ExpiresAt == nil || before.ExpiresAt.After(now) {
+		return false
+	}
+	// A credit listed as redeemed may have been spent by this request: the
+	// resend lets the provider say so.
 	credit, found := findCredit(after, op.CreditID)
-	return after.InventoryComplete && fresh(after.InventoryObservedAt, after.ObservedAt, 120) && (!found || credit.Status != "available")
+	return after.InventoryComplete && (!found || credit.Status != "available" && credit.Status != "redeemed")
 }
 
 // Redeem requires explicit account and credit IDs. Repeated uncertain writes reuse one durable request ID.
@@ -226,18 +290,34 @@ func (s *Service) redeemSelected(ctx context.Context, id, creditID string, expec
 		}
 		confirmedSnapshot = &before
 	}
-	var op Operation
-	for _, old := range s.Operations() {
-		if old.CredentialID == id && unresolved(old.State) {
-			if confirmation != nil {
-				return old, policyError("conflict", "another redemption is unresolved")
-			}
-			if old.CreditID != creditID {
-				return old, policyError("conflict", "another redemption is unresolved")
-			}
-			op = old
-			break
+	expiring := false
+	if cached, ok := s.Snapshot(id); ok {
+		if credit, found := findCredit(cached, creditID); found {
+			expiring = inExpiryGuard(credit, settings, s.now())
 		}
+	}
+	// The credit's own open operation is always resent with its request id.
+	// Another credit's open operation holds a new one back, unless the new
+	// credit is about to expire: it is lost unless spent now. Discovery below
+	// rechecks that on fresh evidence.
+	var op, other Operation
+	for _, old := range s.Operations() {
+		if old.CredentialID != id || !unresolved(old.State) {
+			continue
+		}
+		if confirmation != nil {
+			return old, policyError("conflict", "another redemption is unresolved")
+		}
+		if old.CreditID == creditID {
+			if op.ID == "" {
+				op = old
+			}
+		} else if other.ID == "" {
+			other = old
+		}
+	}
+	if op.ID == "" && other.ID != "" && !expiring {
+		return other, policyError("conflict", "another redemption is unresolved")
 	}
 	snapshot, err := s.discoverLocked(ctx, identity)
 	if err != nil {
@@ -274,6 +354,11 @@ func (s *Service) redeemSelected(ctx context.Context, id, creditID string, expec
 			op.After = &snapshot
 			return op, s.saveOperation(op)
 		}
+		if expiredOpen(op, snapshot, s.now()) {
+			op.State = "expired"
+			op.After = &snapshot
+			return op, s.saveOperation(op)
+		}
 	} else {
 		credit, found := findCredit(snapshot, creditID)
 		if !found {
@@ -288,14 +373,24 @@ func (s *Service) redeemSelected(ctx context.Context, id, creditID string, expec
 		if !usableCredit(credit, settings, s.now()) {
 			return Operation{}, policyError("unknown_credit", "selected credit is unavailable or unsupported")
 		}
+		if other.ID != "" && !inExpiryGuard(credit, settings, s.now()) {
+			return other, policyError("conflict", "another redemption is unresolved")
+		}
 		for _, old := range s.Operations() {
 			if old.CredentialID != id {
 				continue
 			}
+			// A lagging inventory can still list a redeemed credit: it is
+			// never sent again under a new request id.
+			if old.CreditID == creditID && old.State == "confirmed" {
+				return old, policyError("conflict", "selected credit was already redeemed")
+			}
 			if old.CreditID == creditID && invalidatedCredit(old, snapshot) {
 				return old, policyError("conflict", "selected credit remains invalidated by provider no_credit result")
 			}
-			if old.State == "confirmed" && old.After != nil && (!snapshot.ObservedAt.After(old.After.ObservedAt) || !weeklyExhausted(snapshot)) {
+			// A credit inside its expiry guard is lost unless spent now, so an
+			// earlier reset does not hold it back.
+			if old.State == "confirmed" && old.After != nil && !inExpiryGuard(credit, settings, s.now()) && (!snapshot.ObservedAt.After(old.After.ObservedAt) || !weeklyExhausted(snapshot)) {
 				return old, policyError("conflict", "renewed depletion evidence is required before another reset")
 			}
 			if old.CreditID == creditID && old.State == "nothing_to_reset" && old.Before != nil && !changedAllowance(*old.Before, snapshot) {
@@ -475,6 +570,9 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 			errs = append(errs, err)
 		}
 	}
+	// The refresh just observed the account after now was taken; judged
+	// against the old time, its evidence would look future-dated and stale.
+	now = s.now()
 	settings = s.Settings()
 	if !settings.Enabled || settings.ReadOnly {
 		return errors.Join(errs...)
@@ -526,27 +624,35 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 		if settings.Accounts[id].Hold || snapshot.WritesDisabled || snapshot.LastError != "" || !fresh(snapshot.ObservedAt, now, settings.FreshnessSeconds) || !fresh(snapshot.InventoryObservedAt, now, settings.FreshnessSeconds) {
 			continue
 		}
-		pending := ""
-		waitPending := false
+		// Every open operation is resent with its own request id once its
+		// retry delay has passed, whether or not its credit is still listed.
+		open := map[string]bool{}
+		resent := false
 		for _, op := range s.Operations() {
-			if op.CredentialID == id && unresolved(op.State) {
-				pending = op.CreditID
-				waitPending = op.State == "outcome_unknown" && now.Sub(op.UpdatedAt) < 30*time.Second
-				s.mu.RLock()
-				retryAt := s.state.RetryAt[op.ID]
-				s.mu.RUnlock()
-				waitPending = waitPending || retryAt.After(now)
-				break
-			}
-		}
-		if pending != "" {
-			if waitPending {
+			if op.CredentialID != id || !unresolved(op.State) || open[op.CreditID] {
 				continue
 			}
-			if _, err := s.Redeem(ctx, id, pending); err != nil {
+			open[op.CreditID] = true
+			s.mu.RLock()
+			retryAt := s.state.RetryAt[op.ID]
+			s.mu.RUnlock()
+			if op.State == "outcome_unknown" && now.Sub(op.UpdatedAt) < 30*time.Second || retryAt.After(now) {
+				continue
+			}
+			resent = true
+			if _, err := s.Redeem(ctx, id, op.CreditID); err != nil {
 				errs = append(errs, err)
 			}
-			continue
+		}
+		// A resend may have reset the account: the other credits are judged
+		// on the snapshot its own read stored, not on the one taken before.
+		if resent {
+			now = s.now()
+			latest, ok := s.Snapshot(id)
+			if !ok || s.Held(id) || latest.WritesDisabled || latest.LastError != "" || !fresh(latest.ObservedAt, now, settings.FreshnessSeconds) || !fresh(latest.InventoryObservedAt, now, settings.FreshnessSeconds) {
+				continue
+			}
+			snapshot = latest
 		}
 		credits := []Credit{}
 		for _, credit := range snapshot.Credits {
@@ -567,10 +673,21 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 			return credits[i].ExpiresAt.Before(*credits[j].ExpiresAt)
 		})
 		for _, credit := range credits {
+			due := inExpiryGuard(credit, settings, now)
+			// A credit with an open operation is resent above. An open
+			// operation holds back the account's other credits, except one
+			// about to expire: it is lost unless spent now.
+			if open[credit.ID] || len(open) > 0 && !due {
+				continue
+			}
 			blocked := false
 			for _, op := range s.Operations() {
 				if op.CredentialID != id {
 					continue
+				}
+				// A lagging inventory can still list a redeemed credit.
+				if op.CreditID == credit.ID && op.State == "confirmed" {
+					blocked = true
 				}
 				if op.CreditID == credit.ID && op.State == "nothing_to_reset" && op.Before != nil && !changedAllowance(*op.Before, snapshot) {
 					blocked = true
@@ -578,7 +695,7 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 				if op.CreditID == credit.ID && invalidatedCredit(op, snapshot) {
 					blocked = true
 				}
-				if op.State == "confirmed" && op.After != nil && (!snapshot.ObservedAt.After(op.After.ObservedAt) || !weeklyExhausted(snapshot)) {
+				if op.State == "confirmed" && op.After != nil && !due && (!snapshot.ObservedAt.After(op.After.ObservedAt) || !weeklyExhausted(snapshot)) {
 					blocked = true
 				}
 			}
@@ -586,7 +703,6 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 				continue
 			}
 			demand := s.opts.HasDemand != nil && s.opts.HasDemand(id)
-			due := credit.ExpiresAt != nil && !credit.ExpiresAt.Add(-time.Duration(settings.ExpiryGuardSeconds)*time.Second).After(now)
 			// Expiring allowance is refreshed immediately after weekly depletion when the benefit
 			// would otherwise expire before natural renewal. This does not require queued work.
 			earlyExpiring := weeklyExhausted(snapshot) && credit.ExpiresAt != nil && naturalWeeklyReset(snapshot, now).After(*credit.ExpiresAt)

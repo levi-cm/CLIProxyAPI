@@ -6,12 +6,12 @@
 // spent when the whole fleet is (nearly) out of the allowance it restores and a
 // matching request arrived recently. It is spent on the exhausted account whose
 // natural reset is furthest away, which leaves the restored allowance the longest
-// time to be used. A grant that would otherwise expire unused is spent in its
-// last hours on an account whose allowance it restores is fully used, since
-// that account cannot serve anyway. Any other expiring grant waits for its last
-// minutes, so the allowance still open is used first, and is then spent
-// whatever the account's local state, so no grant the provider still accepts
-// expires unused.
+// time to be used. A grant that ends before its account's allowance renews is
+// spent as soon as that allowance is fully used, since the account cannot serve
+// anyway and waiting only loses time it could serve. Any other expiring grant
+// waits for its last minutes, so the allowance still open is used first, and
+// is then spent whatever the account's local state, so no grant the provider
+// still accepts expires unused.
 package claudereset
 
 import (
@@ -64,18 +64,16 @@ const (
 	DemandWindow = 15 * time.Minute
 	// ExpiryGuard raises the inventory refresh rate before a grant expires.
 	ExpiryGuard = 24 * time.Hour
-	// ExpiryFinal is the window before a grant's end in which it is spent on
-	// an account whose restored allowance is fully used (ExpiryFullUsed).
-	ExpiryFinal = 6 * time.Hour
 	// LastCall is the final stretch before a grant's end in which it is spent
 	// unconditionally: only the provider's own conditions are checked, so local
 	// health, holds, usage, 5-hour limits and earlier failures never let it
 	// expire unused. Claims are retried each minute until ExpiryCutoff.
-	LastCall = 10 * time.Minute
+	LastCall = 20 * time.Minute
 	// ExpiryCutoff stops claims this close to a grant's end.
 	ExpiryCutoff = 2 * time.Minute
-	// ExpiryFullUsed is the usage at which an expiring grant is spent before
-	// its last call: below it, the open allowance is used up first.
+	// ExpiryFullUsed is the usage at which a grant that ends before its
+	// account's allowance renews is spent at once rather than in its last call:
+	// below it, the open allowance is used up first.
 	ExpiryFullUsed = 100.0
 	// NeedSettle separates need-triggered claims, so the next decision sees the
 	// restored allowance.
@@ -168,6 +166,10 @@ type Account struct {
 	BackoffUntil time.Time
 	// Pending marks an unresolved claim on the account.
 	Pending bool
+	// PendingGrants names the grants those claims are for, when known.
+	PendingGrants map[string]bool
+	// GrantClaimedAt is the latest claim per grant that may have spent it.
+	GrantClaimedAt map[string]time.Time
 	// Unrecovered marks a spent reset whose effect no verified read has shown.
 	Unrecovered bool
 	// LastClaimAt is the latest settled or pending claim on the account.
@@ -266,8 +268,10 @@ func Decide(in Input) Plan {
 	}
 	if last := lastCallTarget(in); last != nil {
 		plan.Claim = last
-	} else if plan.Claim == nil {
-		plan.Claim = expiryTarget(in)
+	} else if expiring := expiryTarget(in); expiring != nil {
+		// A grant lost otherwise goes before a need claim draws on one that
+		// lasts: restoring the exhausted account may meet the need as well.
+		plan.Claim = expiring
 	}
 	return plan
 }
@@ -528,9 +532,10 @@ func cleared(a Account, g Grant, now time.Time) (float64, bool) {
 	return best, true
 }
 
-// expiryTarget spends a grant in its last hours when it would otherwise expire
-// unused and the allowance it restores is fully used: the weekly window for a
-// grant that clears it, else the Fable window.
+// expiryTarget spends a grant as soon as the allowance it restores is fully
+// used, when the grant ends before that allowance renews and would otherwise
+// expire unused: the weekly window for a grant that clears it, else the Fable
+// window.
 func expiryTarget(in Input) *Claim {
 	now := in.Now
 	var best *candidate
@@ -539,7 +544,7 @@ func expiryTarget(in Input) *Claim {
 			continue
 		}
 		for _, g := range a.Grants {
-			if g.EndsAt.IsZero() || g.EndsAt.Sub(now) > ExpiryFinal {
+			if g.EndsAt.IsZero() {
 				continue
 			}
 			if ok, _ := Usable(a, g, now); !ok {
@@ -571,7 +576,7 @@ func fullyUsed(a Account, g Grant) bool {
 
 // LastCallUsable reports whether grant g on account a may be spent by the last
 // call now: it ends within LastCall, the provider still accepts it, and no
-// unresolved claim on the account may already have spent it. Local state
+// unresolved claim on that grant may already have spent it. Local state
 // (health, holds, force-account, usage, 5-hour limits, failure backoff, claim
 // settling) is deliberately ignored, since the grant is lost otherwise.
 func LastCallUsable(a Account, g Grant, now time.Time) bool {
@@ -586,6 +591,17 @@ func LastCallUsable(a Account, g Grant, now time.Time) bool {
 		return false
 	case g.RequiresLimit && !a.AtLimit:
 		return false
+	}
+	// A pending claim on this grant may already have spent it, and is resent
+	// instead. One on another grant does not hold this one back: it is lost
+	// otherwise.
+	// After a claim that may have spent this grant, only a later read can
+	// show it still has resets left; an older one would claim it again.
+	if at := a.GrantClaimedAt[g.ID]; !at.IsZero() && !a.ObservedAt.After(at) {
+		return false
+	}
+	if a.PendingGrants != nil {
+		return !a.PendingGrants[g.ID]
 	}
 	return !a.Pending
 }

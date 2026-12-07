@@ -22,6 +22,7 @@ import sys
 PROTECTED_PREFIXES = (
     'sdk/cliproxy/auth/',
     'internal/accountpolicy',  # every internal/accountpolicy*/ package
+    'internal/claudereset/',
     'internal/config/',
     'sdk/config/',
     'internal/registry/',
@@ -33,6 +34,8 @@ PROTECTED_PREFIXES = (
 )
 PROTECTED_FILES = {
     'sdk/cliproxy/service_account_policy.go',
+    'sdk/cliproxy/service_claude_reset.go',
+    'sdk/cliproxy/claude_reset_observe.go',
     'internal/api/server_account_policy.go',
     'config.example.yaml',
     'go.mod',

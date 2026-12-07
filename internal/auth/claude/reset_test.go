@@ -98,3 +98,29 @@ func TestFetchOAuthUsageWithResetsRequiresInventory(t *testing.T) {
 		t.Fatalf("request = %s %v", rt.seen.URL, rt.seen.Header)
 	}
 }
+
+func TestFetchOAuthUsageWithResetsMarksRejectedToken(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		rt := &resetRoundTripper{status: status, body: `{}`}
+		auth := &ClaudeAuth{httpClient: &http.Client{Transport: rt}}
+		if _, err := auth.FetchOAuthUsageWithResets(context.Background(), "tok"); !errors.Is(err, ErrResetTokenRejected) {
+			t.Fatalf("status %d: err = %v, want ErrResetTokenRejected", status, err)
+		}
+	}
+	rt := &resetRoundTripper{status: http.StatusTooManyRequests, body: `{}`}
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: rt}}
+	if _, err := auth.FetchOAuthUsageWithResets(context.Background(), "tok"); err == nil || errors.Is(err, ErrResetTokenRejected) {
+		t.Fatalf("429: err = %v, want a plain read failure", err)
+	}
+}
+
+func TestFetchOAuthUsageMarksRejectedTokenWithUnreadableBody(t *testing.T) {
+	for _, status := range []int{401, 403} {
+		auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Encoding": []string{"gzip"}}, Body: io.NopCloser(strings.NewReader("not gzip")), Request: req}, nil
+		})}}
+		if _, err := auth.FetchOAuthUsageWithResets(context.Background(), "tok"); !errors.Is(err, ErrResetTokenRejected) {
+			t.Errorf("status %d was not classified: %v", status, err)
+		}
+	}
+}

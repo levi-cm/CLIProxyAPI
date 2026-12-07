@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -2070,5 +2071,398 @@ func TestClaudeResetLastCallRenewsRejectedToken(t *testing.T) {
 	}
 	if len(f.client.claims) != 3 || !strings.HasPrefix(f.client.claims[0], "a/") {
 		t.Fatalf("claims = %v, want a, b and c", f.client.claims)
+	}
+}
+
+// TestClaudeResetExpiryClaimPendingIntoTheLastCallIsResent: an expiry claim
+// with a lost outcome just before the last call opens is still resent, with
+// its request id and on last-call terms, once the decision names the last
+// call instead.
+func TestClaudeResetExpiryClaimPendingIntoTheLastCallIsResent(t *testing.T) {
+	f := lastCallFixture(t)
+	ends := f.now.Add(claudereset.LastCall + 2*time.Minute)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(3 * time.Hour)
+		if id == "a" {
+			obs.Weekly.Used = 100
+			obs.Grants[0].EndsAt = ends
+		}
+		f.client.statuses[id] = obs
+	}
+	f.client.results = []string{""}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/") {
+		t.Fatalf("claims = %v, want a's expiry claim", f.client.claims)
+	}
+	if op := f.op(t, "a"); op.State != claudereset.OpPending || op.Trigger != claudereset.TriggerExpiry {
+		t.Fatalf("op = %+v, want a pending expiry claim", op)
+	}
+	// Held meanwhile: the last call sends regardless of routing.
+	f.held["a"] = true
+	f.now = ends.Add(-claudereset.LastCall + time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
+		t.Fatalf("claims = %v, want the pending claim resent with its request id", f.client.claims)
+	}
+	if op := f.op(t, "a"); op.State != claudereset.OpDone {
+		t.Fatalf("op = %+v", op)
+	}
+}
+
+// TestClaudeResetBusyRedemptionLockIsWaitedFor: Codex redemption briefly
+// holds the shared lock; the last call waits for it rather than losing the
+// tick.
+func TestClaudeResetBusyRedemptionLockIsWaitedFor(t *testing.T) {
+	f := lastCallFixture(t)
+	retry := claudeResetLockRetry
+	claudeResetLockRetry = time.Millisecond
+	t.Cleanup(func() { claudeResetLockRetry = retry })
+	lock := f.c.opts.Lock
+	busy := 3
+	f.c.opts.Lock = func() (func(), error) {
+		if busy > 0 {
+			busy--
+			return nil, errors.New("another proxy owns account redemption")
+		}
+		return lock()
+	}
+	f.client.results = []string{"reset", "reset", "reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 3 {
+		t.Fatalf("claims = %v, want all three after the lock frees", f.client.claims)
+	}
+}
+
+// Regressions found by an end-to-end review of the last-call fixes.
+
+func TestClaudeResetLastCallRenewsRejectedTokenAfterRestart(t *testing.T) {
+	f := lastCallFixture(t)
+	f.clearRefusals()
+	// Simulate restart at last call. No cached inventory; token is revoked early but expiry far ahead.
+	e := &lastCallRefreshExecutor{mockOAuthErrorExecutor: mockOAuthErrorExecutor{id: "claude"}}
+	e.onRefresh = func(a *Auth) { f.client.failStatus[a.ID] = false }
+	f.m.RegisterExecutor(e)
+	a, _ := f.m.GetByID("a")
+	a.Metadata["expired"] = f.now.Add(24 * time.Hour).Format(time.RFC3339)
+	a.Unavailable, a.Status, a.LastError = true, StatusError, &Error{HTTPStatus: 401, Code: "unauthorized", Message: "rejected"}
+	if _, err := f.m.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.client.failStatus["a"] = true
+	f.client.results = []string{"reset", "reset", "reset"}
+	for i := 0; i < 7; i++ {
+		f.c.tick(context.Background())
+		f.now = f.now.Add(time.Minute)
+	}
+	if e.refreshCalls.Load() == 0 {
+		t.Fatal("never refreshed revoked unexpired token after restart with no inventory")
+	}
+	if len(f.client.claims) != 3 {
+		t.Fatalf("lost grant: claims %v", f.client.claims)
+	}
+}
+
+func TestClaudeResetLastCallIgnoresOtherGrantsPendingClaim(t *testing.T) {
+	f := lastCallFixture(t)
+	// A distinct Fable grant is unresolved. Its inventory entry has vanished
+	// without verified usage recovery; safe retry of the full reset is independent.
+	if !f.c.ensureJournal() {
+		t.Fatal("journal")
+	}
+	account, org := claudeResetIdentity(func() *Auth { a, _ := f.m.GetByID("c"); return a }())
+	op := claudereset.Operation{ID: "other-op", RequestID: "other-request", CredentialID: "c", AccountUUID: account, OrganizationUUID: org, GrantID: "launch-2610-fable", Class: claudereset.ClassFable, ClearsFable: true, Trigger: claudereset.TriggerFableNeed, ResetsLeftBefore: 1, State: claudereset.OpPending, CreatedAt: f.now.Add(-20 * time.Minute), UpdatedAt: f.now.Add(-20 * time.Minute), FableBefore: &claudereset.WindowBaseline{Used: 100, ResetAt: f.now.Add(24 * time.Hour)}}
+	obs := f.client.statuses["c"]
+	obs.Fable.Used = 100
+	f.client.statuses["c"] = obs
+	if err := f.c.saveOp(op); err != nil {
+		t.Fatal(err)
+	}
+	f.client.results = []string{"reset", "reset", "reset"}
+	for i := 0; i < 7; i++ {
+		f.c.tick(context.Background())
+		f.now = f.now.Add(time.Minute)
+	}
+	if len(f.client.claims) != 3 {
+		t.Fatalf("full reset blocked by unrelated pending Fable grant: claims %v", f.client.claims)
+	}
+}
+
+// Regressions found by the Claude-focused reviews of the last-call fixes.
+
+func TestClaudeResetLastCallSeesProviderRecoverBeforeCutoff(t *testing.T) {
+	f := lastCallFixture(t)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(6 * time.Minute)
+		if id != "a" {
+			obs.Grants[0].ResetsLeft = 0
+		}
+		f.client.statuses[id] = obs
+	}
+	f.client.results = []string{"not_eligible"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 {
+		t.Fatalf("want initial refusal; claims=%v", f.client.claims)
+	}
+	f.now = f.now.Add(time.Minute)
+	obs := f.client.statuses["a"]
+	obs.Grants = append([]claudereset.Grant(nil), obs.Grants...)
+	obs.Grants[0].UsableNow = false
+	f.client.statuses["a"] = obs
+	f.c.tick(context.Background())
+	obs.Grants = append([]claudereset.Grant(nil), obs.Grants...)
+	obs.Grants[0].UsableNow = true
+	f.client.statuses["a"] = obs
+	f.client.results = []string{"reset"}
+	for range 2 {
+		f.now = f.now.Add(time.Minute)
+		f.c.tick(context.Background())
+	}
+	if len(f.client.claims) != 2 {
+		t.Fatalf("provider was accepting for two last-call ticks; got %d claims", len(f.client.claims))
+	}
+}
+
+func TestClaudeResetSpentGrantIsNotClaimedAgainOnStaleInventory(t *testing.T) {
+	f := lastCallFixture(t)
+	ends := f.now.Add(claudereset.LastCall + 2*time.Minute)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(3 * time.Hour)
+		if id == "a" {
+			obs.Weekly.Used = 100
+			obs.Grants[0].EndsAt = ends
+		}
+		f.client.statuses[id] = obs
+	}
+	f.client.results = []string{""}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/") {
+		t.Fatalf("initial claims=%v", f.client.claims)
+	}
+	f.now = ends.Add(-claudereset.LastCall + time.Minute)
+	f.held["a"] = true
+	// The provider acknowledged the original claim with already_used while the
+	// inventory still shows the pre-claim count and usage (asynchronous propagation).
+	f.client.results = []string{"already_used"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
+		t.Fatalf("want one idempotent resend only; got %v", f.client.claims)
+	}
+}
+
+func TestClaudeResetNearlyUsedAccountIsReadOftenForImmediateSpend(t *testing.T) {
+	f := lastCallFixture(t)
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(36 * time.Hour)
+		if id == "a" {
+			obs.Weekly.Used = 99
+		}
+		f.client.statuses[id] = obs
+	}
+	f.c.tick(context.Background())
+	obs := f.client.statuses["a"]
+	obs.Weekly.Used = 100
+	f.client.statuses["a"] = obs
+	f.client.results = []string{"reset"}
+	// Provider exhausts a five minutes later; no passive update arrives.
+	for range 15 {
+		f.now = f.now.Add(time.Minute)
+		f.c.tick(context.Background())
+	}
+	if len(f.client.claims) != 1 {
+		t.Fatalf("fully exhausted grant remained unspent after fifteen ticks; status reads=%v", f.client.statusReads)
+	}
+}
+
+// a fully used account whose grant ends days before its
+// renewal is claimed on the first tick, on a verified read.
+func TestClaudeResetImmediateSpendDaysAhead(t *testing.T) {
+	f := newClaudeResetFixture(t)
+	f.clearRefusals()
+	obs := f.client.statuses["a"] // 100%, renews in 48h
+	obs.Grants[0].EndsAt = f.now.Add(40 * time.Hour)
+	f.client.statuses["a"] = obs
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/") {
+		t.Fatalf("claims = %v, want a's immediate expiry claim", f.client.claims)
+	}
+	if op := f.op(t, "a"); op.Trigger != claudereset.TriggerExpiry || op.State != claudereset.OpDone {
+		t.Fatalf("op = %+v", op)
+	}
+	// Nothing more: a's usage is restored, b's and c's grants outlive renewal.
+	f.now = f.now.Add(15 * time.Minute)
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 {
+		t.Fatalf("claims = %v, want one", f.client.claims)
+	}
+}
+
+// a passive header says 100% while the verified read says
+// 60%: an early verified read is taken, and only it decides.
+func TestClaudeResetPassiveFullUsePacesAVerifiedRead(t *testing.T) {
+	for _, providerFull := range []bool{false, true} {
+		f := newClaudeResetFixture(t)
+		f.clearRefusals()
+		obs := f.client.statuses["a"]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(40 * time.Hour)
+		f.client.statuses["a"] = obs
+		f.c.tick(context.Background())
+		if len(f.client.claims) != 0 {
+			t.Fatalf("claims = %v at 60%%", f.client.claims)
+		}
+		if providerFull {
+			obs.Weekly.Used = 100
+			f.client.statuses["a"] = obs
+		}
+		f.now = f.now.Add(6 * time.Minute)
+		a, _ := f.m.GetByID("a")
+		a.Quota.ObservedAt = f.now
+		a.Quota.Signals = map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "1", "Anthropic-Ratelimit-Unified-7d-Status": "rejected",
+			"Anthropic-Ratelimit-Unified-7d_oi-Utilization": "0"}
+		if _, err := f.m.Update(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		reads := f.client.statusReads["a"]
+		f.client.results = []string{"reset"}
+		f.c.tick(context.Background())
+		t.Logf("providerFull=%v: reads %d->%d claims %v", providerFull, reads, f.client.statusReads["a"], f.client.claims)
+		if providerFull != (len(f.client.claims) == 1) {
+			t.Fatalf("providerFull=%v claims=%v", providerFull, f.client.claims)
+		}
+	}
+}
+
+// a pending need claim whose grant reaches its last call is
+// resent with its request id even though the routing pool changed (c held),
+// and is not double-sent in that tick when its outcome is lost again.
+func TestClaudeResetNeedClaimPendingIntoLastCallResendsOnce(t *testing.T) {
+	f := newClaudeResetFixture(t)
+	f.client.results = []string{""}
+	f.c.tick(context.Background())
+	if op := f.op(t, "b"); op.State != claudereset.OpPending || op.Trigger != claudereset.TriggerWeeklyNeed {
+		t.Fatalf("op = %+v, want a pending need claim on b", op)
+	}
+	f.clearRefusals()
+	f.hold("c", true)
+	f.hold("b", true)
+	f.now = f.now.Add(2 * time.Minute)
+	obs := f.client.statuses["b"]
+	obs.Grants[0].EndsAt = f.now.Add(claudereset.LastCall - time.Minute)
+	f.client.statuses["b"] = obs
+	f.client.results = []string{""}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
+		t.Fatalf("claims = %v, want the need claim resent once with its id", f.client.claims)
+	}
+	f.now = f.now.Add(2 * time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 3 || f.client.claims[2] != f.client.claims[0] {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+	if op := f.op(t, "b"); op.State != claudereset.OpDone || op.Trigger != claudereset.TriggerWeeklyNeed {
+		t.Fatalf("op = %+v", op)
+	}
+}
+
+// After a restart, a failing usage endpoint alone does not renew a valid
+// token: only a failure that points at the token does.
+func TestClaudeResetNeverReadAccountKeepsTokenOnPlainReadFailure(t *testing.T) {
+	f := lastCallFixture(t)
+	e := &lastCallRefreshExecutor{mockOAuthErrorExecutor: mockOAuthErrorExecutor{id: "claude"}}
+	f.m.RegisterExecutor(e)
+	a, _ := f.m.GetByID("a")
+	a.Metadata["expired"] = f.now.Add(24 * time.Hour).Format(time.RFC3339)
+	if _, err := f.m.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.client.failStatus["a"] = true
+	for i := 0; i < 7; i++ {
+		f.c.tick(context.Background())
+		f.now = f.now.Add(time.Minute)
+	}
+	if n := e.refreshCalls.Load(); n != 0 {
+		t.Fatalf("renewed a valid token %d times on plain read failures", n)
+	}
+}
+
+// Regressions found by the final review.
+
+func TestClaudeResetLastCallRereadsAfterATransientFailure(t *testing.T) {
+	f := lastCallFixture(t)
+	for _, id := range []string{"a", "b", "c"} {
+		o := f.client.statuses[id]
+		o.Weekly.Used = 60
+		o.Grants[0].EndsAt = f.now.Add(6 * time.Minute)
+		if id == "a" {
+			o.Grants[0].UsableNow = false
+		} else {
+			o.Grants[0].ResetsLeft = 0
+		}
+		f.client.statuses[id] = o
+	}
+	f.c.tick(context.Background())
+	f.now = f.now.Add(time.Minute)
+	f.client.failStatus["a"] = true
+	f.c.tick(context.Background())
+	f.client.failStatus["a"] = false
+	o := f.client.statuses["a"]
+	o.Grants = append([]claudereset.Grant(nil), o.Grants...)
+	o.Grants[0].UsableNow = true
+	f.client.statuses["a"] = o
+	f.client.results = []string{"reset"}
+	for range 2 {
+		f.now = f.now.Add(time.Minute)
+		f.c.tick(context.Background())
+	}
+	if len(f.client.claims) != 1 {
+		t.Fatalf("last-call grant remained unspent despite provider recovery before cutoff: reads=%v claims=%v", f.client.statusReads, f.client.claims)
+	}
+}
+
+type usage401StatusClient struct {
+	*fakeClaudeResetClient
+	rejected bool
+}
+
+func (c *usage401StatusClient) Status(ctx context.Context, a *Auth, token string) (claudereset.Observation, http.Header, error) {
+	if c.rejected && a.ID == "a" {
+		return claudereset.Observation{}, nil, fmt.Errorf("%w: fetch Claude OAuth usage failed with status 401", ErrClaudeResetTokenRejected)
+	}
+	return c.fakeClaudeResetClient.Status(ctx, a, token)
+}
+func TestClaudeResetNeverReadUsage401RenewsToken(t *testing.T) {
+	f := lastCallFixture(t)
+	a, _ := f.m.GetByID("a")
+	a.Metadata["expired"] = f.now.Add(24 * time.Hour).Format(time.RFC3339)
+	if _, err := f.m.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	c := &usage401StatusClient{fakeClaudeResetClient: f.client, rejected: true}
+	f.c.client = c
+	e := &lastCallRefreshExecutor{mockOAuthErrorExecutor: mockOAuthErrorExecutor{id: "claude"}}
+	e.onRefresh = func(a *Auth) {
+		if a.ID == "a" {
+			c.rejected = false
+		}
+	}
+	f.m.RegisterExecutor(e)
+	f.client.results = []string{"reset", "reset", "reset"}
+	for range 6 {
+		f.c.tick(context.Background())
+		f.now = f.now.Add(time.Minute)
+	}
+	if c.rejected {
+		t.Fatalf("never renewed the token rejected by the usage endpoint, claims=%v", f.client.claims)
 	}
 }
