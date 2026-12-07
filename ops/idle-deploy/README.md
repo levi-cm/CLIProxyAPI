@@ -71,9 +71,9 @@ sudo -n python3 ops/idle-deploy/main.py prepare \
   --image cliproxyapi-fork:metadata-6be26d0e \
   --commit 6be26d0ef413437cdaff5ab1b7e79205dbc5851f
 sudo -n python3 ops/idle-deploy/main.py launch \
-  --release /DATA/AppData/CLIProxyAPI/.tmp/idle-deploy/RELEASE/release.json
+  --release /DATA/AppData/CLIProxyAPI/ops-state/idle-deploy/RELEASE/release.json
 sudo -n python3 ops/idle-deploy/main.py status \
-  --release /DATA/AppData/CLIProxyAPI/.tmp/idle-deploy/RELEASE/release.json
+  --release /DATA/AppData/CLIProxyAPI/ops-state/idle-deploy/RELEASE/release.json
 ```
 
 Preparation copies protected configuration, credentials and state to private
@@ -98,7 +98,7 @@ verification reports are in
 To cancel while still waiting, stop that exact service.
 
 Deployments are single-flight per host. Every controller (idle watcher,
-maintenance and interrupt worker) holds `.tmp/idle-deploy/watcher.lock` for
+maintenance and interrupt worker) holds `ops-state/idle-deploy/watcher.lock` for
 its whole lifetime, and the watchdog rescue holds it during recovery when it is
 free. All three `launch` commands are serialized by `launch.lock` and refuse
 while another controller holds the lock or any `cliproxy-idle-watchdog-*` unit
@@ -158,7 +158,7 @@ release with the separate interrupt controller instead of `main.py launch`:
 sudo -n python3 ops/idle-deploy/main.py prepare \
   --image IMAGE --commit COMMIT --retire-idle-clients
 sudo -n python3 ops/idle-deploy/interrupt.py launch \
-  /DATA/AppData/CLIProxyAPI/.tmp/idle-deploy/RELEASE/release.json
+  /DATA/AppData/CLIProxyAPI/ops-state/idle-deploy/RELEASE/release.json
 ```
 
 `launch` starts the worker in the transient unit `cliproxy-idle-deploy-RELEASE`

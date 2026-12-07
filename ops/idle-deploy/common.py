@@ -11,10 +11,13 @@ import urllib.request
 import uuid
 
 ROOT=Path('/DATA/AppData/CLIProxyAPI')
+# Durable runner state: releases, status.json, rollback records and locks. Never
+# under .tmp, which is scratch space that cleanups may empty.
+STATE_DIR=ROOT/'ops-state/idle-deploy'
 
 
-WATCHER_LOCK=ROOT/'.tmp/idle-deploy/watcher.lock'
-LAUNCH_LOCK=ROOT/'.tmp/idle-deploy/launch.lock'
+WATCHER_LOCK=STATE_DIR/'watcher.lock'
+LAUNCH_LOCK=STATE_DIR/'launch.lock'
 SINGLE_FLIGHT_WAIT=2
 
 

@@ -11,7 +11,7 @@ import subprocess
 import time
 import uuid
 
-from common import ROOT,LOCKS,activity,api,atomic,compose_leftovers,connections,digest,host_ready,inspect,key,lock_available,owners,preserve_owners,prefix_digest,probe,run,write_in_place,writers
+from common import ROOT,STATE_DIR,LOCKS,activity,api,atomic,compose_leftovers,connections,digest,host_ready,inspect,key,lock_available,owners,preserve_owners,prefix_digest,probe,run,write_in_place,writers
 from core import validate_timing,TERMINAL_OUTCOMES,DeploymentBlocked
 from gates import Gates
 
@@ -78,7 +78,7 @@ class Backend:
         self.repo=Path(repo);self.token=self.m['token'];self.state=self.repo/'account-policy-state';self.started=None;self.redemption=None;self.drain_connection=None
         if self.m.get('fixture_repo'):
             fixture=Path(self.m['fixture_repo']).resolve()
-            if not fixture.is_relative_to((ROOT/'.tmp/idle-deploy').resolve()) or fixture.name!='fixture':raise RuntimeError('invalid fixture namespace')
+            if not fixture.is_relative_to(STATE_DIR.resolve()) or fixture.name!='fixture':raise RuntimeError('invalid fixture namespace')
             for identity in ('old_id','candidate_id'):
                 info=inspect(self.m[identity])
                 if info['HostConfig']['NetworkMode']!='none' or not info['Name'].startswith('/cliproxy-idle-fixture-'):raise RuntimeError('fixture tried to control production')

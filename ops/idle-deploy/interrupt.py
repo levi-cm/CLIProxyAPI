@@ -15,7 +15,7 @@ import sys
 import time
 
 from backend import Backend,DrainConnection
-from common import ROOT,acknowledge_controller,acquire_single_flight,connections,digest,inspect,launch_controller,probe,run,writers
+from common import ROOT,WATCHER_LOCK,acknowledge_controller,acquire_single_flight,connections,digest,inspect,launch_controller,probe,run,writers
 from core import Cutover,DeploymentBlocked,validate_interrupt_timing,validate_timing
 from main import codex_verify,failure_details,publish,release_path,settle
 
@@ -126,7 +126,7 @@ def launch(path):
 
 def worker(path):
     m=json.loads(path.read_text())
-    with (ROOT/'.tmp/idle-deploy/watcher.lock').open('a+') as owner,(path.parent/'worker.lock').open('a+') as lock:
+    with WATCHER_LOCK.open('a+') as owner,(path.parent/'worker.lock').open('a+') as lock:
         acquire_single_flight(owner)
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         acknowledge_controller(path)

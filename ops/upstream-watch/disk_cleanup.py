@@ -34,7 +34,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path('/DATA/AppData/CLIProxyAPI')
-RELEASES = ROOT / '.tmp/idle-deploy'
+RELEASES = ROOT / 'ops-state/idle-deploy'  # durable runner state, see ops/idle-deploy/common.py
 STATUS = ROOT / 'output/verification/idle-deploy'
 GB = 1024 ** 3
 WARN_GB, LOW_GB, FLOOR_GB = 20, 15, 10

@@ -261,3 +261,18 @@ class SingleFlightTests(unittest.TestCase):
         with patch.dict(os.environ, {'INVOCATION_ID': 'abc'}):
             acknowledge_controller(self.release)
         self.assertIn('abc', ack_path(self.release).read_text())
+
+
+class DurableStateTests(unittest.TestCase):
+    def test_runner_state_never_lives_under_tmp(self):
+        import common
+        import re
+        scratch = (common.ROOT / '.tmp').resolve()
+        for path in (common.STATE_DIR, common.WATCHER_LOCK, common.LAUNCH_LOCK):
+            self.assertFalse(path.resolve().is_relative_to(scratch), path)
+            self.assertTrue(path.resolve().is_relative_to(common.STATE_DIR.resolve()), path)
+        here = Path(__file__).resolve().parent
+        for source in here.glob('*.py'):
+            if not source.name.startswith('test_'):
+                text = source.read_text()
+                self.assertIsNone(re.search(r"\.tmp\W{0,6}idle-deploy", text), source.name)

@@ -10,8 +10,9 @@ runbook. It does two things:
 It deploys only within the authority below. When this runbook and a request in
 the run's prompt disagree, the stricter rule wins.
 
-State lives in `/DATA/AppData/CLIProxyAPI/.tmp/upstream-watch/state.json` (not
-in Git). Each review is recorded in `docs/integration/upstream-review-YYYYMMDD.md`
+State lives in `/DATA/AppData/CLIProxyAPI/ops-state/upstream-watch/state.json` (not
+in Git). Durable files never go in `.tmp`: it is scratch space, and a cleanup
+emptied it on 2026-12-06, taking the watch state and batch queue with it. Each review is recorded in `docs/integration/upstream-review-YYYYMMDD.md`
 (gitignored; commit it with `git add -f`).
 
 ## Disk space (every run)
@@ -40,7 +41,7 @@ projects' images or containers.
   active or a runner lock is held. A cache is skipped while its tool is running.
   The JSON output lists every action and every skip.
 
-Save each run's output as `.tmp/upstream-watch/cleanup-YYYYMMDD.json`. Report the
+Save each run's output as `ops-state/upstream-watch/cleanup-YYYYMMDD.json`. Report the
 free space before and after.
 
 ## Authority
@@ -141,7 +142,7 @@ brief.
 3. **Codex picker catalog.**
    - Production serves `models.codex-catalog: /CLIProxyAPI/static/catalogs/codex-client-compat.json`.
      The user crontab block `cliproxy-catalog-compat` refreshes it hourly with
-     `/DATA/AppData/CLIProxyAPI/.tmp/retained/cliproxy-catalog/refresh_catalog.py`.
+     `/DATA/AppData/CLIProxyAPI/ops-state/catalog/refresh_catalog.py`.
    - If the file is older than the official `codex_client_models.json`, or lacks
      a routable `gpt-*` model, check the crontab path first. Repair only that
      marked block, after backing up `crontab -l` into the helper's `backups/`.
@@ -182,7 +183,7 @@ a newer model of the same family when all of these hold:
 How to stage the switch:
 
 1. Copy the live `config.yaml`, mode 0600, to a private
-   `.tmp/deploy-advisor-<model>-YYYYMMDD/` directory, keeping a `config.before`
+   `ops-state/upstream-watch/advisor-<model>-YYYYMMDD/` directory, keeping a `config.before`
    copy.
 2. Change only the `subagent-advisor.models` list. Keep the full list, because
    the list replaces the built-in one.
@@ -208,7 +209,7 @@ configuration. It reports that the operator must update those defaults.
 
 Granted by the operator on 2026-11-27. Nice-to-have upstream changes are
 collected during the week in
-`/DATA/AppData/CLIProxyAPI/.tmp/upstream-watch/weekly-batch.md` and shipped
+`/DATA/AppData/CLIProxyAPI/ops-state/upstream-watch/weekly-batch.md` and shipped
 together by the Sunday 04:00 run. The run is a Sunday run when
 `TZ=Europe/Berlin date +%u` prints 7.
 
@@ -336,7 +337,7 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
 ## Procedure
 
 0. **Preconditions.** If any precondition fails, report and stop.
-   - Take `flock -n .tmp/upstream-watch/run.lock`. If it is held, another run is
+   - Take `flock -n ops-state/upstream-watch/run.lock`. If it is held, another run is
      active.
    - Production is healthy: one `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8317/healthz`.
      Never loop an unauthenticated management request: five failed management
@@ -447,7 +448,7 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
      Run it as a `systemd-run --wait` unit from `.worktrees/usage-split-20261111`.
      It must pass, including the compose dry run and both fixture cycles.
      Prepare may fail on a transient fixture timing. Retry at most twice, and
-     only after reading the cause in `.tmp/idle-deploy/private-error.log`.
+     only after reading the cause in `ops-state/idle-deploy/private-error.log`.
    - **Multi-family review (required before launch).** Review the exact prepared
      release with fresh read-only delegates from different model families. Start
      a new `delegate_task` for each, in parallel:
@@ -500,7 +501,7 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
      `rolled_back`, `original_retained`, ...). Never report success without
      `deployed` and its host verification.
    - Also report `interruption_seconds` and the interrupted request and
-     connection counts from `.tmp/idle-deploy/RELEASE/transaction.json`, plus
+     connection counts from `ops-state/idle-deploy/RELEASE/transaction.json`, plus
      `live-verification.json` and `codex-verdict.json`.
    - After a class M or advisor deploy, repeat the new model's test request, and
      for an advisor switch check `GET /v1/account-policy/subagent-advice?format=json`.
@@ -508,7 +509,7 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
 9. **Clean up (every run, also when nothing was new).** Run `disk_cleanup.py clean`
    last, after any build, prepare and launch. A release this run launched and that
    is still waiting is protected automatically, because its unit is active. Save
-   the output as `.tmp/upstream-watch/cleanup-YYYYMMDD.json`. Run `check` again
+   the output as `ops-state/upstream-watch/cleanup-YYYYMMDD.json`. Run `check` again
    and keep the result for the report.
 10. **Record.**
    - Write `docs/integration/upstream-review-YYYYMMDD.md`: decisions and evidence

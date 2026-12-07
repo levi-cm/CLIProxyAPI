@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 
-from common import ROOT,WATCHER_LOCK,acknowledge_controller,acquire_single_flight,atomic,digest,inspect,launch_controller,probe,run
+from common import ROOT,STATE_DIR,WATCHER_LOCK,acknowledge_controller,acquire_single_flight,atomic,digest,inspect,launch_controller,probe,run
 from core import IdleWindow,Cutover,TERMINAL_OUTCOMES,DeploymentBlocked
 from backend import Backend
 
@@ -43,7 +43,7 @@ class Capture:
 
 def release_path(value):
     p=Path(value).resolve()
-    if not p.is_relative_to((ROOT/'.tmp/idle-deploy').resolve()) or p.name!='release.json':raise RuntimeError('release must be in the private project deployment directory')
+    if not p.is_relative_to(STATE_DIR.resolve()) or p.name!='release.json':raise RuntimeError('release must be in the private project deployment directory')
     return p
 
 
@@ -341,6 +341,6 @@ if __name__=='__main__':
     except Exception as error:
         print(json.dumps({'failed':True,'error_class':type(error).__name__,'reason':str(error)[:200] if type(error) is RuntimeError else 'see private diagnostic log'}),file=sys.stderr)
         import traceback
-        target=ROOT/'.tmp/idle-deploy/private-error.log';target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        target=STATE_DIR/'private-error.log';target.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         with target.open('a') as log:os.chmod(target,0o600);traceback.print_exc(file=log)
         sys.exit(1)

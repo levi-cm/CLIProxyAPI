@@ -8,7 +8,7 @@ import sys
 import time
 
 from backend import Backend
-from common import ROOT,acknowledge_controller,acquire_single_flight,inspect,launch_controller,run
+from common import ROOT,WATCHER_LOCK,acknowledge_controller,acquire_single_flight,inspect,launch_controller,run
 from core import Cutover,IdleWindow,DeploymentBlocked
 from main import Capture,codex_verify,publish,release_path,settle
 
@@ -43,7 +43,7 @@ class MaintenanceBackend(Backend):
 
 def worker(path):
     m=json.loads(path.read_text())
-    with (ROOT/'.tmp/idle-deploy/watcher.lock').open('a+') as owner,(path.parent/'worker.lock').open('a+') as lock:
+    with WATCHER_LOCK.open('a+') as owner,(path.parent/'worker.lock').open('a+') as lock:
         acquire_single_flight(owner)
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         acknowledge_controller(path)

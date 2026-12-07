@@ -38,6 +38,7 @@ bin
 .idea
 .junie
 .worktrees
+ops-state
 .bmad
 _bmad
 _bmad-output

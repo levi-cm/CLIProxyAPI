@@ -11,7 +11,7 @@ import socket
 from backend import Backend
 from core import Cutover,IdleWindow
 
-from common import ROOT,LOCKS,RUNNER_SUFFIXES,atomic,compose_leftovers,digest,inspect,key,lock_available,owners,preserve_owners,probe,run,single_flight_held,write_in_place,writers
+from common import ROOT,STATE_DIR,LOCKS,RUNNER_SUFFIXES,atomic,compose_leftovers,digest,inspect,key,lock_available,owners,preserve_owners,probe,run,single_flight_held,write_in_place,writers
 from backend import create_stopped
 from core import INTERRUPT_MAX_BUDGET,INTERRUPT_ROLLBACK_RESERVE,validate_interrupt_timing,validate_timing
 
@@ -129,7 +129,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     image_id=run(['docker','image','inspect',image,'--format','{{.Id}}']).decode().strip()
     label=run(['docker','image','inspect',image_id,'--format','{{index .Config.Labels "org.opencontainers.image.revision"}}']).decode().strip()
     if label!=commit:raise RuntimeError('candidate image/source identity mismatch')
-    token=uuid.uuid4().hex[:10];directory=ROOT/'.tmp/idle-deploy'/token;directory.mkdir(parents=True,mode=0o700)
+    token=uuid.uuid4().hex[:10];directory=STATE_DIR/token;directory.mkdir(parents=True,mode=0o700)
     fixture=directory/'fixture';fixture.mkdir(mode=0o700)
     for source in SOURCES:
         target=fixture/source
@@ -463,7 +463,7 @@ def compose_dryrun(image,config=None):
     os.umask(0o077)
     old=inspect('cli-proxy-api');image_id=run(['docker','image','inspect',image,'--format','{{.Id}}']).decode().strip()
     original=(ROOT/'config.yaml').read_bytes();staged=staged_config(config,original)
-    token='dry'+uuid.uuid4().hex[:8];directory=ROOT/'.tmp/idle-deploy'/('dryrun-'+token);directory.mkdir(parents=True,mode=0o700)
+    token='dry'+uuid.uuid4().hex[:8];directory=STATE_DIR/('dryrun-'+token);directory.mkdir(parents=True,mode=0o700)
     result=compose_path(directory,token,old['Image'],image_id,original,staged)
     atomic(directory/'compose-dryrun-result.json',result)
     return dict(result,directory=str(directory))
