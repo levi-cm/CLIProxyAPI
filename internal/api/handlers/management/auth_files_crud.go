@@ -293,6 +293,14 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if errWrite := h.writeAuthFileBytes(dst, data, auth); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
+	// An upload for the same file replaces the old credential, as if it had been
+	// removed in the management UI first. Rebuild the record so it does not carry
+	// the removed credential's refresh schedule or runtime state.
+	if h.removeReplacedAuths(ctx, auth.ID, dst) {
+		if auth, err = h.buildAuthFromFileData(dst, data); err != nil {
+			return err
+		}
+	}
 	if err := h.upsertAuthRecord(ctx, auth); err != nil {
 		return err
 	}

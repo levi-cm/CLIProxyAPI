@@ -901,6 +901,33 @@ func (h *Handler) removeAuthsForPath(ctx context.Context, path string, fallbackI
 	h.removeAuth(ctx, path)
 }
 
+// removeReplacedAuths removes the runtime credential that a new login or upload
+// replaces: the auth with id and any other file-backed auth stored at path. It
+// matches the runtime half of the management UI delete, so the credential just
+// saved there registers fresh instead of inheriting the old one's sign-in,
+// failure, cooldown, quota or refresh state. Call it only after the new
+// credential is persisted, so a failed save keeps the old one. Plugin virtual
+// auths are left alone; their source file keeps managing them.
+func (h *Handler) removeReplacedAuths(ctx context.Context, id, path string) bool {
+	if h == nil || h.authManager == nil {
+		return false
+	}
+	ids := make(map[string]struct{})
+	if existing, ok := h.authManager.GetByID(strings.TrimSpace(id)); ok && existing != nil && !coreauth.IsPluginVirtualAuth(existing) {
+		ids[existing.ID] = struct{}{}
+	}
+	for _, auth := range h.authManager.List() {
+		if auth != nil && !coreauth.IsPluginVirtualAuth(auth) && sameAuthFilePath(authAttribute(auth, "path"), path) {
+			ids[auth.ID] = struct{}{}
+		}
+	}
+	for authID := range ids {
+		h.authManager.Remove(ctx, authID)
+		log.Infof("replacing existing credential %s with the new login", filepath.Base(authID))
+	}
+	return len(ids) > 0
+}
+
 func sameAuthFilePath(left, right string) bool {
 	left = cleanAuthFilePath(left)
 	right = cleanAuthFilePath(right)
@@ -1014,6 +1041,9 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	if errSave != nil {
 		return savedPath, errSave
 	}
+	// A new login for the same account replaces the old credential, as if it had
+	// been removed in the management UI first.
+	h.removeReplacedAuths(ctx, record.ID, savedPath)
 	if legacyClaudeCredential != nil {
 		if strings.TrimSpace(savedPath) == "" {
 			return "", fmt.Errorf("canonical Claude credential was not persisted; legacy credential retained")
