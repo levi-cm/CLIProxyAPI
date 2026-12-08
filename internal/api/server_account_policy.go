@@ -42,6 +42,7 @@ func (s *Server) registerAccountPolicyManagementRoutes() {
 	policy.PATCH("/settings", s.mgmt.PatchAccountPolicySettings)
 	policy.POST("/refresh", s.mgmt.RefreshAccountPolicy)
 	policy.POST("/resets/redeem", s.mgmt.RedeemAccountPolicyReset)
+	policy.POST("/claude-resets/claim", s.mgmt.ClaimAccountPolicyClaudeReset)
 	policy.POST("/resets/redeem-confirmed", s.mgmt.RedeemAccountPolicyConfirmedReset)
 	policy.POST("/resets/schedule", s.mgmt.ScheduleAccountPolicyReset)
 	policy.DELETE("/resets/schedule/:schedule_id", s.mgmt.CancelAccountPolicySchedule)

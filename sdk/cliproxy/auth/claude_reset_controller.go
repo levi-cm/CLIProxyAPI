@@ -1378,6 +1378,21 @@ func findGrant(obs claudereset.Observation, id string) (claudereset.Grant, bool)
 	return claudereset.Grant{}, false
 }
 
+// sameGeneration reports whether g is the grant op was made on: a claim
+// journaled with its grant's end matches only a grant with that end, as a
+// later grant may carry the same id.
+func sameGeneration(op claudereset.Operation, g claudereset.Grant) bool {
+	return op.GrantEndsAt.IsZero() || sameGrantEnd(g.EndsAt, op.GrantEndsAt)
+}
+
+// sendable reports whether op may go out against obs: its grant generation is
+// still listed and has not ended. A claim is never sent after its grant
+// ended, nor against a later grant that carries the same id.
+func sendable(op claudereset.Operation, obs claudereset.Observation, now time.Time) bool {
+	g, ok := findGrant(obs, op.GrantID)
+	return ok && sameGeneration(op, g) && (op.GrantEndsAt.IsZero() || now.Before(op.GrantEndsAt))
+}
+
 func sameClaim(a *claudereset.Claim, b claudereset.Claim) bool {
 	return a != nil && a.AccountID == b.AccountID && a.GrantID == b.GrantID && a.Trigger == b.Trigger
 }
@@ -1438,6 +1453,12 @@ func (c *claudeResetController) claim(ctx context.Context, planned claudereset.C
 // and the request is bounded by that window. New selections of the account
 // wait while the claim and its local recovery run.
 func (c *claudeResetController) submit(ctx context.Context, t claimTarget, op claudereset.Operation) {
+	c.submitAs(ctx, t, op, false)
+}
+
+// submitAs is submit; operator sends the claim on last-call terms, as an
+// operator asked for it now, whatever first triggered it.
+func (c *claudeResetController) submitAs(ctx context.Context, t claimTarget, op claudereset.Operation, operator bool) {
 	fields := log.Fields{"auth": op.CredentialID, "grant": op.GrantID, "trigger": op.Trigger, "operation": op.ID}
 	release, errReserve := c.m.AcquirePolicyReset(ctx, op.CredentialID)
 	if errReserve != nil {
@@ -1453,8 +1474,8 @@ func (c *claudeResetController) submit(ctx context.Context, t claimTarget, op cl
 	deadline := op.CreatedAt.Add(claudereset.ClaimRetryWindow)
 	// A claim whose grant has reached its last call is sent on last-call terms,
 	// whatever first triggered it.
-	lastCall := op.Trigger == claudereset.TriggerLastCall || c.lastCallDue(op.CredentialID, op.GrantID, op.ID)
-	if !c.gateOpen() || !c.unchanged(t, !lastCall) || (!lastCall && c.poolChanged(t, op)) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge {
+	lastCall := operator || op.OperatorRequested || op.Trigger == claudereset.TriggerLastCall || op.Trigger == claudereset.TriggerManual || c.lastCallDue(op.CredentialID, op.GrantID, op.ID)
+	if !c.gateOpen() || !c.unchanged(t, !lastCall) || (!lastCall && c.poolChanged(t, op)) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge || !sendable(op, t.obs, c.now()) {
 		if op.Attempts == 1 {
 			op.State, op.Result, op.UpdatedAt = claudereset.OpFailed, claudereset.ResultNotSent, c.now()
 			_ = c.saveOp(op)
@@ -1514,11 +1535,12 @@ func (c *claudeResetController) submit(ctx context.Context, t claimTarget, op cl
 
 // settled decides op from a verified inventory read of the same identity:
 // fewer resets left means spent, the same count means not spent. A vanished
-// grant counts as spent only when a cleared window is reported, fell at least
-// claudeResetDropPoints below its own baseline and has not renewed naturally.
-// known is false when the evidence cannot decide.
+// grant, or a later grant that carries the same id, counts as spent only when
+// a cleared window is reported, fell at least claudeResetDropPoints below its
+// own baseline and has not renewed naturally. known is false when the
+// evidence cannot decide.
 func settled(op claudereset.Operation, obs claudereset.Observation, now time.Time) (consumed bool, known bool) {
-	if g, ok := findGrant(obs, op.GrantID); ok {
+	if g, ok := findGrant(obs, op.GrantID); ok && sameGeneration(op, g) {
 		return g.ResetsLeft < op.ResetsLeftBefore, true
 	}
 	for _, item := range []struct {
@@ -1549,7 +1571,7 @@ func (c *claudeResetController) recoverPending(ctx context.Context) {
 		now := c.now()
 		age := now.Sub(op.CreatedAt)
 		every := claudeResetRetryEvery
-		if op.Trigger == claudereset.TriggerLastCall || c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
+		if op.Trigger == claudereset.TriggerLastCall || op.Trigger == claudereset.TriggerManual || op.OperatorRequested || c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
 			// Every tick: the cutoff leaves few attempts.
 			every = claudeResetRetryEvery / 2
 		}
@@ -1574,6 +1596,14 @@ func (c *claudeResetController) recoverPending(ctx context.Context) {
 				// last call, so the trigger check below would strand it.
 				if c.lastCallDue(op.CredentialID, op.GrantID, op.ID) {
 					c.submit(ctx, t, op)
+					continue
+				}
+				// An operator's claim, or one an operator took over, is resent
+				// while its grant may still be spent: no decision rule applies.
+				if op.Trigger == claudereset.TriggerManual || op.OperatorRequested {
+					if c.manualDue(op.CredentialID, op.GrantID, op.ID) {
+						c.submit(ctx, t, op)
+					}
 					continue
 				}
 				if op.Trigger == claudereset.TriggerLastCall {
@@ -1613,6 +1643,21 @@ func (c *claudeResetController) lastCallDue(accountID, grantID, ignoreOp string)
 		}
 		g, ok := findGrant(a.Observation, grantID)
 		return ok && claudereset.LastCallUsable(a, g, in.Now)
+	}
+	return false
+}
+
+// manualDue reports whether an operator may spend the account's grant now, on
+// verified evidence, leaving ignoreOp (a claim being resent) out of the
+// account's history.
+func (c *claudeResetController) manualDue(accountID, grantID, ignoreOp string) bool {
+	in := c.input(c.claudeAuths(), ignoreOp, false)
+	for _, a := range in.Accounts {
+		if a.ID != accountID {
+			continue
+		}
+		g, ok := findGrant(a.Observation, grantID)
+		return ok && claudereset.ManualUsable(a, g, in.Now)
 	}
 	return false
 }
@@ -1794,6 +1839,9 @@ type ClaudeResetAccountStatus struct {
 	Session          claudereset.Window       `json:"session"`
 	BackoffUntil     *time.Time               `json:"backoff_until,omitempty"`
 	Grants           []ClaudeResetGrantStatus `json:"grants"`
+	// Identity fingerprints the account's verified identity
+	// (ClaudeResetFingerprint); an operator's claim must name it.
+	Identity string `json:"identity,omitempty"`
 }
 
 // ClaudeResetStatus is the controller's read-only state for management views.
@@ -1825,8 +1873,227 @@ func (m *Manager) ClaudeResetStatus() (ClaudeResetStatus, bool) {
 	return c.status(), true
 }
 
+// Errors of ClaimClaudeResetNow.
+var (
+	// ErrClaudeResetUnavailable: the controller is not running or its journal
+	// cannot be read.
+	ErrClaudeResetUnavailable = errors.New("claude reset: automatic resets are not running")
+	// ErrClaudeResetGateClosed: this instance may not redeem now (not the
+	// writer, read-only, or Claude resets switched off).
+	ErrClaudeResetGateClosed = errors.New("claude reset: this instance may not redeem now")
+	// ErrClaudeResetBusy: another redemption or a deploy holds the lock.
+	ErrClaudeResetBusy = errors.New("claude reset: another redemption is running")
+	// ErrClaudeResetUnreadable: the account could not be read with a verified
+	// token.
+	ErrClaudeResetUnreadable = errors.New("claude reset: the account could not be read")
+	// ErrClaudeResetNotUsable: the provider does not accept the grant now, or
+	// a claim on it may already have spent it.
+	ErrClaudeResetNotUsable = errors.New("claude reset: the grant cannot be spent now")
+	// ErrClaudeResetAccountChanged: the credential no longer has the identity
+	// the operator saw.
+	ErrClaudeResetAccountChanged = errors.New("claude reset: the account changed")
+	// ErrClaudeResetChanged: the grant's resets left changed since the
+	// operator saw it, and no claim made from that state is journaled.
+	ErrClaudeResetChanged = errors.New("claude reset: the grant changed")
+	// ErrClaudeResetOpen: another claim on the grant, made from a different
+	// state, is still open.
+	ErrClaudeResetOpen = errors.New("claude reset: another claim on the grant is open")
+)
+
+// ClaimExpectation is what the operator saw when asking for a reset: the
+// account's identity fingerprint (ClaudeResetFingerprint), the grant's resets
+// left and its end. A click spends one reset from that state, never another;
+// a grant that carries the same id and count again after it ended is another
+// state.
+type ClaimExpectation struct {
+	Identity   string
+	ResetsLeft int
+	EndsAt     time.Time
+}
+
+// sameGrantEnd compares grant ends to the second, as the status view shows
+// them; a grant without an end matches only another without one.
+func sameGrantEnd(a, b time.Time) bool {
+	if a.IsZero() || b.IsZero() {
+		return a.IsZero() == b.IsZero()
+	}
+	return a.Unix() == b.Unix()
+}
+
+// ClaudeResetFingerprint names a verified account identity without its ids.
+func ClaudeResetFingerprint(account, org string) string {
+	if account == "" || org == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("claude-account\x00" + account + "\x00" + org))
+	return hex.EncodeToString(sum[:16])
+}
+
+// ClaimClaudeResetNow spends one reset of a grant at once at an operator's
+// request, as the operator saw it: the account must still have the identity
+// want names, and one reset is spent from want.ResetsLeft. A claim already
+// made from that state answers the request instead of a new one: an open
+// claim is resent with its request id, a finished one is returned. So a
+// retried or repeated click never spends a second reset, however late. It
+// uses the automatic claim path: journaled before it is sent, under the
+// redemption lock and the writer gate. No decision rule or local state
+// applies; the provider's own conditions do.
+func (m *Manager) ClaimClaudeResetNow(ctx context.Context, id, grantID string, want ClaimExpectation) (claudereset.Operation, error) {
+	if m == nil {
+		return claudereset.Operation{}, ErrClaudeResetUnavailable
+	}
+	m.claudeResetMu.Lock()
+	c := m.claudeResets
+	m.claudeResetMu.Unlock()
+	if c == nil {
+		return claudereset.Operation{}, ErrClaudeResetUnavailable
+	}
+	return c.claimNow(ctx, id, grantID, want)
+}
+
+func (c *claudeResetController) claimNow(ctx context.Context, id, grantID string, want ClaimExpectation) (claudereset.Operation, error) {
+	if !c.gateOpen() {
+		return claudereset.Operation{}, ErrClaudeResetGateClosed
+	}
+	if !c.ensureJournal() {
+		return claudereset.Operation{}, ErrClaudeResetUnavailable
+	}
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return claudereset.Operation{}, ErrClaudeResetBusy
+	}
+	defer unlock()
+	if !c.gateOpen() {
+		return claudereset.Operation{}, ErrClaudeResetGateClosed
+	}
+	if !c.reloadJournal() {
+		return claudereset.Operation{}, ErrClaudeResetUnavailable
+	}
+	a, ok := c.m.GetByID(id)
+	if !ok || !isClaudeAuth(a) {
+		return claudereset.Operation{}, ErrClaudeResetUnreadable
+	}
+	account, org := claudeResetIdentity(a)
+	if ClaudeResetFingerprint(account, org) != want.Identity {
+		return claudereset.Operation{}, ErrClaudeResetAccountChanged
+	}
+	// A claim on this account's grant, under any credential of the account:
+	// the account's resets are the same whichever file carries its token.
+	mine := func(op claudereset.Operation) bool {
+		return op.GrantID == grantID && op.AccountUUID == account && op.OrganizationUUID == org
+	}
+	// A claim made from the state the operator saw is the answer. An open
+	// one, automatic or manual, becomes the operator's: marked so, then
+	// resent on the operator's terms with its request id; only if it provably
+	// did not spend the grant and can no longer be resent may a new claim
+	// start. A finished one that may have spent the grant is returned,
+	// however long ago it ran.
+	for _, op := range c.operations() {
+		// The same state includes the grant's end: a claim on a grant that has
+		// ended never answers a click on a later grant with the same id and
+		// count (while still open it does block a new claim beside it, below).
+		// A claim journaled without its grant's end cannot tell, so it counts
+		// as the same grant: it may have spent this reset.
+		if !mine(op) || op.ResetsLeftBefore != want.ResetsLeft || !op.GrantEndsAt.IsZero() && !sameGrantEnd(op.GrantEndsAt, want.EndsAt) {
+			continue
+		}
+		if op.State != claudereset.OpPending {
+			if op.MayHaveSpent() {
+				return op, nil
+			}
+			continue
+		}
+		// An open claim under another credential of the account is resolved
+		// through that credential by the automatic loop; the click waits.
+		if op.CredentialID != id {
+			continue
+		}
+		if !op.OperatorRequested {
+			op.OperatorRequested = true
+			if errSave := c.saveOp(op); errSave != nil {
+				return claudereset.Operation{}, ErrClaudeResetUnavailable
+			}
+		}
+		got, over, errResend := c.resendNow(ctx, op)
+		if errResend != nil || !over {
+			return got, errResend
+		}
+	}
+	// An open claim made from another state may still spend the grant: no
+	// new claim beside it, and it is not this click's answer either.
+	for _, op := range c.operations() {
+		if mine(op) && op.State == claudereset.OpPending {
+			return claudereset.Operation{}, ErrClaudeResetOpen
+		}
+	}
+	t, ok := c.target(ctx, id, account, org, false)
+	if !ok {
+		return claudereset.Operation{}, ErrClaudeResetUnreadable
+	}
+	grant, ok := findGrant(t.obs, grantID)
+	if ok && (grant.ResetsLeft != want.ResetsLeft || !sameGrantEnd(grant.EndsAt, want.EndsAt)) {
+		return claudereset.Operation{}, ErrClaudeResetChanged
+	}
+	if !ok || !c.manualDue(id, grantID, "") {
+		return claudereset.Operation{}, ErrClaudeResetNotUsable
+	}
+	now := c.now()
+	op := claudereset.Operation{
+		ID: uuid.NewString(), RequestID: uuid.NewString(), CredentialID: t.auth.ID, AccountUUID: account, OrganizationUUID: org,
+		GrantID: grant.ID, GrantLabel: grant.Label, Class: grant.Class, ClearsWeekly: grant.ClearsWeek, ClearsFable: grant.ClearsFable,
+		Trigger: claudereset.TriggerManual, Reason: "requested by an operator", ResetsLeftBefore: grant.ResetsLeft, GrantEndsAt: grant.EndsAt,
+		WeeklyBefore: baseline(grant.ClearsWeek, t.obs.Weekly), FableBefore: baseline(grant.ClearsFable, t.obs.Fable),
+		State: claudereset.OpPending, CreatedAt: now, UpdatedAt: now, OperatorRequested: true,
+	}
+	log.WithFields(log.Fields{"auth": op.CredentialID, "grant": op.GrantID, "trigger": op.Trigger}).Info("claude reset: claiming reset at an operator's request")
+	c.submitAs(ctx, t, op, true)
+	// A claim missing from the journal was never sent: the account's reset
+	// reservation was taken.
+	got := c.operation(op.ID, claudereset.Operation{})
+	if got.ID == "" {
+		return claudereset.Operation{}, ErrClaudeResetBusy
+	}
+	return got, nil
+}
+
+// resendNow resends an open claim at an operator's request, on last-call
+// terms and with its request id. over reports that the claim provably did not
+// spend its grant and can no longer be resent, so a new claim may start.
+func (c *claudeResetController) resendNow(ctx context.Context, op claudereset.Operation) (claudereset.Operation, bool, error) {
+	t, ok := c.reconcileTarget(ctx, op.CredentialID, op.AccountUUID, op.OrganizationUUID)
+	if !ok {
+		return op, false, ErrClaudeResetUnreadable
+	}
+	consumed, known := settled(op, t.obs, c.now())
+	switch {
+	case known && consumed:
+		c.settle(ctx, op, claudereset.OpDone, claudereset.ResultReconciled)
+	case known && c.now().Sub(op.CreatedAt) >= claudereset.ClaimRetryWindow:
+		c.settle(ctx, op, claudereset.OpFailed, claudereset.ResultNotConsumed)
+		return c.operation(op.ID, op), true, nil
+	default:
+		c.submitAs(ctx, t, op, true)
+	}
+	return c.operation(op.ID, op), false, nil
+}
+
+// operation returns the journaled state of operation id, or fallback when the
+// journal does not hold it.
+func (c *claudeResetController) operation(id string, fallback claudereset.Operation) claudereset.Operation {
+	for _, op := range c.operations() {
+		if op.ID == id {
+			return op
+		}
+	}
+	return fallback
+}
+
 func (c *claudeResetController) status() ClaudeResetStatus {
-	in := c.input(c.claudeAuths(), "", false)
+	// One credential snapshot for inventory and identities: inventory is only
+	// attached for the identity it was read with, so each fingerprint names
+	// the account its inventory belongs to.
+	auths := c.claudeAuths()
+	in := c.input(auths, "", false)
 	plan := claudereset.Decide(in)
 	now := in.Now
 	c.mu.Lock()
@@ -1845,9 +2112,13 @@ func (c *claudeResetController) status() ClaudeResetStatus {
 		errs[id] = e.err
 	}
 	c.mu.Unlock()
+	identities := map[string]string{}
+	for _, auth := range auths {
+		identities[auth.ID] = ClaudeResetFingerprint(claudeResetIdentity(auth))
+	}
 	for _, a := range in.Accounts {
 		st := ClaudeResetAccountStatus{Healthy: a.Healthy, Pending: a.Pending, Error: errs[a.ID], Eligible: a.Eligible, IneligibleReason: a.IneligibleReason,
-			AtLimit: a.AtLimit, Weekly: a.Weekly, Fable: a.Fable, Session: a.Session, Grants: []ClaudeResetGrantStatus{}}
+			AtLimit: a.AtLimit, Weekly: a.Weekly, Fable: a.Fable, Session: a.Session, Grants: []ClaudeResetGrantStatus{}, Identity: identities[a.ID]}
 		if !a.ObservedAt.IsZero() {
 			observed := a.ObservedAt
 			st.ObservedAt = &observed

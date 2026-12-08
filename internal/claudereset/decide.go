@@ -45,6 +45,8 @@ const (
 	TriggerFableNeed  = "fable_need"
 	TriggerExpiry     = "expiry"
 	TriggerLastCall   = "last_call"
+	// TriggerManual is a claim an operator requested for one grant.
+	TriggerManual = "manual"
 )
 
 // Tuning. Usage is measured in percentage points of one account's window, so
@@ -580,9 +582,27 @@ func fullyUsed(a Account, g Grant) bool {
 // (health, holds, force-account, usage, 5-hour limits, failure backoff, claim
 // settling) is deliberately ignored, since the grant is lost otherwise.
 func LastCallUsable(a Account, g Grant, now time.Time) bool {
-	switch {
-	case g.EndsAt.IsZero() || g.EndsAt.Sub(now) > LastCall || g.EndsAt.Sub(now) <= ExpiryCutoff:
+	if g.EndsAt.IsZero() || g.EndsAt.Sub(now) > LastCall || g.EndsAt.Sub(now) <= ExpiryCutoff {
 		return false
+	}
+	return providerAccepts(a, g, now)
+}
+
+// ManualUsable reports whether an operator may spend grant g on account a now.
+// It checks what LastCallUsable checks except the time window: the operator
+// chooses the moment, up to the grant's end.
+func ManualUsable(a Account, g Grant, now time.Time) bool {
+	if !g.EndsAt.IsZero() && !g.EndsAt.After(now) {
+		return false
+	}
+	return providerAccepts(a, g, now)
+}
+
+// providerAccepts reports whether the provider still accepts grant g on
+// account a, and no claim on that grant may already have spent it. Local state
+// is ignored.
+func providerAccepts(a Account, g Grant, now time.Time) bool {
+	switch {
 	case !a.Eligible, !a.CooldownUntil.IsZero() && a.CooldownUntil.After(now):
 		return false
 	case g.Class == ClassUnsupported, g.ResetsLeft <= 0, g.Paused, !g.UsableNow, g.Blocked:
@@ -592,14 +612,13 @@ func LastCallUsable(a Account, g Grant, now time.Time) bool {
 	case g.RequiresLimit && !a.AtLimit:
 		return false
 	}
-	// A pending claim on this grant may already have spent it, and is resent
-	// instead. One on another grant does not hold this one back: it is lost
-	// otherwise.
 	// After a claim that may have spent this grant, only a later read can
 	// show it still has resets left; an older one would claim it again.
 	if at := a.GrantClaimedAt[g.ID]; !at.IsZero() && !a.ObservedAt.After(at) {
 		return false
 	}
+	// A pending claim on this grant may already have spent it, and is resent
+	// instead. One on another grant does not hold this one back.
 	if a.PendingGrants != nil {
 		return !a.PendingGrants[g.ID]
 	}

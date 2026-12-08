@@ -498,3 +498,24 @@ func TestLastCallWaitsForAReadAfterAClaim(t *testing.T) {
 		t.Fatalf("claims = %+v, want the grant once a later read lists it", claims)
 	}
 }
+
+// A manual claim needs only what the provider requires, up to the grant's end.
+func TestManualUsableIgnoresTheWindowNotTheProvider(t *testing.T) {
+	g := weeklyGrant("full", testNow.Add(3*24*time.Hour))
+	a := account("a", 10, 5*24*time.Hour, 0, g)
+	a.Healthy = false
+	if !ManualUsable(a, g, testNow) {
+		t.Fatal("manual claim refused days before the end on an unhealthy account")
+	}
+	if LastCallUsable(a, g, testNow) {
+		t.Fatal("last call open days before the end")
+	}
+	g.ResetsLeft = 0
+	if ManualUsable(a, g, testNow) {
+		t.Fatal("manual claim allowed with no resets left")
+	}
+	g.ResetsLeft = 1
+	if ManualUsable(a, g, g.EndsAt) {
+		t.Fatal("manual claim allowed at the grant's end")
+	}
+}

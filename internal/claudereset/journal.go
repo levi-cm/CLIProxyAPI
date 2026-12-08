@@ -95,6 +95,9 @@ type Operation struct {
 	Result       string          `json:"result,omitempty"`
 	// Attempts counts submissions; it is saved before each one is sent.
 	Attempts int `json:"attempts"`
+	// OperatorRequested marks a claim an operator asked for or took over: it
+	// is resent on the operator's terms, up to its grant's end.
+	OperatorRequested bool `json:"operator_requested,omitempty"`
 	// ConfirmedAt is when the outcome was received or reconciled. Observations
 	// and cooldowns up to it may predate the reset.
 	ConfirmedAt time.Time `json:"confirmed_at,omitzero"`
@@ -270,6 +273,10 @@ func AccountKey(accountUUID, credentialID string) string {
 	}
 	return "credential:" + credentialID
 }
+
+// MayHaveSpent reports whether the claim may have spent its grant: it is open,
+// done, or ended without proof either way.
+func (o Operation) MayHaveSpent() bool { return o.mayHaveSpent() }
 
 // mayHaveSpent reports operations that spent, or may have spent, a reset.
 func (o Operation) mayHaveSpent() bool {

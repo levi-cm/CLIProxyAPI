@@ -2359,6 +2359,14 @@ func TestClaudeResetNeedClaimPendingIntoLastCallResendsOnce(t *testing.T) {
 	obs := f.client.statuses["b"]
 	obs.Grants[0].EndsAt = f.now.Add(claudereset.LastCall - time.Minute)
 	f.client.statuses["b"] = obs
+	// The fixture moves the grant's end instead of the clock. A grant's end
+	// never changes, so the journaled claim moves with it: it stays a claim on
+	// this grant, not on a later one that carries the same id.
+	pending := f.op(t, "b")
+	pending.GrantEndsAt = obs.Grants[0].EndsAt
+	if err := f.c.saveOp(pending); err != nil {
+		t.Fatal(err)
+	}
 	f.client.results = []string{""}
 	f.c.tick(context.Background())
 	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
@@ -2464,5 +2472,696 @@ func TestClaudeResetNeverReadUsage401RenewsToken(t *testing.T) {
 	}
 	if c.rejected {
 		t.Fatalf("never renewed the token rejected by the usage endpoint, claims=%v", f.client.claims)
+	}
+}
+
+// manualFixture has grants ending in three days on partly used accounts:
+// no decision rule would spend them now.
+func manualFixture(t *testing.T) *claudeResetFixture {
+	f := newClaudeResetFixture(t)
+	f.clearRefusals()
+	for _, id := range []string{"a", "b", "c"} {
+		obs := f.client.statuses[id]
+		obs.Weekly.Used = 60
+		obs.Grants[0].EndsAt = f.now.Add(3 * 24 * time.Hour)
+		f.client.statuses[id] = obs
+	}
+	f.m.claudeResetMu.Lock()
+	f.m.claudeResets = f.c
+	f.m.claudeResetMu.Unlock()
+	return f
+}
+
+// An operator's claim spends the grant at once, whatever the decision rules
+// and the account's local state say.
+func TestClaudeResetManualClaimSpendsAtOnce(t *testing.T) {
+	f := manualFixture(t)
+	f.hold("a", true)
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 0 {
+		t.Fatalf("automatic claims %v; the fixture must not spend on its own", f.client.claims)
+	}
+	f.client.results = []string{"reset"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.State != claudereset.OpDone || op.Trigger != claudereset.TriggerManual || op.Result != "reset" {
+		t.Fatalf("op = %+v, err = %v", op, err)
+	}
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/full-reset-2611/") {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+}
+
+// A grant the provider does not accept, or one already spent, is refused
+// without a claim.
+func TestClaudeResetManualClaimRefusesUnusableGrant(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].ResetsLeft = 0
+	f.client.statuses["a"] = obs
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611")); !errors.Is(err, ErrClaudeResetNotUsable) {
+		t.Fatalf("err = %v, want ErrClaudeResetNotUsable", err)
+	}
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "no-such-grant", seen(t, f, "a", "no-such-grant")); !errors.Is(err, ErrClaudeResetNotUsable) {
+		t.Fatalf("err = %v, want ErrClaudeResetNotUsable for an unknown grant", err)
+	}
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+}
+
+// A closed gate (not the writer, read-only, resets off) refuses the claim.
+func TestClaudeResetManualClaimNeedsTheGate(t *testing.T) {
+	f := manualFixture(t)
+	f.allow = false
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611")); !errors.Is(err, ErrClaudeResetGateClosed) {
+		t.Fatalf("err = %v, want ErrClaudeResetGateClosed", err)
+	}
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+}
+
+// A claim whose answer was lost is resent with its request id, by a second
+// click and by the controller's own ticks; it never starts another claim.
+func TestClaudeResetManualClaimResendsItsOpenClaim(t *testing.T) {
+	f := manualFixture(t)
+	f.client.results = []string{""}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.State != claudereset.OpPending {
+		t.Fatalf("op = %+v, err = %v, want a pending claim", op, err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{""}
+	if _, err = f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611")); err != nil {
+		t.Fatal(err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 3 || f.client.claims[1] != f.client.claims[0] || f.client.claims[2] != f.client.claims[0] {
+		t.Fatalf("claims = %v, want one request id sent three times", f.client.claims)
+	}
+	if got := f.op(t, "a"); got.State != claudereset.OpDone || got.Trigger != claudereset.TriggerManual {
+		t.Fatalf("op = %+v", got)
+	}
+}
+
+// A click resends an open automatic claim on the grant on the operator's
+// terms, even in the minutes before the grant ends where the automatic rules
+// hold a resend back.
+func TestClaudeResetManualClaimResendsAnAutomaticClaimNearTheEnd(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].EndsAt = f.now.Add(time.Minute)
+	f.client.statuses["a"] = obs
+	if !f.c.ensureJournal() {
+		t.Fatal("journal")
+	}
+	a, _ := f.m.GetByID("a")
+	account, org := claudeResetIdentity(a)
+	open := claudereset.Operation{ID: "need-op", RequestID: "11111111-2222-3333-4444-555555555555", CredentialID: "a", AccountUUID: account, OrganizationUUID: org,
+		GrantID: "full-reset-2611", Class: claudereset.ClassWeekly, ClearsWeekly: true, Trigger: claudereset.TriggerWeeklyNeed, ResetsLeftBefore: 1,
+		State: claudereset.OpPending, CreatedAt: f.now.Add(-time.Minute), UpdatedAt: f.now.Add(-time.Minute), Attempts: 1,
+		WeeklyBefore: &claudereset.WindowBaseline{Used: 60, ResetAt: obs.Weekly.ResetAt}}
+	if err := f.c.saveOp(open); err != nil {
+		t.Fatal(err)
+	}
+	f.client.results = []string{"reset"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID != "need-op" || op.State != claudereset.OpDone {
+		t.Fatalf("op = %+v, err = %v", op, err)
+	}
+	if len(f.client.claims) != 1 || !strings.HasSuffix(f.client.claims[0], "/"+open.RequestID) {
+		t.Fatalf("claims = %v, want the open claim resent with its request id", f.client.claims)
+	}
+}
+
+// A claim the account's reservation kept from the journal was never sent and
+// is reported as busy, not as pending.
+func TestClaudeResetManualClaimReportsANotSentClaimAsBusy(t *testing.T) {
+	f := manualFixture(t)
+	release, err := f.m.AcquirePolicyReset(context.Background(), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err = f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611")); !errors.Is(err, ErrClaudeResetBusy) {
+		t.Fatalf("err = %v, want ErrClaudeResetBusy", err)
+	}
+	if len(f.client.claims) != 0 || len(f.c.operations()) != 0 {
+		t.Fatalf("claims %v, operations %v", f.client.claims, f.c.operations())
+	}
+}
+
+// openClaim journals a pending claim on a's grant, as the automatic path
+// would, made at createdAt.
+func openClaim(t *testing.T, f *claudeResetFixture, trigger string, createdAt time.Time) claudereset.Operation {
+	t.Helper()
+	if !f.c.ensureJournal() {
+		t.Fatal("journal")
+	}
+	a, _ := f.m.GetByID("a")
+	account, org := claudeResetIdentity(a)
+	obs := f.client.statuses["a"]
+	op := claudereset.Operation{ID: "open-" + trigger, RequestID: uuid.NewString(), CredentialID: "a", AccountUUID: account, OrganizationUUID: org,
+		GrantID: "full-reset-2611", Class: claudereset.ClassWeekly, ClearsWeekly: true, Trigger: trigger, ResetsLeftBefore: obs.Grants[0].ResetsLeft,
+		State: claudereset.OpPending, CreatedAt: createdAt, UpdatedAt: createdAt, Attempts: 1,
+		WeeklyBefore: &claudereset.WindowBaseline{Used: obs.Weekly.Used, ResetAt: obs.Weekly.ResetAt}}
+	if err := f.c.saveOp(op); err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+// A click's open claim that provably did not spend the grant and can no longer
+// be resent is settled, and one new claim starts under a new request id.
+func TestClaudeResetManualStaleClaimIsSettledAndReplaced(t *testing.T) {
+	f := manualFixture(t)
+	stale := openClaim(t, f, claudereset.TriggerManual, f.now.Add(-2*claudereset.ClaimRetryWindow))
+	f.client.results = []string{"reset"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID == stale.ID || op.State != claudereset.OpDone || op.RequestID == stale.RequestID {
+		t.Fatalf("op = %+v, err = %v", op, err)
+	}
+	if old := f.c.operation(stale.ID, claudereset.Operation{}); old.State != claudereset.OpFailed || old.Result != claudereset.ResultNotConsumed {
+		t.Fatalf("stale claim = %+v, want failed/not consumed", old)
+	}
+	if len(f.client.claims) != 1 || strings.HasSuffix(f.client.claims[0], "/"+stale.RequestID) {
+		t.Fatalf("claims = %v, want one under the new request id", f.client.claims)
+	}
+}
+
+// seen is what the dashboard shows for account id's grant right now: the
+// account's identity fingerprint and the grant's resets left.
+func seen(t *testing.T, f *claudeResetFixture, id, grantID string) ClaimExpectation {
+	t.Helper()
+	a, ok := f.m.GetByID(id)
+	if !ok {
+		t.Fatalf("no account %s", id)
+	}
+	want := ClaimExpectation{Identity: ClaudeResetFingerprint(claudeResetIdentity(a))}
+	for _, g := range f.client.statuses[id].Grants {
+		if g.ID == grantID {
+			want.ResetsLeft, want.EndsAt = g.ResetsLeft, g.EndsAt
+		}
+	}
+	return want
+}
+
+// A click spends one reset from the state it saw: retried after a lost
+// answer, however late, it gets that claim back and never spends a second
+// reset. A click on the new state spends the next one, as asked.
+func TestClaudeResetManualClickSpendsOneResetFromWhatItSaw(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].ResetsTotal, obs.Grants[0].ResetsLeft = 2, 2
+	f.client.statuses["a"] = obs
+	click := seen(t, f, "a", "full-reset-2611")
+	f.client.results = []string{"reset"}
+	first, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", click)
+	if err != nil || first.State != claudereset.OpDone {
+		t.Fatalf("first = %+v, err = %v", first, err)
+	}
+	obs = f.client.statuses["a"]
+	obs.Grants[0].ResetsLeft = 1
+	f.client.statuses["a"] = obs
+	f.now = f.now.Add(2 * time.Hour)
+	f.client.results = []string{"reset"}
+	again, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", click)
+	if err != nil || again.ID != first.ID || len(f.client.claims) != 1 {
+		t.Fatalf("again = %+v, err = %v, claims = %v; want the first claim and no second spend", again, err, f.client.claims)
+	}
+	next, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || next.ID == first.ID || next.State != claudereset.OpDone || len(f.client.claims) != 2 {
+		t.Fatalf("next = %+v, err = %v, claims = %v; want the second reset spent on the new state", next, err, f.client.claims)
+	}
+}
+
+// An automatic claim made from the state a click saw answers the click; a
+// click that sees the state after it spends the remaining reset, even right
+// before the grant ends.
+func TestClaudeResetManualClickAndTheAutomaticClaim(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].ResetsTotal, obs.Grants[0].ResetsLeft = 2, 2
+	obs.Grants[0].EndsAt = f.now.Add(time.Minute)
+	f.client.statuses["a"] = obs
+	stale := seen(t, f, "a", "full-reset-2611")
+	auto := openClaim(t, f, claudereset.TriggerLastCall, f.now.Add(-3*time.Minute))
+	auto.State, auto.Result, auto.UpdatedAt, auto.ConfirmedAt = claudereset.OpDone, "reset", f.now.Add(-2*time.Minute), f.now.Add(-2*time.Minute)
+	if err := f.c.saveOp(auto); err != nil {
+		t.Fatal(err)
+	}
+	obs = f.client.statuses["a"]
+	obs.Grants[0].ResetsLeft = 1
+	f.client.statuses["a"] = obs
+	f.client.results = []string{"reset"}
+	if op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", stale); err != nil || op.ID != auto.ID || len(f.client.claims) != 0 {
+		t.Fatalf("stale click: op = %+v, err = %v, claims = %v", op, err, f.client.claims)
+	}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID == auto.ID || op.State != claudereset.OpDone || len(f.client.claims) != 1 {
+		t.Fatalf("fresh click: op = %+v, err = %v, claims = %v; want the remaining reset spent", op, err, f.client.claims)
+	}
+}
+
+// A click is refused when the account behind the credential changed, or
+// when the grant changed with no claim from the state the click saw.
+func TestClaudeResetManualClickRefusesAChangedAccountOrGrant(t *testing.T) {
+	f := manualFixture(t)
+	want := seen(t, f, "a", "full-reset-2611")
+	other := want
+	other.Identity = ClaudeResetFingerprint("someone-else", "other-org")
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", other); !errors.Is(err, ErrClaudeResetAccountChanged) {
+		t.Fatalf("err = %v, want ErrClaudeResetAccountChanged", err)
+	}
+	stale := want
+	stale.ResetsLeft = want.ResetsLeft + 1
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", stale); !errors.Is(err, ErrClaudeResetChanged) {
+		t.Fatalf("err = %v, want ErrClaudeResetChanged", err)
+	}
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+}
+
+// A click that takes over an open automatic claim marks it as the
+// operator's: when the answer is lost, the controller keeps resending it in
+// the last two minutes, where an automatic claim would stop.
+func TestClaudeResetManualTakeoverOutlivesTheCutoff(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].EndsAt = f.now.Add(4 * time.Minute)
+	f.client.statuses["a"] = obs
+	open := openClaim(t, f, claudereset.TriggerLastCall, f.now.Add(-time.Minute))
+	f.client.results = []string{""}
+	if op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611")); err != nil || op.ID != open.ID || !op.OperatorRequested {
+		t.Fatalf("op = %+v, err = %v", op, err)
+	}
+	f.now = f.now.Add(150 * time.Second) // inside the 2-minute cutoff
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
+		t.Fatalf("claims = %v, want the taken-over claim resent inside the cutoff", f.client.claims)
+	}
+}
+
+// Found by review, with a lock that behaves like the production flock.
+
+// realTryLock makes the fixture's redemption lock behave like the
+// production flock: non-blocking, exclusive across goroutines.
+func realTryLock(t *testing.T, f *claudeResetFixture) {
+	var mu sync.Mutex
+	f.c.opts.Lock = func() (func(), error) {
+		if !mu.TryLock() {
+			return nil, errors.New("busy")
+		}
+		return mu.Unlock, nil
+	}
+	oldRetry, oldAttempts := claudeResetLockRetry, claudeResetLockAttempts
+	claudeResetLockRetry, claudeResetLockAttempts = 5*time.Millisecond, 2000
+	t.Cleanup(func() { claudeResetLockRetry, claudeResetLockAttempts = oldRetry, oldAttempts })
+}
+
+type clickResult struct {
+	op  claudereset.Operation
+	err error
+}
+
+// Two concurrent clicks on a grant holding several resets spend one.
+func TestClaudeResetManualConcurrentClicksSpendOnce(t *testing.T) {
+	f := manualFixture(t)
+	realTryLock(t, f)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].ResetsTotal, obs.Grants[0].ResetsLeft = 3, 3
+	f.client.statuses["a"] = obs
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	f.client.onClaim = func(string, string) { entered <- struct{}{}; <-release }
+	f.client.results = []string{"reset", "reset", "reset"}
+	want := seen(t, f, "a", "full-reset-2611")
+	res := make([]clickResult, 2)
+	var wg sync.WaitGroup
+	for i := range res {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", want)
+			res[i] = clickResult{op, err}
+		}(i)
+	}
+	<-entered
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if len(f.client.claims) != 1 {
+		t.Fatalf("claims = %v, results = %+v; want exactly one", f.client.claims, res)
+	}
+	for _, r := range res {
+		if r.err != nil {
+			t.Fatalf("results = %+v", res)
+		}
+		if r.op.ID != res[0].op.ID {
+			t.Fatalf("both clicks should report the same claim: %+v", res)
+		}
+	}
+}
+
+// A click racing the automatic last call: whichever runs first, the grant
+// is claimed once under one request id.
+func TestClaudeResetManualClickRacingTheLastCall(t *testing.T) {
+	for _, clickFirst := range []bool{true, false} {
+		f := manualFixture(t)
+		realTryLock(t, f)
+		obs := f.client.statuses["a"]
+		obs.Grants[0].EndsAt = f.now.Add(10 * time.Minute)
+		f.client.statuses["a"] = obs
+		entered := make(chan struct{}, 4)
+		release := make(chan struct{})
+		f.client.onClaim = func(string, string) { entered <- struct{}{}; <-release }
+		f.client.results = []string{"reset", "reset"}
+		want := seen(t, f, "a", "full-reset-2611")
+		var wg sync.WaitGroup
+		var click clickResult
+		runClick := func() {
+			defer wg.Done()
+			op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", want)
+			click = clickResult{op, err}
+		}
+		runTick := func() { defer wg.Done(); f.c.tick(context.Background()) }
+		wg.Add(2)
+		if clickFirst {
+			go runClick()
+		} else {
+			go runTick()
+		}
+		<-entered
+		if clickFirst {
+			go runTick()
+		} else {
+			go runClick()
+		}
+		time.Sleep(150 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		if len(f.client.claims) != 1 {
+			t.Fatalf("clickFirst=%v claims = %v click = %+v", clickFirst, f.client.claims, click)
+		}
+		if click.err != nil || click.op.State != claudereset.OpDone {
+			t.Fatalf("clickFirst=%v click = %+v", clickFirst, click)
+		}
+	}
+}
+
+// A claim from the state the click saw that ended without proof either way
+// (it may have spent the grant) answers the click; no claim is sent.
+func TestClaudeResetManualUnresolvedClaimAnswersTheClick(t *testing.T) {
+	for _, result := range []string{claudereset.ResultUnresolved, claudereset.ResultIdentityChanged, claudereset.ResultAccountGone} {
+		f := manualFixture(t)
+		op := openClaim(t, f, claudereset.TriggerExpiry, f.now.Add(-2*time.Hour))
+		op.State, op.Result, op.UpdatedAt = claudereset.OpFailed, result, f.now.Add(-10*time.Minute)
+		if err := f.c.saveOp(op); err != nil {
+			t.Fatal(err)
+		}
+		f.client.results = []string{"reset"}
+		got, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+		if err != nil || got.ID != op.ID || len(f.client.claims) != 0 {
+			t.Fatalf("%s: got = %+v err = %v claims = %v", result, got, err, f.client.claims)
+		}
+	}
+}
+
+// A pending claim on the same account's grant made under another credential
+// id blocks a new claim.
+func TestClaudeResetManualPendingUnderAnotherCredentialBlocks(t *testing.T) {
+	f := manualFixture(t)
+	op := openClaim(t, f, claudereset.TriggerLastCall, f.now.Add(-time.Minute))
+	op.ID, op.CredentialID = "other-cred-op", "old-credential"
+	if err := f.c.saveOp(op); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the "a" copy openClaim saved, keep only the other-credential one.
+	ops := f.c.operations()
+	for _, o := range ops {
+		if o.ID == "open-last_call" {
+			o.State, o.Result = claudereset.OpFailed, claudereset.ResultNotSent
+			_ = f.c.saveOp(o)
+		}
+	}
+	f.client.results = []string{"reset"}
+	_, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if !errors.Is(err, ErrClaudeResetOpen) || len(f.client.claims) != 0 {
+		t.Fatalf("err = %v claims = %v", err, f.client.claims)
+	}
+}
+
+// A refused first attempt (provider result) does not block a later click,
+// and is not returned as the answer.
+func TestClaudeResetManualRefusedClaimDoesNotBlockTheNextClick(t *testing.T) {
+	f := manualFixture(t)
+	f.client.results = []string{"ineligible"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.State != claudereset.OpFailed {
+		t.Fatalf("op = %+v err = %v", op, err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	again, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || again.ID == op.ID || again.State != claudereset.OpDone {
+		t.Fatalf("again = %+v err = %v", again, err)
+	}
+}
+
+// Context cancelled after journaling (caller gone): claim stays pending and
+// the next click resends it with the same request id.
+func TestClaudeResetManualClaimSurvivesTheCallerLeaving(t *testing.T) {
+	f := manualFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	f.client.onClaim = func(string, string) { cancel() }
+	f.client.results = []string{""}
+	op, err := f.m.ClaimClaudeResetNow(ctx, "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.State != claudereset.OpPending {
+		t.Fatalf("op = %+v err = %v", op, err)
+	}
+	f.client.onClaim = nil
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	again, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || again.ID != op.ID || len(f.client.claims) != 2 || f.client.claims[0] != f.client.claims[1] {
+		t.Fatalf("again = %+v err = %v claims = %v", again, err, f.client.claims)
+	}
+}
+
+// An open claim made from another state is neither taken over nor reported
+// as the click's answer, and no claim starts beside it; a stale replay still
+// gets its own earlier claim back.
+func TestClaudeResetManualClickLeavesAnotherStatesOpenClaimAlone(t *testing.T) {
+	f := manualFixture(t)
+	obs := f.client.statuses["a"]
+	obs.Grants[0].ResetsTotal, obs.Grants[0].ResetsLeft = 2, 2
+	f.client.statuses["a"] = obs
+	replay := seen(t, f, "a", "full-reset-2611") // the operator's earlier view: 2 left
+	f.client.results = []string{"reset"}
+	first, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", replay)
+	if err != nil || first.State != claudereset.OpDone {
+		t.Fatalf("first = %+v, err = %v", first, err)
+	}
+	obs = f.client.statuses["a"]
+	obs.Grants[0].ResetsLeft = 1
+	f.client.statuses["a"] = obs
+	open := openClaim(t, f, claudereset.TriggerLastCall, f.now.Add(-time.Minute)) // from the state with 1 left
+	f.now = f.now.Add(time.Minute)
+	if op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", replay); err != nil || op.ID != first.ID {
+		t.Fatalf("replay = %+v, err = %v; want its own claim", op, err)
+	}
+	// A click from a view with 0 left matches neither claim: refused while
+	// the other is open.
+	gone := seen(t, f, "a", "full-reset-2611")
+	gone.ResetsLeft = 0
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", gone); !errors.Is(err, ErrClaudeResetOpen) {
+		t.Fatalf("err = %v, want ErrClaudeResetOpen", err)
+	}
+	if got := f.c.operation(open.ID, claudereset.Operation{}); got.OperatorRequested || got.State != claudereset.OpPending {
+		t.Fatalf("open claim = %+v; another state's click must leave it alone", got)
+	}
+	if len(f.client.claims) != 1 {
+		t.Fatalf("claims = %v", f.client.claims)
+	}
+}
+
+// The status view names each account by the fingerprint of the identity its
+// inventory was read with.
+func TestClaudeResetStatusFingerprintsTheShownAccount(t *testing.T) {
+	f := manualFixture(t)
+	f.c.tick(context.Background())
+	a, _ := f.m.GetByID("a")
+	st := f.c.status()
+	if got, want := st.Accounts["a"].Identity, ClaudeResetFingerprint(claudeResetIdentity(a)); got == "" || got != want {
+		t.Fatalf("identity = %q, want %q", got, want)
+	}
+}
+
+// A claim from the click's state under another credential of the same
+// account answers the click: the account's resets are one set.
+func TestClaudeResetManualClickMatchesTheAccountNotTheFile(t *testing.T) {
+	f := manualFixture(t)
+	other := openClaim(t, f, claudereset.TriggerManual, f.now.Add(-time.Hour))
+	other.ID, other.CredentialID = "other-file-op", "a-old-file"
+	other.State, other.Result, other.UpdatedAt = claudereset.OpDone, "reset", f.now.Add(-time.Hour)
+	if err := f.c.saveOp(other); err != nil {
+		t.Fatal(err)
+	}
+	stale := f.c.operation("open-manual", claudereset.Operation{})
+	stale.State, stale.Result = claudereset.OpFailed, claudereset.ResultNotSent
+	if err := f.c.saveOp(stale); err != nil {
+		t.Fatal(err)
+	}
+	f.client.results = []string{"reset"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID != other.ID || len(f.client.claims) != 0 {
+		t.Fatalf("op = %+v, err = %v, claims = %v", op, err, f.client.claims)
+	}
+}
+
+// A done claim on a grant that has since ended does not answer a click on a
+// live grant that carries the same id again.
+func TestClaudeResetManualEndedGrantsClaimDoesNotAnswer(t *testing.T) {
+	f := manualFixture(t)
+	old := openClaim(t, f, claudereset.TriggerLastCall, f.now.Add(-9*24*time.Hour))
+	old.State, old.Result, old.UpdatedAt, old.GrantEndsAt = claudereset.OpDone, "reset", f.now.Add(-9*24*time.Hour), f.now.Add(-8*24*time.Hour)
+	if err := f.c.saveOp(old); err != nil {
+		t.Fatal(err)
+	}
+	f.client.results = []string{"reset"}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID == old.ID || op.State != claudereset.OpDone || len(f.client.claims) != 1 {
+		t.Fatalf("op = %+v, err = %v, claims = %v; want a new claim on the live grant", op, err, f.client.claims)
+	}
+}
+
+// A confirmation names one grant generation: once that grant ended, a later
+// grant with the same id and count is another reset. The old confirmation
+// gets its own claim back and never spends the new grant; one that was never
+// claimed is refused. A confirmation of the new grant spends it.
+func TestClaudeResetManualStaleConfirmationSpendsNoReplacementGrant(t *testing.T) {
+	f := manualFixture(t)
+	const grant = "full-reset-2611"
+	claimed := seen(t, f, "a", grant)
+	unclaimed := seen(t, f, "b", grant)
+	f.client.results = []string{"reset"}
+	first, err := f.m.ClaimClaudeResetNow(context.Background(), "a", grant, claimed)
+	if err != nil || first.State != claudereset.OpDone || len(f.client.claims) != 1 {
+		t.Fatalf("first = %+v, err = %v, claims = %v", first, err, f.client.claims)
+	}
+	f.now = claimed.EndsAt.Add(time.Hour)
+	for id, left := range map[string]int{"a": claimed.ResetsLeft, "b": unclaimed.ResetsLeft} {
+		obs := f.client.statuses[id]
+		obs.Grants[0].ResetsLeft, obs.Grants[0].EndsAt = left, f.now.Add(7*24*time.Hour)
+		obs.Weekly.ResetAt = f.now.Add(8 * 24 * time.Hour)
+		f.client.statuses[id] = obs
+	}
+	f.client.results = []string{"reset", "reset"}
+	again, err := f.m.ClaimClaudeResetNow(context.Background(), "a", grant, claimed)
+	if err != nil || again.ID != first.ID || len(f.client.claims) != 1 {
+		t.Fatalf("again = %+v, err = %v, claims = %v; want the first claim back", again, err, f.client.claims)
+	}
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "b", grant, unclaimed); !errors.Is(err, ErrClaudeResetChanged) || len(f.client.claims) != 1 {
+		t.Fatalf("err = %v, claims = %v; want ErrClaudeResetChanged without a claim", err, f.client.claims)
+	}
+	fresh, err := f.m.ClaimClaudeResetNow(context.Background(), "a", grant, seen(t, f, "a", grant))
+	if err != nil || fresh.ID == first.ID || fresh.State != claudereset.OpDone || len(f.client.claims) != 2 {
+		t.Fatalf("fresh = %+v, err = %v, claims = %v; want a claim on the new grant", fresh, err, f.client.claims)
+	}
+}
+
+// A click takes over an open weekly-need claim and its answer is lost: the
+// next tick resends it on the operator's terms (no pool check), with the same
+// request id.
+func TestClaudeResetManualTakenOverNeedClaimIsResentByTick(t *testing.T) {
+	f := manualFixture(t)
+	open := openClaim(t, f, claudereset.TriggerWeeklyNeed, f.now.Add(-time.Minute))
+	f.client.results = []string{""}
+	op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", seen(t, f, "a", "full-reset-2611"))
+	if err != nil || op.ID != open.ID || !op.OperatorRequested || op.State != claudereset.OpPending {
+		t.Fatalf("op = %+v, err = %v", op, err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 2 || f.client.claims[1] != f.client.claims[0] {
+		t.Fatalf("claims = %v, want the taken-over need claim resent by the tick", f.client.claims)
+	}
+	if got := f.op(t, "a"); got.ID != open.ID || got.State != claudereset.OpDone {
+		t.Fatalf("op = %+v", got)
+	}
+}
+
+// An open claim is never resent after its grant ended, nor against a later
+// grant that carries the same id: not by a retried click, not by the tick.
+func TestClaudeResetPendingClaimNeverSpendsAReplacementGrant(t *testing.T) {
+	for _, mode := range []string{"retry", "tick", "ended"} {
+		t.Run(mode, func(t *testing.T) {
+			f := manualFixture(t)
+			const grant = "full-reset-2611"
+			obs := f.client.statuses["a"]
+			obs.Grants[0].EndsAt = f.now.Add(time.Minute)
+			f.client.statuses["a"] = obs
+			want := seen(t, f, "a", grant)
+			f.client.results = []string{""}
+			op, err := f.m.ClaimClaudeResetNow(context.Background(), "a", grant, want)
+			if err != nil || op.State != claudereset.OpPending || len(f.client.claims) != 1 {
+				t.Fatalf("op = %+v, err = %v, claims = %v; want one pending claim", op, err, f.client.claims)
+			}
+			f.now = want.EndsAt.Add(time.Minute)
+			if mode != "ended" {
+				// A later grant with the same id and count.
+				obs = f.client.statuses["a"]
+				obs.Grants[0].EndsAt = f.now.Add(7 * 24 * time.Hour)
+				f.client.statuses["a"] = obs
+			}
+			f.client.results = []string{"reset"}
+			if mode == "tick" {
+				f.c.tick(context.Background())
+			} else if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", grant, want); err != nil {
+				t.Fatalf("retried click: %v", err)
+			}
+			if len(f.client.claims) != 1 || f.client.statuses["a"].Grants[0].ResetsLeft != want.ResetsLeft {
+				t.Fatalf("claims = %v, resets left %d; the claim went out after its grant ended", f.client.claims, f.client.statuses["a"].Grants[0].ResetsLeft)
+			}
+		})
+	}
+}
+
+// A later grant that carries the same id says nothing about a claim on the
+// earlier one; the same grant with the same count says it was not spent.
+func TestClaudeResetSettledIgnoresAReplacementGrant(t *testing.T) {
+	ends := time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC)
+	op := claudereset.Operation{GrantID: "g", ResetsLeftBefore: 1, GrantEndsAt: ends}
+	later := claudereset.Observation{Grants: []claudereset.Grant{{ID: "g", ResetsLeft: 1, EndsAt: ends.Add(7 * 24 * time.Hour)}}}
+	if consumed, known := settled(op, later, ends.Add(time.Hour)); known {
+		t.Fatalf("settled = %v, %v; a replacement grant cannot decide the claim", consumed, known)
+	}
+	same := claudereset.Observation{Grants: []claudereset.Grant{{ID: "g", ResetsLeft: 1, EndsAt: ends}}}
+	if consumed, known := settled(op, same, ends.Add(-time.Hour)); !known || consumed {
+		t.Fatalf("settled = %v, %v; the same grant with the same count was not spent", consumed, known)
+	}
+}
+
+// A click takes over an open claim even when the account cannot be read right
+// then: the takeover is journaled first, so later ticks resend the claim on the
+// operator's terms.
+func TestClaudeResetManualTakeoverIsJournaledWhenTheReadFails(t *testing.T) {
+	f := manualFixture(t)
+	open := openClaim(t, f, claudereset.TriggerWeeklyNeed, f.now.Add(-time.Minute))
+	want := seen(t, f, "a", "full-reset-2611")
+	f.client.failStatus["a"] = true
+	if _, err := f.m.ClaimClaudeResetNow(context.Background(), "a", "full-reset-2611", want); !errors.Is(err, ErrClaudeResetUnreadable) {
+		t.Fatalf("err = %v, want ErrClaudeResetUnreadable", err)
+	}
+	if !f.c.reloadJournal() {
+		t.Fatal("journal")
+	}
+	if got := f.c.operation(open.ID, claudereset.Operation{}); !got.OperatorRequested || got.State != claudereset.OpPending || len(f.client.claims) != 0 {
+		t.Fatalf("op = %+v, claims = %v; want the open claim taken over in the journal", got, f.client.claims)
 	}
 }

@@ -54,6 +54,7 @@ func policyTestRouter(t *testing.T, enabled bool, providers ...accountpolicy.Pro
 	g.PATCH("/settings", h.PatchAccountPolicySettings)
 	g.POST("/refresh", h.RefreshAccountPolicy)
 	g.POST("/resets/redeem", h.RedeemAccountPolicyReset)
+	g.POST("/claude-resets/claim", h.ClaimAccountPolicyClaudeReset)
 	g.POST("/resets/schedule", h.ScheduleAccountPolicyReset)
 	g.DELETE("/resets/schedule/:schedule_id", h.CancelAccountPolicySchedule)
 	g.GET("/diagnostics", h.GetAccountPolicyDiagnostics)
@@ -249,5 +250,41 @@ func TestAccountPolicyDisabledAndReadOnlyRejectRedemption(t *testing.T) {
 				t.Fatal(response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestAccountPolicyClaudeClaimValidatesAndReportsUnavailable(t *testing.T) {
+	r, _ := policyTestRouter(t, true)
+	if w := policyRequest(r, http.MethodPost, "/claude-resets/claim", `{"credential_id":"a","grant_id":"full","identity":"fp","resets_left":1}`, ""); w.Code != http.StatusUnauthorized && w.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated claim: %d %s", w.Code, w.Body.String())
+	}
+	if w := policyRequest(r, http.MethodPost, "/claude-resets/claim", `{"credential_id":"a"}`, "operator-test"); w.Code != http.StatusBadRequest {
+		t.Fatalf("claim without a grant: %d %s", w.Code, w.Body.String())
+	}
+	if w := policyRequest(r, http.MethodPost, "/claude-resets/claim", `{"credential_id":"a","grant_id":"full"}`, "operator-test"); w.Code != http.StatusBadRequest {
+		t.Fatalf("claim without what the operator saw: %d %s", w.Code, w.Body.String())
+	}
+	// No Claude controller runs in this router: the claim says so.
+	w := policyRequest(r, http.MethodPost, "/claude-resets/claim", `{"credential_id":"a","grant_id":"full","identity":"fp","resets_left":1}`, "operator-test")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"claude_resets_unavailable"`) {
+		t.Fatalf("claim without a controller: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// The claim carries the grant end the operator saw, so a later grant with the
+// same id and count is another reset; a grant without an end sends none.
+func TestAccountPolicyClaudeClaimCarriesTheGrantEnd(t *testing.T) {
+	for body, want := range map[string]time.Time{
+		`{"credential_id":"a","grant_id":"full","identity":"fp","resets_left":1,"ends_at":"2026-12-10T22:00:00Z"}`: time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC),
+		`{"credential_id":"a","grant_id":"full","identity":"fp","resets_left":1}`:                                  {},
+	} {
+		var request claudeClaimRequest
+		if err := json.Unmarshal([]byte(body), &request); err != nil {
+			t.Fatal(err)
+		}
+		got := request.expectation()
+		if !got.EndsAt.Equal(want) || got.Identity != "fp" || got.ResetsLeft != 1 {
+			t.Fatalf("%s: expectation = %+v", body, got)
+		}
 	}
 }

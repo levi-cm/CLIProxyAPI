@@ -2,6 +2,7 @@ package management
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func (h *Handler) SetAccountPolicy(service *accountpolicy.Service) {
@@ -397,6 +399,78 @@ func (h *Handler) RedeemAccountPolicyReset(c *gin.Context) {
 	operation.Before = sanitizedSnapshotCopy(operation.Before)
 	operation.After = sanitizedSnapshotCopy(operation.After)
 	c.JSON(http.StatusOK, gin.H{"operation": operation})
+}
+
+// claudeClaimBound bounds one operator claim request: the lock wait, the
+// provider call and local recovery each have their own shorter bound.
+const claudeClaimBound = 2 * time.Minute
+
+// claudeClaimRequest is an operator's request to spend one Claude reset.
+type claudeClaimRequest struct {
+	CredentialID string `json:"credential_id"`
+	GrantID      string `json:"grant_id"`
+	// Identity, ResetsLeft and EndsAt are what the operator saw (see the
+	// status view): one reset is spent from that state, on that account.
+	// EndsAt is omitted only for a grant without an end.
+	Identity   string     `json:"identity"`
+	ResetsLeft *int       `json:"resets_left"`
+	EndsAt     *time.Time `json:"ends_at"`
+}
+
+// expectation is the state the operator saw; ResetsLeft must be set.
+func (r claudeClaimRequest) expectation() coreauth.ClaimExpectation {
+	want := coreauth.ClaimExpectation{Identity: r.Identity, ResetsLeft: *r.ResetsLeft}
+	if r.EndsAt != nil {
+		want.EndsAt = *r.EndsAt
+	}
+	return want
+}
+
+// ClaimAccountPolicyClaudeReset spends one Claude reset grant at once at the
+// operator's request, through the automatic controller's journaled claim.
+func (h *Handler) ClaimAccountPolicyClaudeReset(c *gin.Context) {
+	var request claudeClaimRequest
+	if !decodePolicyJSON(c, &request) {
+		return
+	}
+	if strings.TrimSpace(request.CredentialID) == "" || strings.TrimSpace(request.GrantID) == "" || request.Identity == "" || request.ResetsLeft == nil || *request.ResetsLeft < 1 {
+		policyFailure(c, http.StatusBadRequest, "invalid_request", "Expected credential_id, grant_id, identity and resets_left.")
+		return
+	}
+	if h == nil || h.authManager == nil {
+		policyFailure(c, http.StatusServiceUnavailable, "claude_resets_unavailable", "Claude resets are not running.")
+		return
+	}
+	// A journaled claim finishes even when the caller hangs up. claudeClaimBound
+	// still bounds the whole request, local recovery included; recovery that
+	// is cut short resumes on the controller's next tick.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), claudeClaimBound)
+	defer cancel()
+	operation, err := h.authManager.ClaimClaudeResetNow(ctx, request.CredentialID, request.GrantID, request.expectation())
+	switch {
+	case errors.Is(err, coreauth.ErrClaudeResetUnavailable):
+		policyFailure(c, http.StatusServiceUnavailable, "claude_resets_unavailable", "Claude resets are not running.")
+	case errors.Is(err, coreauth.ErrClaudeResetGateClosed):
+		policyFailure(c, http.StatusConflict, "not_writer", "This instance may not redeem now.")
+	case errors.Is(err, coreauth.ErrClaudeResetBusy):
+		policyFailure(c, http.StatusConflict, "busy", "Another redemption is running; try again.")
+	case errors.Is(err, coreauth.ErrClaudeResetUnreadable):
+		policyFailure(c, http.StatusBadGateway, "provider_unreadable", "The account could not be read from the provider.")
+	case errors.Is(err, coreauth.ErrClaudeResetAccountChanged):
+		policyFailure(c, http.StatusConflict, "account_changed", "This account changed since it was shown; refresh and check before trying again.")
+	case errors.Is(err, coreauth.ErrClaudeResetOpen):
+		policyFailure(c, http.StatusConflict, "claim_open", "Another claim on this reset is still being confirmed; check the dashboard again later.")
+	case errors.Is(err, coreauth.ErrClaudeResetChanged):
+		policyFailure(c, http.StatusConflict, "reset_changed", "This reset changed since it was shown; refresh and check before trying again.")
+	case errors.Is(err, coreauth.ErrClaudeResetNotUsable):
+		policyFailure(c, http.StatusConflict, "not_usable", "The provider does not accept this reset now, or it was just used.")
+	case err != nil:
+		policyFailure(c, http.StatusInternalServerError, "claim_failed", "The reset could not be claimed.")
+	default:
+		// As in the status view: no request, account or organization ids.
+		operation.AccountUUID, operation.OrganizationUUID, operation.RequestID = "", "", ""
+		c.JSON(http.StatusOK, gin.H{"operation": operation})
+	}
 }
 func (h *Handler) ScheduleAccountPolicyReset(c *gin.Context) {
 	service := h.policyService(c)
