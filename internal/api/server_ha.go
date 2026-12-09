@@ -147,7 +147,8 @@ func haRefuse(c *gin.Context, reason string) {
 }
 
 // haResponseWriter strips the not-admitted marker from admitted responses and
-// registers hijacked connections with the admission.
+// the egress refusal tag from all responses, and registers hijacked
+// connections with the admission.
 type haResponseWriter struct {
 	gin.ResponseWriter
 	admission   *ha.Admission
@@ -157,6 +158,8 @@ type haResponseWriter struct {
 func (w *haResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *haResponseWriter) stripMarker() {
+	// The egress gateway's refusal tag is internal to this node.
+	w.ResponseWriter.Header().Del(ha.EgressRefusedHeader)
 	if !w.notAdmitted {
 		w.ResponseWriter.Header().Del(ha.NotAdmittedHeader)
 	}

@@ -580,8 +580,12 @@ func TestHAFrozenHijackReturnsNoBufferedReader(t *testing.T) {
 // TestHARefusedRequestAnswersNotAdmitted covers Gate H's answer when the
 // egress gateway refused a request's upstream attempts.
 func TestHARefusedRequestAnswersNotAdmitted(t *testing.T) {
-	refused := func(ctx context.Context) { ha.SkipFailedResult(ctx, 0, ha.EgressRefusedReason, nil) }
-	reached := func(ctx context.Context) { ha.SkipFailedResult(ctx, http.StatusForbidden, "forbidden", nil) }
+	refused := func(ctx context.Context) {
+		ctx = ha.WithEgressAttempt(ctx)
+		ha.NoteProxyConnect(ctx, ha.DefaultEgressGateway, nil)
+		ha.SkipResult(ctx, false, 0, nil)
+	}
+	reached := func(ctx context.Context) { ha.SkipResult(ha.WithEgressAttempt(ctx), false, http.StatusForbidden, nil) }
 	for _, tc := range []struct {
 		name     string
 		attempts []func(context.Context)
@@ -618,6 +622,8 @@ func TestHARefusedRequestAnswersNotAdmitted(t *testing.T) {
 				if tc.fence {
 					client.ApplyAuthority(ha.Authority{Seq: 2, Role: ha.RoleStandby, Incarnation: 1, Admission: "closed"})
 				}
+				// An upstream header passed through must not leak the gateway's tag.
+				c.Header(ha.EgressRefusedHeader, "1")
 				c.JSON(tc.status, gin.H{"error": "upstream"})
 			})
 			recorder := serveHA(engine, http.MethodPost, "/v1/chat/completions")
@@ -627,6 +633,9 @@ func TestHARefusedRequestAnswersNotAdmitted(t *testing.T) {
 			marked := len(recorder.Header().Values(ha.NotAdmittedHeader)) > 0
 			if marked != tc.marker || (tc.marker && recorder.Header().Get("Retry-After") != "1") {
 				t.Fatalf("headers = %v, want marker %v", recorder.Header(), tc.marker)
+			}
+			if recorder.Header().Get(ha.EgressRefusedHeader) != "" {
+				t.Fatalf("egress refusal tag reached the client: %v", recorder.Header())
 			}
 		})
 	}
