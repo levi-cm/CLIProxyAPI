@@ -84,6 +84,9 @@ data:
       listen: 127.0.0.1:18080
       standby_allow: []
     config_hash: lab-v1
+    # On a writer, the preStop retire first hands over to the peer for at most
+    # this long. Grace period >= this bound + retire budget (5.8 s) + margin.
+    retire_handover_timeout: 20s
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -107,7 +110,10 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       shareProcessNamespace: true
-      terminationGracePeriodSeconds: 15
+      # Covers the agent's preStop retire: handover bound 20 s + retire budget
+      # 5.8 s (self_fence + 2 * call_timeout + 1 s), plus margin to stop both
+      # containers. Raise it together with retire_handover_timeout.
+      terminationGracePeriodSeconds: 30
       automountServiceAccountToken: false
       tolerations:
         - key: node.kubernetes.io/not-ready
@@ -130,9 +136,13 @@ spec:
           command: ["/CLIProxyAPI/CLIProxyAPI"]
           args: ["--config", "/CLIProxyAPI/config.yaml", "--local-model"]
           lifecycle:
+            # The proxy closes its HTTP server at once on SIGTERM. Keep it
+            # serving until the agent's retire (handover, then fence) is done;
+            # the retire command creates the marker when it exits. The 28 s cap
+            # is above the agent's worst case (26 s) and below the grace period.
             preStop:
               exec:
-                command: ["sleep", "2"]
+                command: ["timeout", "28", "sh", "-c", "until [ -e /run/cliproxy-ha/retired ]; do sleep 0.1; done"]
           env:
             - name: CLIPROXY_HA_SOCKET
               value: /run/cliproxy-ha/agent.sock

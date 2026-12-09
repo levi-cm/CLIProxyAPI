@@ -549,7 +549,7 @@ def trial(fault, folder):
             if fault != "cpu-stall":
                 first_success(sampler, result)
             if fault == "pod-delete":
-                lab.run(lab.KUBECTL + ["wait", "--for=delete", "pod", pod, "--timeout=30s"], timeout=33)
+                lab.run(lab.KUBECTL + ["wait", "--for=delete", "pod", pod, "--timeout=45s"], timeout=48)
         except KeyboardInterrupt:
             result["errors"].append("Interrupted")
             interrupted = True
