@@ -13,5 +13,7 @@ case ${1:-} in
     fix1) shift; exec python3 "$SCRIPTS/fix1-drill.py" "$@" ;;
     continuity) shift; exec python3 "$SCRIPTS/drill-continuity.py" "$@" ;;
     restart) shift; exec python3 "$SCRIPTS/drill-restart.py" "$@" ;;
+    # The drill lock (fd 9) stays held for the whole soak because exec keeps it open.
+    soak) shift; exec python3 "$SCRIPTS/soak.py" "$@" ;;
 esac
 exec python3 "$SCRIPTS/drill.py" "$@"

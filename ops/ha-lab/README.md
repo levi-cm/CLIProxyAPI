@@ -41,6 +41,32 @@ The Markdown report and raw CSV and JSON evidence are under `$LAB/results/increm
 
 Each drill releases its fault and waits for ready proxies and a single A writer before allowing the next run. After measuring a crash and recording its evidence, the drill recreates A's pod while B holds authority to reset kubelet's cumulative restart backoff. After measuring isolation, cleanup restores A's bridge address and restarts its lab k3d container to rebuild the flannel routes lost when Docker replaced its interface. Hang cleanup sends SIGCONT to the proxy. If cleanup fails, the suite stops and retains the evidence. If a non-catchable interruption leaves a fault in place, use `node-fault.sh unpause` or `node-fault.sh reconnect` from the scripts directory for the corresponding fault. For a stopped proxy process, send SIGCONT using the process-identification logic in `proxy-signal.sh` through the lab kubeconfig and the A pod's agent container.
 
+## Continuity, restart and soak drills
+
+These tools need the fake-provider image and proxy template from this branch. Run `build.sh` (or `build.sh --fake-only` when only the fake provider changed), then `undeploy.sh` and `deploy.sh`. The deploy adds the two Codex fixture keys (`codex-key-1`, `codex-key-2`) under the fixtures directory and a `lab-codex` group with session affinity to the proxy configuration. Keep the forwarder running and no other load or drill active. All three tools take the drill lock through `drill.sh`, so they never overlap with another drill.
+
+```bash
+ops/ha-lab/scripts/drill.sh continuity                 # handover, proxy-crash, node-isolate
+ops/ha-lab/scripts/drill.sh continuity handover --skip-quota
+ops/ha-lab/scripts/drill.sh restart                    # R1 to R7, R4 runs as R4a and R4b
+ops/ha-lab/scripts/drill.sh restart R5 R7 --observe-s 60
+python3 ops/ha-lab/scripts/soak.py --dry-run --duration 6h --fault-interval 10m --seed 7
+```
+
+`drill.sh continuity` runs Responses conversations on A with encrypted reasoning replayed by the client, moves the writer to B with the chosen fault and sends the next turn to B. The fake provider binds the reasoning token and `previous_response_id` to the upstream key, so the report says whether each conversation continued, failed, or continued only because B happened to pick the same key. Its quota part exhausts key 1 while A writes (`--quota-seconds`, default 90) and counts B's extra key 1 attempts after the fault. Session affinity and the learned quota state are process-local, so failures after a failover are expected findings, not tool errors. The run takes about 15 minutes for all three scenarios. The report is `$LAB/results/continuity-<UTC>-<pid>.md`, with raw evidence in the folder of the same name.
+
+`drill.sh restart` power-cycles site nodes (R1 A, R2 B), stops the k3d server and crashes A without the API (R3), stops and starts the whole lab with `$LAB/scripts/lab.sh` in both orders (R4a starts etcd before the nodes, R4b starts the nodes and holds etcd down for `--etcd-down-s`), rolls both deployments (R5), crash-loops A five times within 60 s (R6) and kills B's standby agent (R7). Each case runs under steady forwarder load and is checked for never two writers, no provider traffic from a fenced site and exactly one writer plus one standby at the end. The case is then cleaned up with A restored as writer. A case that leaves the lab unclean or records a violation stops the remaining cases, which are reported as not run. The full run takes about 35 to 45 minutes, and R4 alone about 10. The report is `$LAB/results/restart-<UTC>-<pid>.md`.
+
+`drill.sh soak` runs five client loops through the forwarder for the whole soak: chat, streamed chat, Responses, streamed Responses, and a Responses WebSocket that reconnects every 20 turns. One fault runs per `--fault-interval`, drawn from a seeded shuffle of proxy crash, proxy hang, node pause, node isolation, handover, writer pod delete, one etcd voter stop and etcd leader pause (`--faults` picks a subset). Each fault reuses the existing drill with its recovery target and invariant checks, then waits for one writer plus one standby. Every `--sample-interval` seconds (default 30) it records proxy and agent RSS and FDs on both sites, forwarder counters, etcd DB size, revision, lease count and slow WAL fsyncs, fake-provider counters and success rate, and host IO pressure. `soak.py --dry-run` prints the schedule and the commands each fault would run. Call it directly as shown above: it needs no lab environment and never touches the lab, whereas `drill.sh` checks the topology and takes the drill lock first. Start a real soak detached so it survives the shell:
+
+```bash
+setsid nohup ops/ha-lab/scripts/drill.sh soak --duration 6h --fault-interval 10m --seed 7 \
+    --out "$LAB/results/soak-7" > "$LAB/results/soak-7.log" 2>&1 < /dev/null &
+tail -f "$LAB/results/soak-7.log"; cat "$LAB/results/soak-7/progress.json"
+```
+
+`--out` must be a new directory. It receives `soak.jsonl` (start, sample, fault, anomaly, violation and end records, fsynced as written), `progress.json`, `summary.md` (error budget, recovery per fault type, resource trends and anomalies, rewritten every ten samples and after each fault), `traffic.csv`, and one evidence folder per fault. A soak never resumes; start a new one with a new `--out`. A target miss or failed request is recorded and the soak continues. A safety violation (two writers, provider traffic from a fenced site after its deadline, B serving without an authority change, or a lab not restored to one writer plus one standby) stops the soak at once and leaves the lab as it is (no restore, handback or pod recycle), with a banner on stderr. Exit codes: 0 passed, 1 completed with findings, 2 aborted (interrupt or cleanup failure), 3 safety violation. SIGTERM or Ctrl-C ends the soak after the current step and still writes the summary. The run takes the requested duration plus about two minutes for the start and end checks.
+
 ```bash
 ops/ha-lab/scripts/undeploy.sh
 ```
