@@ -13,4 +13,8 @@ if [[ ${1:-} == fix1 ]]; then
     shift
     exec python3 "$SCRIPTS/fix1-drill.py" "$@"
 fi
+if [[ ${1:-} == etcd ]]; then
+    shift
+    exec python3 "$SCRIPTS/drill-etcd.py" "$@"
+fi
 exec python3 "$SCRIPTS/drill.py" "$@"
