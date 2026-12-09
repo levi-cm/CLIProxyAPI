@@ -3,23 +3,32 @@ package api
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	gin "github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha/hatest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/net/http2"
 )
 
 // Tests in this file swap the process-wide ha.Default and must not run in parallel.
@@ -659,5 +668,304 @@ func TestHAAdmissionRefusalNeverRunsHandler(t *testing.T) {
 	assertNotAdmitted(t, serveHA(engine, http.MethodPost, "/v1/chat/completions"), "admission_closed")
 	if calls != 0 {
 		t.Fatalf("handler ran %d times for refused requests", calls)
+	}
+}
+
+// fenceCutLab serves Gate H behind the production access logger and recovery.
+type fenceCutLab struct {
+	srv     *httptest.Server
+	client  *ha.Client
+	log     *logtest.Hook
+	running chan struct{} // a handler reached its wait point
+	served  chan struct{} // a request finished, its access log line included
+	finish  func()        // lets waiting handlers complete normally
+	done    chan struct{}
+}
+
+func newFenceCutLab(t *testing.T, h2 bool) *fenceCutLab {
+	t.Helper()
+	lab := &fenceCutLab{
+		log:     captureAccessLog(t),
+		running: make(chan struct{}, 8),
+		served:  make(chan struct{}, 8),
+		done:    make(chan struct{}),
+	}
+	var once sync.Once
+	lab.finish = func() { once.Do(func() { close(lab.done) }) }
+	client, clock := newHAClient(ha.ModeEnforce)
+	installHADefault(t, client)
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	lab.client = client
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(logging.GinLogrusLogger(), logging.GinLogrusRecovery(), haGateMiddleware(client))
+	// Like handlers.ForwardStream, handlers return without writing when
+	// their context ends.
+	engine.GET("/v1/stream", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		_, _ = c.Writer.WriteString("data: one\n\n")
+		c.Writer.Flush()
+		lab.running <- struct{}{}
+		select {
+		case <-c.Request.Context().Done():
+		case <-lab.done:
+			_, _ = c.Writer.WriteString("data: [DONE]\n\n")
+			c.Writer.Flush()
+		}
+	})
+	engine.GET("/v1/unstarted", func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		lab.running <- struct{}{}
+		select {
+		case <-c.Request.Context().Done():
+		case <-lab.done:
+		}
+	})
+	engine.GET("/v1/complete", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"answer": "complete"})
+		lab.running <- struct{}{}
+		select {
+		case <-c.Request.Context().Done():
+		case <-lab.done:
+		}
+	})
+	lab.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { lab.served <- struct{}{} }()
+		engine.ServeHTTP(w, r)
+	}))
+	t.Cleanup(lab.srv.Close)
+	t.Cleanup(lab.finish) // runs first: no handler may block Close
+	if !h2 {
+		lab.srv.Start()
+		return lab
+	}
+	// Production serves x/net HTTP/2 on its TLS listener.
+	if errHTTP2 := http2.ConfigureServer(lab.srv.Config, &http2.Server{}); errHTTP2 != nil {
+		t.Fatal(errHTTP2)
+	}
+	lab.srv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	lab.srv.EnableHTTP2 = true
+	lab.srv.StartTLS()
+	return lab
+}
+
+func (lab *fenceCutLab) fence(t *testing.T) {
+	t.Helper()
+	if errFence := lab.client.ApplyCommand("fence_now"); errFence != nil {
+		t.Fatal(errFence)
+	}
+}
+
+// get sends a request in the background: until a handler returns, an
+// unflushed response has no headers yet.
+func (lab *fenceCutLab) get(path string) <-chan *http.Response {
+	responses := make(chan *http.Response, 1)
+	go func() {
+		resp, errGet := lab.srv.Client().Get(lab.srv.URL + path)
+		if errGet != nil {
+			resp = nil
+		}
+		responses <- resp
+	}()
+	return responses
+}
+
+func fenceCutWait[T any](t *testing.T, c <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out")
+		var zero T
+		return zero
+	}
+}
+
+func fenceCutResponse(t *testing.T, responses <-chan *http.Response, protoMajor int) *http.Response {
+	t.Helper()
+	resp := fenceCutWait(t, responses)
+	if resp == nil {
+		t.Fatal("request failed")
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.ProtoMajor != protoMajor {
+		t.Fatalf("protocol %s, want major %d", resp.Proto, protoMajor)
+	}
+	return resp
+}
+
+func captureAccessLog(t *testing.T) *logtest.Hook {
+	t.Helper()
+	logger := log.StandardLogger()
+	level := logger.GetLevel()
+	logger.SetLevel(log.InfoLevel)
+	hooks := logger.ReplaceHooks(make(log.LevelHooks))
+	t.Cleanup(func() {
+		logger.ReplaceHooks(hooks)
+		logger.SetLevel(level)
+	})
+	return logtest.NewLocal(logger)
+}
+
+// accessLines returns the access log lines for path and fails on any
+// recovered panic.
+func accessLines(t *testing.T, hook *logtest.Hook, path string) []*log.Entry {
+	t.Helper()
+	var lines []*log.Entry
+	for _, entry := range hook.AllEntries() {
+		if entry.Message == "recovered from panic" || entry.Data["stack"] != nil {
+			t.Fatalf("recovery logged a panic: %v", entry.Data)
+		}
+		if strings.Contains(entry.Message, " "+strconv.Quote(path)) {
+			lines = append(lines, entry)
+		}
+	}
+	return lines
+}
+
+func assertAccessLine(t *testing.T, entry *log.Entry, status int, level log.Level, fenceCut bool) {
+	t.Helper()
+	if !strings.HasPrefix(entry.Message, strconv.Itoa(status)+" |") || entry.Level != level {
+		t.Fatalf("access line %s %q, want status %d at %s", entry.Level, entry.Message, status, level)
+	}
+	if strings.Contains(entry.Message, errFenceCut.Error()) != fenceCut {
+		t.Fatalf("access line %q: fence-cut tag present = %v", entry.Message, !fenceCut)
+	}
+}
+
+var fenceCutProtocols = []struct {
+	name  string
+	h2    bool
+	major int
+}{{"http1", false, 1}, {"http2", true, 2}}
+
+// TestHAFenceCutStreamFailsVisibly: a started stream cut by a fence ends with
+// a transport error, not a clean end of stream, and is logged as 499.
+func TestHAFenceCutStreamFailsVisibly(t *testing.T) {
+	for _, proto := range fenceCutProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			lab := newFenceCutLab(t, proto.h2)
+			resp := fenceCutResponse(t, lab.get("/v1/stream"), proto.major)
+			reader := bufio.NewReader(resp.Body)
+			if line, errRead := reader.ReadString('\n'); errRead != nil || line != "data: one\n" {
+				t.Fatalf("first event %q: %v", line, errRead)
+			}
+			fenceCutWait(t, lab.running)
+			lab.fence(t)
+			rest, errRead := io.ReadAll(reader)
+			switch {
+			case errRead == nil:
+				t.Fatalf("fence-cut stream ended cleanly after %q", rest)
+			case !proto.h2 && !errors.Is(errRead, io.ErrUnexpectedEOF):
+				t.Fatalf("read error %v, want unexpected EOF", errRead)
+			case proto.h2 && !strings.Contains(errRead.Error(), "INTERNAL_ERROR"):
+				t.Fatalf("read error %v, want a stream reset", errRead)
+			}
+			fenceCutWait(t, lab.served)
+			lines := accessLines(t, lab.log, "/v1/stream")
+			if len(lines) != 1 {
+				t.Fatalf("%d access lines", len(lines))
+			}
+			assertAccessLine(t, lines[0], clienterror.StatusClientClosedRequest, log.WarnLevel, true)
+		})
+	}
+}
+
+// TestHAStreamWithoutFenceIsUntouched: normal streams end cleanly, log 200,
+// and leave an HTTP/1.1 connection reusable; a later fence changes nothing.
+func TestHAStreamWithoutFenceIsUntouched(t *testing.T) {
+	for _, proto := range fenceCutProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			lab := newFenceCutLab(t, proto.h2)
+			lab.finish()
+			var reused []bool
+			for range 2 {
+				trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = append(reused, info.Reused) }}
+				request, errRequest := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, lab.srv.URL+"/v1/stream", nil)
+				if errRequest != nil {
+					t.Fatal(errRequest)
+				}
+				resp, errGet := lab.srv.Client().Do(request)
+				if errGet != nil {
+					t.Fatal(errGet)
+				}
+				body, errRead := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if errRead != nil || string(body) != "data: one\n\ndata: [DONE]\n\n" || resp.ProtoMajor != proto.major {
+					t.Fatalf("%s body %q: %v", resp.Proto, body, errRead)
+				}
+				fenceCutWait(t, lab.served)
+			}
+			if len(reused) != 2 || !reused[1] {
+				t.Fatalf("connection reuse %v, want the second request on the first connection", reused)
+			}
+			lab.fence(t)
+			lines := accessLines(t, lab.log, "/v1/stream")
+			if len(lines) != 2 {
+				t.Fatalf("%d access lines", len(lines))
+			}
+			for _, line := range lines {
+				assertAccessLine(t, line, http.StatusOK, log.InfoLevel, false)
+			}
+		})
+	}
+}
+
+// TestHAFenceBeforeAnyWriteAnswersRetryable: a request fenced before its
+// handler wrote gets a retryable 503 instead of an empty 200. It carries no
+// not-admitted marker, because a provider may have seen the request.
+func TestHAFenceBeforeAnyWriteAnswersRetryable(t *testing.T) {
+	for _, proto := range fenceCutProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			lab := newFenceCutLab(t, proto.h2)
+			responses := lab.get("/v1/unstarted")
+			fenceCutWait(t, lab.running)
+			lab.fence(t)
+			resp := fenceCutResponse(t, responses, proto.major)
+			body, errRead := io.ReadAll(resp.Body)
+			if errRead != nil || resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("status %d body %q: %v", resp.StatusCode, body, errRead)
+			}
+			if resp.Header.Get("Retry-After") != "1" || resp.Header.Get(ha.NotAdmittedHeader) != "" ||
+				!strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+				t.Fatalf("headers %v", resp.Header)
+			}
+			var answer map[string]string
+			if errDecode := json.Unmarshal(body, &answer); errDecode != nil || answer["error"] != "fenced" {
+				t.Fatalf("body %q: %v", body, errDecode)
+			}
+			fenceCutWait(t, lab.served)
+			lines := accessLines(t, lab.log, "/v1/unstarted")
+			if len(lines) != 1 {
+				t.Fatalf("%d access lines", len(lines))
+			}
+			assertAccessLine(t, lines[0], http.StatusServiceUnavailable, log.ErrorLevel, true)
+		})
+	}
+}
+
+// TestHAFenceAfterCompleteBodyKeepsIt: a non-stream body written in full
+// before the fence is delivered as written.
+func TestHAFenceAfterCompleteBodyKeepsIt(t *testing.T) {
+	for _, proto := range fenceCutProtocols {
+		t.Run(proto.name, func(t *testing.T) {
+			lab := newFenceCutLab(t, proto.h2)
+			responses := lab.get("/v1/complete")
+			fenceCutWait(t, lab.running)
+			lab.fence(t)
+			resp := fenceCutResponse(t, responses, proto.major)
+			body, errRead := io.ReadAll(resp.Body)
+			if errRead != nil || resp.StatusCode != http.StatusOK || string(body) != `{"answer":"complete"}` {
+				t.Fatalf("status %d body %q: %v", resp.StatusCode, body, errRead)
+			}
+			fenceCutWait(t, lab.served)
+			lines := accessLines(t, lab.log, "/v1/complete")
+			if len(lines) != 1 {
+				t.Fatalf("%d access lines", len(lines))
+			}
+			assertAccessLine(t, lines[0], http.StatusOK, log.InfoLevel, false)
+		})
 	}
 }

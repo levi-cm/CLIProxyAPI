@@ -705,3 +705,37 @@ func TestObserveNeverAcknowledgesAnEnforcedFreeze(t *testing.T) {
 		t.Fatalf("upgraded = %v", got)
 	}
 }
+
+// Finish tells Gate H whether a fence cut the request while it ran.
+func TestFinishReportsOnlyAFenceBeforeTheRequestEnded(t *testing.T) {
+	for _, mode := range []ha.Mode{ha.ModeEnforce, ha.ModeObserve} {
+		t.Run(string(mode), func(t *testing.T) {
+			h := startHarness(t, mode)
+			h.becomeWriter(1, 1, time.Hour)
+			finished, errAdmit1 := h.client.Admit(context.Background())
+			running, errAdmit2 := h.client.Admit(context.Background())
+			if errAdmit1 != nil || errAdmit2 != nil {
+				t.Fatalf("Admit: %v %v", errAdmit1, errAdmit2)
+			}
+			if finished.Finish() {
+				t.Fatal("an unfenced request reported a fence")
+			}
+			// Losing the writer role fences; observe mode only logs it.
+			standby := hatest.WriterAuthority(h.clock, 2, 1, time.Hour)
+			standby.Role = ha.RoleStandby
+			h.agent.SendAuthority(standby)
+			h.agent.Drain()
+			if finished.Finish() {
+				t.Fatal("a fence after the request ended was reported")
+			}
+			// Observe mode never cancels a request, so it never cuts one.
+			if got, want := running.Finish(), mode == ha.ModeEnforce; got != want {
+				t.Fatalf("Finish = %v, want %v", got, want)
+			}
+			running.Done() // no-op after Finish
+			if admitted, _, _ := h.client.Counters(); admitted != 0 {
+				t.Fatalf("admitted = %d", admitted)
+			}
+		})
+	}
+}
