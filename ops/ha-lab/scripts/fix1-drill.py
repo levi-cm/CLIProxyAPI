@@ -548,6 +548,10 @@ def trial(fault, folder):
                 cpu_stall(pod, result)
             if fault != "cpu-stall":
                 first_success(sampler, result)
+            if fault == "agent-loss":
+                # B's first success can land between two status samples; keep sampling until B reports writer.
+                lab.wait_for(lambda: any(lab.status_writer(p["b"]) for p in sampler.status[-3:]), 2,
+                             "a B writer status sample after its first success")
             if fault == "pod-delete":
                 lab.run(lab.KUBECTL + ["wait", "--for=delete", "pod", pod, "--timeout=30s"], timeout=33)
         except KeyboardInterrupt:
