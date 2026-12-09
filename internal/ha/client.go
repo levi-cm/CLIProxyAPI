@@ -485,15 +485,20 @@ func (conn *hijackedConn) closeLocked() error {
 }
 
 // Done releases the admission when its handler returns.
-func (a *Admission) Done() {
+func (a *Admission) Done() { a.Finish() }
+
+// Finish is Done that also reports whether a fence cancelled the request
+// before it finished, i.e. while its handler was still running.
+func (a *Admission) Finish() bool {
 	if a == nil {
-		return
+		return false
 	}
 	c := a.c
 	c.mu.Lock()
+	fenced := a.state.fenced
 	if a.done {
 		c.mu.Unlock()
-		return
+		return fenced
 	}
 	a.done = true
 	if a.counted {
@@ -503,6 +508,7 @@ func (a *Admission) Done() {
 	delete(c.requests, a.id)
 	c.mu.Unlock()
 	a.cancel()
+	return fenced
 }
 
 func (c *Client) writerLocked(now int64) bool {

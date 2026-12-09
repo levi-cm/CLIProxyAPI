@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	log "github.com/sirupsen/logrus"
@@ -133,9 +135,69 @@ func haGateMiddleware(client *ha.Client) gin.HandlerFunc {
 		}
 		defer admission.Done()
 		c.Request = c.Request.WithContext(admission.Context())
-		c.Writer = &haResponseWriter{ResponseWriter: c.Writer, admission: admission}
+		writer := &haResponseWriter{ResponseWriter: c.Writer, admission: admission}
+		c.Writer = writer
 		c.Next()
+		if admission.Finish() {
+			writer.fenceCut(c)
+		}
 	}
+}
+
+// errFenceCut tags a fence-cut request in the access log.
+var errFenceCut = errors.New("ha: fence cut the response")
+
+// fenceCut makes a request cancelled by a fence fail visibly. Handlers return
+// without writing when their context ends, so a started stream would end
+// cleanly, like a success, and an unstarted one would get an empty 200.
+func (w *haResponseWriter) fenceCut(c *gin.Context) {
+	if w.hijacked {
+		return // the fence closes upgraded connections itself
+	}
+	if !w.Written() {
+		_ = c.Error(errFenceCut)
+		// No not-admitted marker: a provider may have seen the request.
+		w.Header().Del("Content-Type") // a stream handler may have set SSE
+		c.Header("Retry-After", "1")
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "fenced", "reason": "writer_authority_lost"})
+		return
+	}
+	// An error status is already a failure, and an unflushed non-stream body
+	// was complete before the fence: handlers write it in one piece on success.
+	stream := w.flushed || strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream")
+	if w.Status() >= http.StatusBadRequest || !stream {
+		return
+	}
+	_ = c.Error(errFenceCut)
+	w.cut = true
+	abortResponse(w.ResponseWriter)
+}
+
+// abortResponse ends a response so the client sees a transport error instead
+// of a clean end of stream.
+func abortResponse(rw http.ResponseWriter) {
+	for {
+		inner, ok := rw.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		rw = inner.Unwrap()
+	}
+	// HTTP/1: close the connection before the terminating chunk is sent.
+	if hijacker, ok := rw.(http.Hijacker); ok {
+		if conn, _, errHijack := hijacker.Hijack(); errHijack == nil {
+			if errClose := conn.Close(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
+				log.WithError(errClose).Debug("ha: close fence-cut connection")
+			}
+			return
+		}
+	}
+	// HTTP/2: a write deadline in the past resets the stream.
+	if http.NewResponseController(rw).SetWriteDeadline(time.Unix(1, 0)) == nil {
+		return
+	}
+	log.Warn("ha: fence-cut response has no abort path; aborting the handler")
+	panic(http.ErrAbortHandler)
 }
 
 // haRefuse answers 503 with the not-admitted marker: nothing reached a provider.
@@ -153,9 +215,20 @@ type haResponseWriter struct {
 	gin.ResponseWriter
 	admission   *ha.Admission
 	notAdmitted bool
+	flushed     bool
+	hijacked    bool
+	cut         bool
 }
 
 func (w *haResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Status reports an aborted fence-cut response as 499 in the access log.
+func (w *haResponseWriter) Status() int {
+	if w.cut {
+		return clienterror.StatusClientClosedRequest
+	}
+	return w.ResponseWriter.Status()
+}
 
 func (w *haResponseWriter) stripMarker() {
 	// The egress gateway's refusal tag is internal to this node.
@@ -198,12 +271,14 @@ func (w *haResponseWriter) Flush() { _ = w.FlushError() }
 
 func (w *haResponseWriter) FlushError() error {
 	w.stripMarker()
+	w.flushed = true
 	return httpwire.FlushResponse(w.ResponseWriter)
 }
 
 func (w *haResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, errHijack := w.ResponseWriter.Hijack()
 	if errHijack == nil {
+		w.hijacked = true
 		conn = w.admission.RegisterHijacked(conn)
 		if conn == nil {
 			return nil, nil, net.ErrClosed

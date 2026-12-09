@@ -41,6 +41,7 @@ type session struct {
 type forwarder struct {
 	cfg         config
 	log         *slog.Logger
+	dial        func(ctx context.Context, network, address string) (net.Conn, error)
 	transport   *http.Transport
 	probeClient http.Client
 	backends    []*backend
@@ -58,31 +59,36 @@ func newForwarder(cfg config, log *slog.Logger) *forwarder {
 	// A fresh HTTP/1 connection per dispatch prevents net/http from replaying
 	// an idempotent request on a reused connection. TCP keepalive remains on.
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	f := &forwarder{
+		cfg: cfg, log: log, dial: dialer.DialContext,
+		changed: make(chan struct{}), holdStarted: make(chan struct{}),
+	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			conn, err := dialer.DialContext(ctx, network, address)
-			if err != nil {
-				return nil, &upstreamDialError{err}
-			}
-			return conn, nil
-		},
-		Protocols: protocols, DisableKeepAlives: true, DisableCompression: true,
+	f.transport = &http.Transport{
+		DialContext: f.dialBackend,
+		Protocols:   protocols, DisableKeepAlives: true, DisableCompression: true,
 	}
-	f := &forwarder{
-		cfg: cfg, log: log, transport: tr,
-		changed: make(chan struct{}), holdStarted: make(chan struct{}),
-		probeClient: http.Client{
-			Transport:     tr,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+	f.probeClient = http.Client{
+		Transport:     f.transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	for _, c := range cfg.Backends {
 		base, _ := url.Parse(c.BaseURL) // validated by loadConfig
 		f.backends = append(f.backends, &backend{name: c.Name, base: base, readyURL: c.ReadyURL, state: "unknown", sessions: make(map[*session]struct{})})
 	}
 	return f
+}
+
+func (f *forwarder) dialBackend(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := f.dial(ctx, network, address)
+	if err != nil {
+		return nil, &upstreamDialError{err}
+	}
+	if guard, ok := ctx.Value(writeGuardKey{}).(*writeGuard); ok {
+		return guardedConn{conn, guard}, nil
+	}
+	return conn, nil
 }
 
 func (f *forwarder) startProbes(ctx context.Context) func() {
