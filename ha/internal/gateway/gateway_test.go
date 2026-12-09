@@ -126,7 +126,7 @@ func TestFenceAndFreshSnapshot(t *testing.T) {
 	}
 	g.Fence()
 	expectClosed(t, c, br, 5*time.Second)
-	connect(t, addr, target, "", 403)
+	connect(t, addr, target, "", 503)
 	a.set("writer", 1, int64(2*time.Hour))
 	connect(t, addr, target, "", 200)
 	m := g.CountersMap()
@@ -169,7 +169,7 @@ func TestRevalidationRetiresAllTunnels(t *testing.T) {
 			expectClosed(t, c1, b1, time.Second)
 			expectClosed(t, c2, b2, time.Second)
 			a.set("writer", 1, int64(2*time.Hour))
-			connect(t, addr, target, "", 403)
+			connect(t, addr, target, "", 503)
 			if g.CountersMap()["closed_on_fence"] != 2 {
 				t.Fatal(g.CountersMap())
 			}
@@ -203,7 +203,7 @@ func TestErrorsFallBackToLocalDeadline(t *testing.T) {
 	// Wait for the socket event; the virtual-clock test checks the exact
 	// deadline independently of TCP and goroutine scheduling.
 	expectClosed(t, c, br, 5*time.Second)
-	connect(t, addr, target, "", 403)
+	connect(t, addr, target, "", 503)
 	if g.CountersMap()["revalidate_errors"] < 1 {
 		t.Fatal(g.CountersMap())
 	}
@@ -214,7 +214,7 @@ func TestStandbyAllow(t *testing.T) {
 	a := &fakeAuthority{value: snapshot{"standby", 0, 0}}
 	g, addr, _ := startGateway(t, Config{StandbyAllow: []string{target, "LOCALHOST", "[::1]"}}, a)
 	c, br := connect(t, addr, target, "", 200)
-	connect(t, addr, other, "", 403)
+	connect(t, addr, other, "", 503)
 	_, port, _ := net.SplitHostPort(other)
 	connect(t, addr, net.JoinHostPort("localhost", port), "", 200)
 	r := httptest.NewRequest("GET", "http://unused.invalid", nil)
@@ -274,8 +274,71 @@ func TestAbsoluteHTTPStreamsAndFences(t *testing.T) {
 		t.Fatal(errGet)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 403 {
-		t.Fatalf("fenced response %d", res.StatusCode)
+	if res.StatusCode != 503 || res.Header.Get(egressRefusedHeader) != "1" {
+		t.Fatalf("fenced response %d %v", res.StatusCode, res.Header)
+	}
+}
+
+// The proxy must tell a refusal from a provider answer: CONNECT carries the
+// reason phrase that Go's transport turns into the error text, and an
+// absolute-form request carries the tag.
+func TestRefusalIsRecognisable(t *testing.T) {
+	a := &fakeAuthority{value: snapshot{"standby", 0, 0}}
+	g, addr, _ := startGateway(t, Config{}, a)
+
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(c, "CONNECT provider.invalid:443 HTTP/1.1\r\nHost: provider.invalid:443\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != "503 "+egressRefusedReason || resp.Header.Get(egressRefusedHeader) != "1" {
+		t.Fatalf("CONNECT refusal %q %v", resp.Status, resp.Header)
+	}
+
+	proxy, _ := url.Parse("http://" + addr)
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}, Timeout: 3 * time.Second}
+	_, err = client.Get("https://provider.invalid/v1/chat/completions")
+	if err == nil || !strings.Contains(err.Error(), egressRefusedReason) {
+		t.Fatalf("Go transport error %v", err)
+	}
+
+	res, err := client.Get("http://provider.invalid/v1/chat/completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 503 || res.Header.Get(egressRefusedHeader) != "1" {
+		t.Fatalf("absolute-form refusal %d %v", res.StatusCode, res.Header)
+	}
+	if got := g.CountersMap()["refused_standby"]; got != 3 {
+		t.Fatalf("refused_standby = %d", got)
+	}
+}
+
+// A provider must not be able to forge the refusal tag.
+func TestUpstreamCannotForgeRefusalTag(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(egressRefusedHeader, "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer target.Close()
+	a := &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}
+	_, addr, _ := startGateway(t, Config{}, a)
+	proxy, _ := url.Parse("http://" + addr)
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}, Timeout: 3 * time.Second}
+	res, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 503 || len(res.Header.Values(egressRefusedHeader)) != 0 {
+		t.Fatalf("provider 503 %d %v", res.StatusCode, res.Header)
 	}
 }
 func TestDeadlineIndependentOfRevalidate(t *testing.T) {

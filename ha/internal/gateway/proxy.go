@@ -9,6 +9,31 @@ import (
 	"strconv"
 )
 
+// The proxy recognises these to leave credentials untouched. Keep them equal
+// to EgressRefusedHeader and EgressRefusedReason in internal/ha/refusal.go.
+const (
+	egressRefusedHeader = "X-CLIProxy-Egress-Refused"
+	egressRefusedReason = "cliproxy-ha egress refused"
+)
+
+// refuse answers 503: a CONNECT with the reason phrase, which Go's HTTP
+// transport reports as the error text, and an absolute-form request with the
+// tag header, which a provider's 403 or 503 cannot carry through the gateway.
+func refuse(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		// http.Error cannot set a reason phrase.
+		if conn, rw, err := http.NewResponseController(w).Hijack(); err == nil {
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 503 " + egressRefusedReason + "\r\n" + egressRefusedHeader +
+				": 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			_ = rw.Flush()
+			return
+		}
+	}
+	w.Header().Set(egressRefusedHeader, "1")
+	http.Error(w, egressRefusedReason, http.StatusServiceUnavailable)
+}
+
 func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 	var host, port string
 	if r.Method == http.MethodConnect {
@@ -35,7 +60,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	s := g.admit(r, host, port)
 	if s == nil {
-		http.Error(w, "egress refused", http.StatusForbidden)
+		refuse(w, r)
 		return
 	}
 	defer g.finish(s)
@@ -51,6 +76,8 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	proxy := httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) { p.Out.Host = p.In.URL.Host; p.Out.URL.RawQuery = p.In.URL.RawQuery },
+		// Only the gateway may tag a refusal.
+		ModifyResponse: func(resp *http.Response) error { resp.Header.Del(egressRefusedHeader); return nil },
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
