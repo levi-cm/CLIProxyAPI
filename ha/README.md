@@ -21,5 +21,15 @@ The status listener exposes `GET /healthz`. Supply the bearer token from
 `{"to":"b"}`, and `GET /v1/handover/<id>`. The source agent keeps the latest
 64 attempt results and their observed timestamps in memory.
 
+The authority key carries no etcd lease. Its ModRevision is the writer's
+incarnation. The writer extends its local deadline to `self_fence` after the
+send time of each heartbeat that etcd confirms while the key still has that
+incarnation (`heartbeat_interval`, `heartbeat_retry`). A standby takes over
+only after it has seen no heartbeat change for `takeover_wait`, or at once after
+an explicit release. Startup rejects a `takeover_wait` below
+`(self_fence + 500ms) * (1 + 1e-3)^2`, which covers the fence slack and clock
+drift. `lease_ttl_seconds` and `renew_interval` are still accepted but unused.
+
 The agent binds the gateway listener before campaigning. A local fence closes
-writer tunnels before the agent revokes the lease or completes a transfer.
+writer tunnels before the agent releases its incarnation or completes a
+transfer.

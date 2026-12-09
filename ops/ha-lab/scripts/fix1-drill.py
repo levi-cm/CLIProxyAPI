@@ -300,7 +300,7 @@ def first_success(sampler, result):
             inc = result["initial"]["entry"]["incarnation"]
             if probe.get("state") == "serving" and probe.get("incarnation", 0) > inc:
                 result["replacement_a_incarnation"] = probe["incarnation"]
-                raise RuntimeError("Replacement A agent acquired the expired lease before B")
+                raise RuntimeError("Replacement A agent took over the silent authority before B")
 
     success = lab.wait_for(recovered, 22, f"a completed request through {target.upper()}")
     result.update(first_success_ns=success["ended_ns"], first_success=success["timestamp"],
@@ -309,7 +309,7 @@ def first_success(sampler, result):
         result["errors"].append("Pod deletion recovery exceeded 3 s")
 
 
-def verify_fence(result, sampler, before, after, history, readiness, provider_samples, old_lease):
+def verify_fence(result, sampler, before, after, history, readiness, provider_samples, old_entry):
     errors = result["errors"]
     if result["fault"] == "cpu-stall":
         if any(row["entry"] != result["initial"]["entry"] for row in history):
@@ -339,9 +339,9 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
         if replacement := result.get("replacement_a_incarnation"):
             inc = result["initial"]["entry"]["incarnation"]
             entries = [entry["entry"] for entry in history]
+            # A heartbeat build overwrites the silent key. A lease build deletes it first.
             if (not entries or not entries[-1] or entries[-1]["holder"] != "a" or entries[-1]["incarnation"] != replacement or
-                    None not in entries or any(e and (e["holder"] != "a" or e["incarnation"] not in (inc, replacement))
-                                              for e in entries)):
+                    any(e and (e["holder"] != "a" or e["incarnation"] not in (inc, replacement)) for e in entries)):
                 errors.append("Unexpected authority history during A agent replacement")
             acquired = next((unix_ns(line.split()[0]) for line in result.get("proxy_log", [])
                              if "writer authority acquired" in line), 0)
@@ -362,13 +362,17 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
         events = structured_agent(result.get("agent_log", []))
         retired_at = next((i for i, event in enumerate(events) if
                            event.get("msg") == "authority_transition" and event.get("reason") == "retire"), None)
-        revoked_at = next((i for i, event in enumerate(events) if event.get("msg") == "authority_revoked"
-                           and str(event.get("lease")) == str(old_lease)), None)
-        if retired_at is None or revoked_at is None or retired_at >= revoked_at:
-            errors.append("Missing ordered retire and original lease revoke from the old agent")
+        # Heartbeat builds release the original incarnation. Lease builds revoke the original lease.
+        released_at = next((i for i, event in enumerate(events) if
+                            (event.get("msg") == "authority_released" and event.get("applied") is True and
+                             event.get("incarnation") == old_entry["incarnation"]) or
+                            (event.get("msg") == "authority_revoked" and old_entry["lease"] and
+                             str(event.get("lease")) == str(old_entry["lease"]))), None)
+        if retired_at is None or released_at is None or retired_at >= released_at:
+            errors.append("Missing ordered retire and applied release of the original authority from the old agent")
         else:
             result["retire_logged"] = True
-            result["revoke_logged"] = True
+            result["release_logged"] = True
             if any(event.get("role") == "writer" for event in events[retired_at + 1:]):
                 errors.append("Old agent reacquired after retirement")
     if result["fault"].startswith("websocket-") and result.get("attempt_id"):
@@ -483,7 +487,7 @@ def trial(fault, folder):
                 history = cleanup(lambda: lab.authority_history(result["initial"], lab.authority()), "Authority history") or []
                 if before and after and history and sampler:
                     cleanup(lambda: verify_fence(result, sampler, before, after, history, readiness,
-                                                 provider_samples, result["initial"]["entry"]["lease"]), "Safety verifier")
+                                                 provider_samples, result["initial"]["entry"]), "Safety verifier")
             try:
                 if "fault_ns" in result and fault in ("agent-loss", "relay-fence"):
                     # A gateway refusal can poison the original proxy's fixture
