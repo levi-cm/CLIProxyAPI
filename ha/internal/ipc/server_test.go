@@ -53,7 +53,7 @@ func TestIPCProtocol(t *testing.T) {
 	encode(map[string]any{"type": "hello", "proto": 1, "pid": os.Getpid(), "version": "fixture", "ok": []string{"ignored"}})
 	var initial frame
 	decode(&initial)
-	if initial.Type != "authority" || initial.Role != "standby" || initial.Mode != "observe" {
+	if initial.Type != "authority" || initial.Role != "standby" || initial.Mode != "observe" || initial.GatewayProto != GatewayProto {
 		t.Fatalf("unexpected hello response %+v", initial)
 	}
 
@@ -61,7 +61,7 @@ func TestIPCProtocol(t *testing.T) {
 	server.Publish(Authority{Role: "writer", Mode: "observe", Incarnation: 12, ValidUntil: 1234, Admission: "open"}, peer.ID)
 	var writer frame
 	decode(&writer)
-	if writer.Seq <= initial.Seq || writer.Role != "writer" || writer.Incarnation != 12 || writer.ValidUntil != 1234 {
+	if writer.Seq <= initial.Seq || writer.Role != "writer" || writer.Incarnation != 12 || writer.ValidUntil != 1234 || writer.GatewayProto != GatewayProto {
 		t.Fatalf("unexpected authority frame %+v", writer)
 	}
 	encode(map[string]any{"type": "future_request", "id": "request-1", "pid": map[string]int{"unknown": 4}})

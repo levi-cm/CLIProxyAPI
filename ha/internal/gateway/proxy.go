@@ -16,12 +16,13 @@ const (
 	egressRefusedReason = "cliproxy-ha egress refused"
 )
 
-// refuse answers 503: a CONNECT with the reason phrase, which Go's HTTP
-// transport reports as the error text, and an absolute-form request with the
-// tag header, which a provider's 403 or 503 cannot carry through the gateway.
+// refuse answers 503 with the tag header, which a provider's response cannot
+// carry through the gateway. A CONNECT refusal also carries the reason phrase,
+// which some WebSocket dialers report as the error text.
 func refuse(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
-		// http.Error cannot set a reason phrase.
+		// http.Error cannot set a reason phrase. Without Hijack the tag alone
+		// marks the refusal.
 		if conn, rw, err := http.NewResponseController(w).Hijack(); err == nil {
 			defer conn.Close()
 			_, _ = rw.WriteString("HTTP/1.1 503 " + egressRefusedReason + "\r\n" + egressRefusedHeader +
@@ -66,7 +67,7 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 	defer g.finish(s)
 	target := net.JoinHostPort(host, port)
 	if r.Method == http.MethodConnect {
-		g.tunnel(w, s, target)
+		g.tunnel(w, r, s, target)
 		return
 	}
 	// Bind the physical socket to this admission even while sending a body or
@@ -78,17 +79,31 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 		Rewrite: func(p *httputil.ProxyRequest) { p.Out.Host = p.In.URL.Host; p.Out.URL.RawQuery = p.In.URL.RawQuery },
 		// Only the gateway may tag a refusal.
 		ModifyResponse: func(resp *http.Response) error { resp.Header.Del(egressRefusedHeader); return nil },
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			g.failed(w, r, s)
 		},
 	}
 	proxy.ServeHTTP(w, r.WithContext(s.ctx))
 }
 
-func (g *Gateway) tunnel(w http.ResponseWriter, s *session, target string) {
+// failed answers a request whose upstream exchange failed: the refusal when
+// the session was cut before any byte reached the provider, else 502.
+func (g *Gateway) failed(w http.ResponseWriter, r *http.Request, s *session) {
+	if g.cut(s) {
+		refuse(w, r)
+		return
+	}
+	http.Error(w, "upstream unavailable", http.StatusBadGateway)
+}
+
+func (g *Gateway) tunnel(w http.ResponseWriter, r *http.Request, s *session, target string) {
 	up, err := g.dial(s, "tcp", target)
+	if err == nil && !g.commit(s) {
+		_ = up.Close()
+		err = context.Canceled
+	}
 	if err != nil {
-		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		g.failed(w, r, s)
 		return
 	}
 	client, rw, errHijack := http.NewResponseController(w).Hijack()

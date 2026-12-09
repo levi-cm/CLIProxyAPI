@@ -877,10 +877,15 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 	return staleVersion
 }
 
+// haSkipResult is the fork's two-site HA guard: an HA refusal or fenced work
+// is never a credential result.
+func haSkipResult(ctx context.Context, result Result) bool {
+	return ha.Default() != nil && ha.SkipResult(ctx, result.Success, statusCodeFromResult(result.Error), internallogging.GetResponseHeaders(ctx))
+}
+
 // MarkResult records an execution result and notifies hooks.
 func (m *Manager) MarkResult(ctx context.Context, result Result) {
-	// Fork (two-site HA): an HA refusal or fenced work is never a credential failure.
-	if !result.Success && result.Error != nil && ha.Default() != nil && ha.SkipFailedResult(ctx, statusCodeFromResult(result.Error), result.Error.Message, internallogging.GetResponseHeaders(ctx)) {
+	if haSkipResult(ctx, result) { // Fork (two-site HA).
 		finishPolicyAttempt(result.Options)
 		return
 	}
@@ -1472,7 +1477,7 @@ func (m *Manager) recordExecutionResult(ctx context.Context, result Result, auth
 // reportHomeResult only observes a Home dispatch result and never updates local auth state.
 func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Auth) {
 	defer finishPolicyAttempt(result.Options)
-	if m == nil || result.AuthID == "" {
+	if m == nil || result.AuthID == "" || haSkipResult(ctx, result) { // Fork (two-site HA).
 		return
 	}
 	var snapshot *Auth
@@ -1486,7 +1491,7 @@ func (m *Manager) reportHomeResult(ctx context.Context, result Result, auth *Aut
 
 func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Result) {
 	defer finishPolicyAttempt(result.Options)
-	if result.AuthID == "" {
+	if result.AuthID == "" || haSkipResult(ctx, result) { // Fork (two-site HA).
 		return
 	}
 

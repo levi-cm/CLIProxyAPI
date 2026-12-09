@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"golang.org/x/net/proxy"
 )
 
@@ -145,6 +146,7 @@ func BuildHTTPTransport(raw string) (*http.Transport, Mode, error) {
 		}
 		transport := cloneDefaultTransport()
 		transport.Proxy = http.ProxyURL(setting.URL)
+		ha.GuardTransport(transport) // Fork (two-site HA): recognise egress gateway refusals.
 		return transport, setting.Mode, nil
 	default:
 		return nil, setting.Mode, nil
@@ -248,6 +250,7 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 	}
 	proxyConn, errDial := contextDialer.DialContext(ctx, network, proxyDialAddr(d.proxyURL))
 	if errDial != nil {
+		ha.NoteProxyConnect(ctx, proxyDialAddr(d.proxyURL), nil) // Fork (two-site HA).
 		return nil, fmt.Errorf("dial HTTP proxy failed: %w", errDial)
 	}
 
@@ -309,6 +312,7 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, addr strin
 		return nil, fmt.Errorf("read CONNECT response failed: %w", errRead)
 	}
 	if resp.StatusCode != http.StatusOK {
+		ha.NoteProxyConnect(ctx, proxyDialAddr(d.proxyURL), resp) // Fork (two-site HA).
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}

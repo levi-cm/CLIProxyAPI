@@ -50,6 +50,9 @@ type session struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	upstream, downstream net.Conn
+	// committed: bytes went upstream or the tunnel was answered, so the
+	// client can no longer get a refusal. Guarded by Gateway.mu.
+	committed bool
 }
 
 func New(cfg Config, auth Authority, nowBoottimeNs func() int64) *Gateway {
@@ -91,14 +94,16 @@ func (g *Gateway) CountersMap() map[string]int64 {
 }
 
 // closeLocked also covers a dial still in progress. dial rejects a
-// late connection if the session disappeared during the dial.
+// late connection if the session disappeared during the dial. A session
+// that has not committed keeps its downstream, so its handler can still
+// send the refusal.
 func (g *Gateway) closeLocked(s *session) {
 	delete(g.active, s)
 	s.cancel()
 	if s.upstream != nil {
 		_ = s.upstream.Close()
 	}
-	if s.downstream != nil {
+	if s.downstream != nil && s.committed {
 		_ = s.downstream.Close()
 	}
 }
@@ -287,19 +292,38 @@ type upstreamConn struct {
 }
 
 func (c upstreamConn) Write(p []byte) (int, error) {
-	g, s := c.gateway, c.session
-	g.mu.Lock()
-	if s.inc != 0 {
-		g.refreshLocked()
-	}
-	_, active := g.active[s]
-	g.mu.Unlock()
-	if !active || s.ctx.Err() != nil {
+	if !c.gateway.commit(c.session) {
 		return 0, context.Canceled
 	}
 	// Never hold the gateway lock across a write. Fence must be able to
 	// close this connection even when the upstream is backpressured.
 	return c.Conn.Write(p)
+}
+
+// commit checks current authority and marks s committed unless it ended.
+func (g *Gateway) commit(s *session) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s.inc != 0 {
+		g.refreshLocked()
+	}
+	if _, active := g.active[s]; !active || s.ctx.Err() != nil {
+		return false
+	}
+	s.committed = true
+	return true
+}
+
+// cut reports that s ended before it committed: a fence, lapse or shutdown
+// stopped it before any byte reached the provider.
+func (g *Gateway) cut(s *session) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s.inc != 0 {
+		g.refreshLocked()
+	}
+	_, active := g.active[s]
+	return !s.committed && (!active || s.ctx.Err() != nil)
 }
 
 func (c upstreamConn) CloseWrite() error {

@@ -75,6 +75,9 @@ type Authority struct {
 	Admission            string `json:"admission"`
 	FreezeReads          bool   `json:"freeze_reads"`
 	HandoverAttempt      string `json:"handover_attempt"`
+	// GatewayProto is the agent's egress gateway protocol; see GatewayProto.
+	// Agents before it send none.
+	GatewayProto int `json:"gateway_proto"`
 }
 
 // Options configure a Client.
@@ -89,9 +92,12 @@ type Options struct {
 	PID int
 	// Clock defaults to SystemClock().
 	Clock Clock
+	// EgressGateway is the egress gateway's host:port; defaults to DefaultEgressGateway.
+	EgressGateway string
 }
 
-// OptionsFromEnv builds Options from CLIPROXY_HA_SOCKET and CLIPROXY_HA_MODE.
+// OptionsFromEnv builds Options from CLIPROXY_HA_SOCKET, CLIPROXY_HA_MODE and
+// CLIPROXY_HA_EGRESS_GATEWAY.
 // It reports false when HA mode is off (socket unset or blank).
 func OptionsFromEnv(getenv func(string) string) (Options, bool) {
 	if getenv == nil {
@@ -101,7 +107,7 @@ func OptionsFromEnv(getenv func(string) string) (Options, bool) {
 	if socket == "" {
 		return Options{}, false
 	}
-	return Options{SocketPath: socket, Mode: ParseMode(getenv(EnvMode))}, true
+	return Options{SocketPath: socket, Mode: ParseMode(getenv(EnvMode)), EgressGateway: strings.TrimSpace(getenv(EnvEgressGateway))}, true
 }
 
 // ParseMode maps CLIPROXY_HA_MODE to a Mode; anything but "observe" is enforce.
@@ -119,11 +125,13 @@ func ParseMode(raw string) Mode {
 
 // Client holds the proxy's view of authority and the admitted-work registry.
 type Client struct {
-	socketPath string
-	mode       Mode
-	version    string
-	pid        int
-	clock      Clock
+	socketPath    string
+	mode          Mode
+	version       string
+	pid           int
+	clock         Clock
+	egressGateway string // gatewayKey form; "" when invalid
+	gatewayProto  atomic.Int64
 
 	started    atomic.Bool
 	admitted   atomic.Int64
@@ -170,15 +178,25 @@ func New(opts Options) *Client {
 	if pid == 0 {
 		pid = os.Getpid()
 	}
-	return &Client{
-		socketPath: opts.SocketPath,
-		mode:       mode,
-		version:    opts.Version,
-		pid:        pid,
-		clock:      clock,
-		requests:   make(map[uint64]*Admission),
-		conns:      make(map[uint64]*hijackedConn),
+	gateway := opts.EgressGateway
+	if gateway == "" {
+		gateway = DefaultEgressGateway
 	}
+	c := &Client{
+		socketPath:    opts.SocketPath,
+		mode:          mode,
+		version:       opts.Version,
+		pid:           pid,
+		clock:         clock,
+		egressGateway: gatewayKey(gateway),
+		requests:      make(map[uint64]*Admission),
+		conns:         make(map[uint64]*hijackedConn),
+	}
+	if c.egressGateway == "" {
+		log.WithField("component", "ha").Errorf("ha: %s is not a host:port; no egress refusal is recognised and refusals count against credentials", EnvEgressGateway)
+	}
+	c.gatewayProto.Store(-1) // until the first authority frame
+	return c
 }
 
 // Mode returns the configured gate mode.
@@ -375,12 +393,9 @@ type Admission struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	counted bool
-	fenced  bool
 	done    bool
-	// Upstream attempt outcomes; see refusal.go.
-	refused        bool
-	reached        bool
-	refreshRefused bool
+	// state travels in execution contexts; see refusal.go.
+	state *requestState
 }
 
 // Admit registers a request with Gate H. In enforce mode it refuses with
@@ -406,8 +421,9 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c.nextID++
-	a := &Admission{c: c, id: c.nextID, cancel: cancel, counted: true}
-	a.ctx = context.WithValue(ctx, admissionKey{}, a)
+	a := &Admission{c: c, id: c.nextID, cancel: cancel, counted: true,
+		state: &requestState{c: c, incarnation: c.auth.Incarnation, fences: c.fences.Load()}}
+	a.ctx = context.WithValue(ctx, admissionKey{}, a.state)
 	c.requests[a.id] = a
 	c.admitted.Add(1)
 	c.mu.Unlock()
@@ -437,7 +453,7 @@ func (a *Admission) RegisterHijacked(conn net.Conn) net.Conn {
 	}
 	tracked := &hijackedConn{Conn: conn, admission: a}
 	c.conns[a.id] = tracked
-	if a.done || c.terminatingLocked() || (c.mode == ModeEnforce && (a.fenced || c.cmdFreezeReads || c.auth.FreezeReads)) {
+	if a.done || c.terminatingLocked() || (c.mode == ModeEnforce && (a.state.fenced || c.cmdFreezeReads || c.auth.FreezeReads)) {
 		a.cancel()
 		if errClose := tracked.closeLocked(); errClose != nil && !errors.Is(errClose, net.ErrClosed) {
 			log.WithError(errClose).Warn("ha: close refused upgrade")
@@ -572,7 +588,7 @@ func (c *Client) fenceLocked(reason string) error {
 	entry.Warn("ha: writer authority lost; fencing admitted requests")
 	c.fences.Add(1)
 	for _, a := range c.requests {
-		a.fenced = true
+		a.state.fenced = true
 		a.cancel()
 	}
 	errClose := c.closeUpgradesLocked()
@@ -661,6 +677,9 @@ func (c *Client) ApplyAuthority(msg Authority) {
 	if msg.Mode != "" && Mode(msg.Mode) != c.mode && !c.modeMismatchLogged {
 		c.modeMismatchLogged = true
 		log.WithFields(log.Fields{"component": "ha", "agent_mode": msg.Mode, "proxy_mode": c.mode}).Warn("ha: agent mode differs from CLIPROXY_HA_MODE; proxy mode applies")
+	}
+	if prev := c.gatewayProto.Swap(int64(msg.GatewayProto)); prev != int64(msg.GatewayProto) && msg.GatewayProto != GatewayProto {
+		log.WithFields(log.Fields{"component": "ha", "agent_gateway_proto": msg.GatewayProto, "proxy_gateway_proto": GatewayProto}).Error("ha: agent egress gateway protocol differs from the proxy's; run both from the same image (plain-HTTP egress refusals count against credentials below protocol 1)")
 	}
 	c.auth = msg
 	if msg.FreezeReads {

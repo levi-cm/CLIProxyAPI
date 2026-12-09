@@ -257,6 +257,7 @@ func WriterAuthority(clock ha.Clock, seq, incarnation int64, d time.Duration) ha
 		Incarnation:          incarnation,
 		ValidUntilBoottimeNs: clock.NowBoottimeNs() + int64(d),
 		Admission:            "open",
+		GatewayProto:         ha.GatewayProto,
 	}
 }
 

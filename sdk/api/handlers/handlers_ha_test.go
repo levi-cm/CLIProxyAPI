@@ -35,7 +35,9 @@ func TestGetContextWithCancelCarriesHAAdmission(t *testing.T) {
 	ctx, cancel := handler.GetContextWithCancel(nil, ginCtx, context.Background())
 	defer cancel()
 
-	if !ha.SkipFailedResult(ctx, 0, ha.EgressRefusedReason, nil) || !admission.NotAdmitted() {
+	attempt := ha.WithEgressAttempt(ctx)
+	ha.NoteProxyConnect(attempt, ha.DefaultEgressGateway, nil)
+	if !ha.SkipResult(attempt, false, 0, nil) || !admission.NotAdmitted() {
 		t.Fatal("execution context does not carry the admission")
 	}
 }

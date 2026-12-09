@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
@@ -70,4 +71,45 @@ func (s *Service) stopHA() {
 	ha.ClearDefaultIf(serviceHA.client)
 	serviceHA.owner, serviceHA.client = nil, nil
 	serviceHA.cancel, serviceHA.done = nil, nil
+}
+
+// markHAStarted checks the egress configuration once credentials are loaded,
+// then reports the proxy started.
+func (s *Service) markHAStarted(client *ha.Client) {
+	s.checkHAEgress(client, os.Getenv)
+	client.MarkStarted()
+}
+
+// checkHAEgress logs at error level each configured provider egress path that
+// bypasses the egress gateway: requests.proxy-url, HTTP(S)_PROXY and each
+// credential's proxy-url, naming the credential ID. It checks once, at start.
+func (s *Service) checkHAEgress(client *ha.Client, getenv func(string) string) {
+	global := ""
+	s.cfgMu.RLock()
+	if s.cfg != nil {
+		global = strings.TrimSpace(s.cfg.ProxyURL)
+	}
+	s.cfgMu.RUnlock()
+	env := func(key string) string {
+		if v := strings.TrimSpace(getenv(key)); v != "" {
+			return v
+		}
+		return strings.TrimSpace(getenv(strings.ToLower(key)))
+	}
+	if global != "" || env("HTTPS_PROXY") == "" {
+		client.CheckEgressProxy("requests.proxy-url", global)
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+		if v := env(key); v != "" {
+			client.CheckEgressProxy(key, v)
+		}
+	}
+	if s.coreManager == nil {
+		return
+	}
+	for _, auth := range s.coreManager.List() {
+		if auth != nil && strings.TrimSpace(auth.ProxyURL) != "" {
+			client.CheckEgressProxy("credential "+auth.ID, auth.ProxyURL)
+		}
+	}
 }

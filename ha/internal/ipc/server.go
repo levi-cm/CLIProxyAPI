@@ -78,9 +78,16 @@ type session struct {
 	latest  *frame
 }
 
+// GatewayProto is the egress gateway protocol of this binary's gateway,
+// sent in every authority frame. From 1 the gateway strips the refusal tag
+// from upstream responses to plain-HTTP requests, so the proxy may trust the
+// tag there. Keep it equal to GatewayProto in internal/ha/egress.go.
+const GatewayProto = 1
+
 type frame struct {
-	Type string `json:"type"`
-	Seq  uint64 `json:"seq"`
+	Type         string `json:"type"`
+	Seq          uint64 `json:"seq"`
+	GatewayProto int    `json:"gateway_proto"`
 	Authority
 }
 
@@ -179,7 +186,7 @@ func notify(ch chan<- struct{}) {
 func (s *Server) setFrame(p *session, value Authority) {
 	s.seq++
 	p.mu.Lock()
-	p.latest = &frame{Type: "authority", Seq: s.seq, Authority: value}
+	p.latest = &frame{Type: "authority", Seq: s.seq, GatewayProto: GatewayProto, Authority: value}
 	p.mu.Unlock()
 	notify(p.wake)
 }

@@ -2,6 +2,7 @@ package ha_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -24,66 +25,52 @@ func defaultWriter(t *testing.T, mode ha.Mode, d time.Duration) (*ha.Client, *ha
 	return client, clock
 }
 
-func tagged(value string) http.Header {
-	h := http.Header{}
-	h.Set(ha.EgressRefusedHeader, value)
-	return h
+// refusedAttempt starts an upstream attempt in ctx that the egress gateway
+// refused, as the transport hooks report it.
+func refusedAttempt(ctx context.Context) context.Context {
+	ctx = ha.WithEgressAttempt(ctx)
+	ha.NoteProxyConnect(ctx, ha.DefaultEgressGateway, nil)
+	return ctx
 }
 
-func TestEgressRefusedRecognisesOnlyGatewayRefusals(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		status  int
-		message string
-		headers http.Header
-		want    bool
-	}{
-		{"connect reason phrase", 0, `Post "https://provider.invalid/v1": ` + ha.EgressRefusedReason, nil, true},
-		{"gateway unreachable", 0, `Post "http://provider.invalid/v1": proxyconnect tcp: dial tcp 127.0.0.1:18080: connect: connection refused`, nil, true},
-		{"gateway unreachable via proxyutil", 0, "dial HTTP proxy failed: dial tcp 127.0.0.1:18080: connect: connection refused", nil, true},
-		{"connect refusal via proxyutil", 0, "proxy CONNECT returned status 503 " + ha.EgressRefusedReason, nil, true},
-		{"tagged 503", http.StatusServiceUnavailable, "", tagged("1"), true},
-		{"other transport error", 0, "read: connection reset by peer", nil, false},
-		{"untagged 503", http.StatusServiceUnavailable, ha.EgressRefusedReason, nil, false},
-		{"tag with another value", http.StatusServiceUnavailable, "", tagged("yes"), false},
-		{"tagged 403", http.StatusForbidden, "", tagged("1"), false},
-		{"reason phrase in a 403 body", http.StatusForbidden, ha.EgressRefusedReason, nil, false},
-		{"old gateway 403", http.StatusForbidden, "egress refused", nil, false},
-	} {
-		if got := ha.EgressRefused(tc.status, tc.message, tc.headers); got != tc.want {
-			t.Errorf("%s: EgressRefused = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-func TestSkipFailedResultOffWithoutHA(t *testing.T) {
-	prev := ha.Default()
-	ha.SetDefault(nil)
-	t.Cleanup(func() { ha.SetDefault(prev) })
-	if ha.SkipFailedResult(context.Background(), 0, ha.EgressRefusedReason, nil) {
-		t.Fatal("HA mode off must keep upstream accounting")
-	}
-	if ha.RefreshRefused(context.Background()) {
-		t.Fatal("HA mode off must not refuse refreshes")
-	}
-}
-
-func TestSkipFailedResultOnWriter(t *testing.T) {
-	client, _ := defaultWriter(t, ha.ModeEnforce, time.Minute)
+func admit(t *testing.T, client *ha.Client) *ha.Admission {
+	t.Helper()
 	admission, err := client.Admit(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admission.Done()
+	t.Cleanup(admission.Done)
+	return admission
+}
+
+func TestSkipResultOffWithoutHA(t *testing.T) {
+	prev := ha.Default()
+	ha.SetDefault(nil)
+	t.Cleanup(func() { ha.SetDefault(prev) })
+	ctx := context.Background()
+	if ha.WithEgressAttempt(ctx) != ctx {
+		t.Fatal("HA mode off must not change attempt contexts")
+	}
+	if ha.SkipResult(refusedAttempt(ctx), false, 0, nil) {
+		t.Fatal("HA mode off must keep upstream accounting")
+	}
+	if ha.RefreshRefused(ctx) {
+		t.Fatal("HA mode off must not refuse refreshes")
+	}
+}
+
+func TestSkipResultOnWriter(t *testing.T) {
+	client, _ := defaultWriter(t, ha.ModeEnforce, time.Minute)
+	admission := admit(t, client)
 	ctx := admission.Context()
 
-	if !ha.SkipFailedResult(ctx, 0, ha.EgressRefusedReason, nil) {
+	if !ha.SkipResult(refusedAttempt(ctx), false, 0, nil) {
 		t.Fatal("egress refusal counted against the credential")
 	}
 	if !admission.NotAdmitted() {
 		t.Fatal("refused request not reported as not admitted")
 	}
-	if ha.SkipFailedResult(ctx, http.StatusForbidden, "forbidden", nil) {
+	if ha.SkipResult(ha.WithEgressAttempt(ctx), false, http.StatusForbidden, nil) {
 		t.Fatal("provider 403 on a writer skipped")
 	}
 	if admission.NotAdmitted() {
@@ -91,7 +78,26 @@ func TestSkipFailedResultOnWriter(t *testing.T) {
 	}
 }
 
-func TestSkipFailedResultWithoutAuthority(t *testing.T) {
+// Finding 2: every outcome that reached a provider is recorded, not only a
+// failure, so a later error answer is never turned into a replayable 503.
+func TestSkipResultRecordsReachedOnEveryOutcome(t *testing.T) {
+	client, _ := defaultWriter(t, ha.ModeEnforce, time.Minute)
+	for _, success := range []bool{true, false} {
+		admission := admit(t, client)
+		ctx := admission.Context()
+		ha.SkipResult(refusedAttempt(ctx), false, 0, nil)
+		if ha.SkipResult(ha.WithEgressAttempt(ctx), success, http.StatusOK, nil) {
+			t.Fatalf("success=%v: result on a writer skipped", success)
+		}
+		if admission.NotAdmitted() {
+			t.Fatalf("success=%v: request that reached a provider reported as not admitted", success)
+		}
+	}
+}
+
+// Finding 5: Gate R's refresh margin does not apply to results. Results are
+// skipped only without authority or when authority changed since admission.
+func TestSkipResultWithoutAuthority(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode ha.Mode
@@ -99,37 +105,50 @@ func TestSkipFailedResultWithoutAuthority(t *testing.T) {
 		want bool
 	}{
 		{"standby", ha.ModeEnforce, 0, true},
-		{"writer inside the refresh margin", ha.ModeEnforce, time.Second, true},
+		{"writer inside the refresh margin", ha.ModeEnforce, time.Second, false},
 		{"observe mode standby", ha.ModeObserve, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defaultWriter(t, tc.mode, tc.d)
-			if got := ha.SkipFailedResult(context.Background(), http.StatusForbidden, "forbidden", nil); got != tc.want {
-				t.Fatalf("SkipFailedResult = %v, want %v", got, tc.want)
+			if got := ha.SkipResult(context.Background(), false, http.StatusForbidden, nil); got != tc.want {
+				t.Fatalf("SkipResult = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-// Work admitted under a grant stays skipped after a fence even when the node
-// regains authority before its result is recorded.
-func TestSkipFailedResultForFencedAdmission(t *testing.T) {
+// Work admitted under one incarnation is skipped once this node holds
+// another, even if it never saw a fence in between.
+func TestSkipResultAfterIncarnationChange(t *testing.T) {
 	client, clock := defaultWriter(t, ha.ModeEnforce, time.Minute)
-	admission, err := client.Admit(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	admission := admit(t, client)
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 2, 2, time.Minute))
+	if !client.MayRefresh() {
+		t.Fatal("new incarnation not writer")
 	}
-	defer admission.Done()
-	if !ha.SkipFailedResult(admission.Context(), 0, ha.EgressRefusedReason, nil) {
+	if !ha.SkipResult(admission.Context(), false, http.StatusForbidden, nil) {
+		t.Fatal("failure from an older incarnation counted")
+	}
+}
+
+// Finding 6: work admitted under a grant stays skipped after a fence, success
+// included, even when the node regains authority before its result is
+// recorded.
+func TestSkipResultForFencedAdmission(t *testing.T) {
+	client, clock := defaultWriter(t, ha.ModeEnforce, time.Minute)
+	admission := admit(t, client)
+	if !ha.SkipResult(refusedAttempt(admission.Context()), false, 0, nil) {
 		t.Fatal("egress refusal counted")
 	}
 	client.ApplyAuthority(ha.Authority{Seq: 2, Role: ha.RoleStandby, Incarnation: 1, Admission: "closed"})
-	client.ApplyAuthority(hatest.WriterAuthority(clock, 3, 2, time.Minute))
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 3, 1, time.Minute))
 	if !client.MayRefresh() {
 		t.Fatal("authority not regained")
 	}
-	if !ha.SkipFailedResult(admission.Context(), http.StatusForbidden, "forbidden", nil) {
-		t.Fatal("failure of fenced work counted")
+	for _, success := range []bool{true, false} {
+		if !ha.SkipResult(admission.Context(), success, http.StatusOK, nil) {
+			t.Fatalf("success=%v: result of fenced work counted", success)
+		}
 	}
 	if admission.NotAdmitted() {
 		t.Fatal("fenced request reported as not admitted")
@@ -140,12 +159,7 @@ func TestSkipFailedResultForFencedAdmission(t *testing.T) {
 // when authority returns before the result is recorded.
 func TestRefreshRefusedSkipsPromptingFailureOnce(t *testing.T) {
 	client, clock := defaultWriter(t, ha.ModeEnforce, time.Minute)
-	admission, err := client.Admit(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admission.Done()
-	ctx := admission.Context()
+	ctx := admit(t, client).Context()
 	if ha.RefreshRefused(ctx) {
 		t.Fatal("writer with margin refused")
 	}
@@ -155,24 +169,32 @@ func TestRefreshRefusedSkipsPromptingFailureOnce(t *testing.T) {
 		t.Fatal("writer inside the refresh margin allowed to refresh")
 	}
 	client.ApplyAuthority(hatest.WriterAuthority(clock, 2, 1, time.Minute))
-	if !ha.SkipFailedResult(ctx, http.StatusUnauthorized, "unauthorized", nil) {
+	if !ha.SkipResult(ctx, false, http.StatusUnauthorized, nil) {
 		t.Fatal("401 whose refresh Gate R refused was counted")
 	}
-	if ha.SkipFailedResult(ctx, http.StatusUnauthorized, "unauthorized", nil) {
+	if ha.SkipResult(ctx, false, http.StatusUnauthorized, nil) {
 		t.Fatal("Gate R refusal skipped a later failure")
 	}
-	if admission.NotAdmitted() {
-		t.Fatal("a 401 reached a provider")
+}
+
+// Finding 4: a refresh the egress gateway refused marks the failure that
+// prompted it, like a Gate R refusal.
+func TestNoteRefreshErrorSkipsPromptingFailure(t *testing.T) {
+	client, _ := defaultWriter(t, ha.ModeEnforce, time.Minute)
+	ctx := admit(t, client).Context()
+	ha.NoteRefreshError(ctx, errors.New("token endpoint said no"))
+	if ha.SkipResult(ctx, false, http.StatusUnauthorized, nil) {
+		t.Fatal("a refresh the issuer refused skipped the 401")
+	}
+	ha.NoteRefreshError(ctx, ha.ErrNotWriter)
+	if !ha.SkipResult(ctx, false, http.StatusUnauthorized, nil) {
+		t.Fatal("401 whose refresh the gateway refused was counted")
 	}
 }
 
 func TestWithAdmissionFrom(t *testing.T) {
 	client, _ := defaultWriter(t, ha.ModeEnforce, time.Minute)
-	admission, err := client.Admit(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer admission.Done()
+	admission := admit(t, client)
 	base := context.Background()
 	if got := ha.WithAdmissionFrom(base, context.Background()); got != base {
 		t.Fatal("context without an admission changed")
@@ -181,7 +203,7 @@ func TestWithAdmissionFrom(t *testing.T) {
 		t.Fatal("nil request context changed the execution context")
 	}
 	exec := ha.WithAdmissionFrom(base, admission.Context())
-	if !ha.SkipFailedResult(exec, 0, ha.EgressRefusedReason, nil) || !admission.NotAdmitted() {
+	if !ha.SkipResult(refusedAttempt(exec), false, 0, nil) || !admission.NotAdmitted() {
 		t.Fatal("execution context does not carry the admission")
 	}
 	if exec.Err() != nil {

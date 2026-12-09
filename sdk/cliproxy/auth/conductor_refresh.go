@@ -1138,7 +1138,7 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.runtimeConfigSnapshot()); ruleMatched {
 		return auth, false
 	}
-	if ha.RefreshRefused(ctx) {
+	if !alreadyTried && authHasRefreshCredential(auth) && !hasUnauthorizedAuthFailure(auth) && ha.RefreshRefused(ctx) {
 		return auth, false // Gate R: the token and the credential stay for the writer to refresh.
 	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)
@@ -1151,6 +1151,7 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
 	if errRefresh != nil || refreshed == nil {
+		ha.NoteRefreshError(ctx, errRefresh) // Fork (two-site HA): an HA refusal leaves the 401 uncounted.
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
 		return auth, false
 	}
@@ -1380,7 +1381,10 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if errRecheck := grant.Recheck(); errRecheck != nil {
 		return nil, errRecheck
 	}
-	updated, err := exec.Refresh(ctx, input)
+	updated, err := ha.Refresh(ctx, func(ctx context.Context) (*Auth, error) { return exec.Refresh(ctx, input) }) // Fork (two-site HA).
+	if errors.Is(err, ha.ErrNotWriter) {
+		return nil, err // Fork (two-site HA): the egress gateway refused; no issuer saw the refresh.
+	}
 	now := time.Now()
 	if err != nil && errors.Is(err, context.Canceled) {
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)

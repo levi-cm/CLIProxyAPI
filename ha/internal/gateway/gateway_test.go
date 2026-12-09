@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -394,7 +395,8 @@ func TestDeadlineTimerClosesAtBoottimeBoundary(t *testing.T) {
 		server, peer := net.Pipe()
 		defer peer.Close()
 		r := httptest.NewRequestWithContext(context.WithValue(ctx, connKey{}, server), "GET", "http://fixture.invalid/", nil)
-		if g.admit(r, "fixture.invalid", "80") == nil {
+		// An established session: fence closes its downstream too.
+		if s := g.admit(r, "fixture.invalid", "80"); s == nil || !g.commit(s) {
 			t.Fatal("writer admission failed")
 		}
 		go g.watchDeadline(ctx)
@@ -469,6 +471,91 @@ func TestUpstreamWriteChecksCurrentAuthority(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				t.Fatal("fixture did not receive upstream data")
+			}
+		})
+	}
+}
+
+// lapseAt is a boottime clock that reads 1 until its n-th read and a time past
+// every grant from then on.
+func lapseAt(n int64) func() int64 {
+	var reads atomic.Int64
+	return func() int64 {
+		if reads.Add(1) >= n {
+			return int64(2 * time.Hour)
+		}
+		return 1
+	}
+}
+
+// serveDirect runs one proxy request without the server or its background
+// loops, so clock reads are deterministic. down stands for the client's
+// connection.
+func serveDirect(g *Gateway, method, target string, down net.Conn) *httptest.ResponseRecorder {
+	url := target
+	if method != http.MethodConnect {
+		url = "http://" + target + "/v1/fixture"
+	}
+	r := httptest.NewRequest(method, url, strings.NewReader("fixture"))
+	r = r.WithContext(context.WithValue(r.Context(), connKey{}, down))
+	rec := httptest.NewRecorder()
+	g.serveProxy(rec, r)
+	return rec
+}
+
+// A fence or lapse that cuts a session before any byte reached the provider
+// is a refusal, not an upstream failure: the dial race, the first upstream
+// write, and a CONNECT fenced before its answer. The client's connection
+// stays open so the refusal arrives.
+func TestCutBeforeUpstreamWriteIsRefused(t *testing.T) {
+	target := tcpTarget(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+	for _, tc := range []struct {
+		name   string
+		method string
+		lapse  int64 // the clock read that lapses the grant; read 1 is admission
+	}{
+		{"plain dial race", http.MethodPost, 2},
+		{"plain first write", http.MethodPost, 3},
+		{"connect dial race", http.MethodConnect, 2},
+		{"connect before answer", http.MethodConnect, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(Config{}, &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}, lapseAt(tc.lapse))
+			down, peer := net.Pipe()
+			defer down.Close()
+			defer peer.Close()
+			rec := serveDirect(g, tc.method, target, down)
+			if rec.Code != http.StatusServiceUnavailable || rec.Header().Get(egressRefusedHeader) != "1" {
+				t.Fatalf("cut session answered %d %v", rec.Code, rec.Header())
+			}
+			_ = peer.SetWriteDeadline(time.Now())
+			if _, err := peer.Write([]byte("x")); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("client connection closed before the refusal: %v", err)
+			}
+			if got := g.CountersMap(); got["closed_on_fence"] != 1 || got["open"] != 0 {
+				t.Fatalf("counters %v", got)
+			}
+		})
+	}
+}
+
+// A provider failure on a live session stays 502: the dial fails, or the
+// provider drops the connection after the request reached it.
+func TestProviderFailureStaysBadGateway(t *testing.T) {
+	ln := listen(t)
+	dead := ln.Addr().String()
+	_ = ln.Close()
+	drop := tcpTarget(t, func(c net.Conn) { _, _ = c.Read(make([]byte, 1)) })
+	for _, tc := range []struct{ name, method, target string }{
+		{"plain dial", http.MethodPost, dead},
+		{"plain dropped", http.MethodPost, drop},
+		{"connect dial", http.MethodConnect, dead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(Config{}, &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}, func() int64 { return 1 })
+			rec := serveDirect(g, tc.method, tc.target, nil)
+			if rec.Code != http.StatusBadGateway || rec.Header().Get(egressRefusedHeader) != "" {
+				t.Fatalf("provider failure answered %d %v", rec.Code, rec.Header())
 			}
 		})
 	}
