@@ -50,20 +50,41 @@ type Gateway struct {
 	StandbyAllow []string `yaml:"standby_allow"`
 }
 
+// Heartbeat timing bounds. A writer is fenced by FenceSlack after its local
+// deadline. A standby waits TakeoverWait after it first sees the latest
+// heartbeat, which must cover SelfFence plus FenceSlack, stretched by the
+// clock rate error on both sides.
+const (
+	FenceSlack    = 500 * time.Millisecond
+	MaxClockDrift = 1e-3
+)
+
 type Config struct {
-	Node        string        `yaml:"node"`
-	Prefix      string        `yaml:"prefix"`
-	Etcd        Etcd          `yaml:"etcd"`
-	LeaseTTL    seconds       `yaml:"lease_ttl_seconds"`
-	Renew       time.Duration `yaml:"renew_interval"`
-	CallTimeout time.Duration `yaml:"call_timeout"`
-	SelfFence   time.Duration `yaml:"self_fence"`
-	Proxy       Proxy         `yaml:"proxy"`
-	Socket      string        `yaml:"socket"`
-	Status      Status        `yaml:"status"`
-	Gateway     Gateway       `yaml:"gateway"`
-	ConfigHash  string        `yaml:"config_hash"`
-	Mode        string        `yaml:"-"`
+	Node   string `yaml:"node"`
+	Prefix string `yaml:"prefix"`
+	Etcd   Etcd   `yaml:"etcd"`
+	// Deprecated: the heartbeat authority uses no etcd lease. The field is
+	// still accepted so existing manifests keep loading; it has no effect.
+	LeaseTTL seconds `yaml:"lease_ttl_seconds"`
+	// Deprecated: no lease is renewed. Accepted and ignored.
+	Renew        time.Duration `yaml:"renew_interval"`
+	Heartbeat    time.Duration `yaml:"heartbeat_interval"`
+	Retry        time.Duration `yaml:"heartbeat_retry"`
+	TakeoverWait time.Duration `yaml:"takeover_wait"`
+	CallTimeout  time.Duration `yaml:"call_timeout"`
+	SelfFence    time.Duration `yaml:"self_fence"`
+	Proxy        Proxy         `yaml:"proxy"`
+	Socket       string        `yaml:"socket"`
+	Status       Status        `yaml:"status"`
+	Gateway      Gateway       `yaml:"gateway"`
+	ConfigHash   string        `yaml:"config_hash"`
+	Mode         string        `yaml:"-"`
+}
+
+// MinTakeoverWait is the smallest safe standby wait for a SelfFence.
+func MinTakeoverWait(selfFence time.Duration) time.Duration {
+	stretch := (1 + MaxClockDrift) * (1 + MaxClockDrift)
+	return time.Duration(math.Ceil(float64(selfFence+FenceSlack) * stretch))
 }
 
 func defaults() Config {
@@ -73,6 +94,7 @@ func defaults() Config {
 	}
 	return Config{
 		Prefix: "/cliproxy-ha/v1/", LeaseTTL: 5, Renew: 500 * time.Millisecond,
+		Heartbeat: 250 * time.Millisecond, Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second,
 		CallTimeout: 400 * time.Millisecond, SelfFence: 4 * time.Second,
 		Proxy:  Proxy{HangThreshold: 5 * time.Second},
 		Status: Status{Listen: "127.0.0.1:8318"}, Gateway: Gateway{Listen: "127.0.0.1:18080"},
@@ -102,10 +124,13 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.Etcd.Key, "etcd.key", "", "etcd client key")
 	fs.StringVar(&cfg.Etcd.Username, "etcd.username", "", "etcd username")
 	fs.StringVar(&cfg.Etcd.PasswordFile, "etcd.password-file", "", "etcd password file")
-	fs.Int64Var((*int64)(&cfg.LeaseTTL), "lease-ttl-seconds", int64(cfg.LeaseTTL), "lease TTL in whole seconds")
-	fs.DurationVar(&cfg.Renew, "renew-interval", cfg.Renew, "lease renewal interval")
+	fs.Int64Var((*int64)(&cfg.LeaseTTL), "lease-ttl-seconds", int64(cfg.LeaseTTL), "deprecated and ignored")
+	fs.DurationVar(&cfg.Renew, "renew-interval", cfg.Renew, "deprecated and ignored")
+	fs.DurationVar(&cfg.Heartbeat, "heartbeat-interval", cfg.Heartbeat, "writer heartbeat interval")
+	fs.DurationVar(&cfg.Retry, "heartbeat-retry", cfg.Retry, "writer heartbeat retry delay after a failure")
+	fs.DurationVar(&cfg.TakeoverWait, "takeover-wait", cfg.TakeoverWait, "standby wait after the latest heartbeat")
 	fs.DurationVar(&cfg.CallTimeout, "call-timeout", cfg.CallTimeout, "etcd call timeout")
-	fs.DurationVar(&cfg.SelfFence, "self-fence", cfg.SelfFence, "local writer deadline from renewal send")
+	fs.DurationVar(&cfg.SelfFence, "self-fence", cfg.SelfFence, "local writer deadline from heartbeat send")
 	fs.StringVar(&cfg.Proxy.LivezURL, "proxy.livez-url", "", "proxy liveness probe URL")
 	fs.StringVar(&cfg.Proxy.StartupzURL, "proxy.startupz-url", "", "proxy startup probe URL")
 	fs.DurationVar(&cfg.Proxy.HangThreshold, "proxy.hang-threshold", cfg.Proxy.HangThreshold, "revoke after continuous liveness failure")
@@ -162,12 +187,15 @@ func (c Config) validate() error {
 		return errors.New("CLIPROXY_HA_MODE must be observe or enforce")
 	case !strings.HasPrefix(c.Prefix, "/") || c.Prefix != strings.TrimSuffix(filepath.ToSlash(filepath.Clean(c.Prefix)), "/")+"/" || c.Prefix == "/":
 		return errors.New("prefix must be a non-root absolute key prefix with a trailing slash")
-	case c.LeaseTTL <= 0 || int64(c.LeaseTTL) > math.MaxInt64/int64(time.Second):
-		return errors.New("lease_ttl_seconds is out of range")
-	case c.SelfFence <= 0 || c.SelfFence >= time.Duration(c.LeaseTTL)*time.Second-500*time.Millisecond:
-		return errors.New("self_fence plus 500ms must be shorter than the lease TTL")
-	case c.Renew <= 0 || c.Renew >= c.SelfFence || c.CallTimeout <= 0:
-		return errors.New("invalid renewal interval or call timeout")
+	case c.LeaseTTL < 0:
+		return errors.New("deprecated lease_ttl_seconds must not be negative")
+	case c.SelfFence <= 0 || c.SelfFence > time.Hour:
+		return errors.New("self_fence must be positive and at most one hour")
+	case c.Heartbeat <= 0 || c.Retry <= 0 || c.CallTimeout <= 0 || c.Heartbeat+c.CallTimeout >= c.SelfFence:
+		return errors.New("heartbeat interval plus call timeout must be shorter than self_fence")
+	case c.TakeoverWait < MinTakeoverWait(c.SelfFence):
+		return fmt.Errorf("takeover_wait must be at least (self_fence + %v) * (1 + %g)^2 = %v",
+			FenceSlack, MaxClockDrift, MinTakeoverWait(c.SelfFence))
 	case c.Proxy.HangThreshold < c.SelfFence:
 		return errors.New("proxy.hang_threshold must be at least self_fence")
 	case !filepath.IsAbs(c.Socket) || strings.HasSuffix(c.Socket, "/"):
