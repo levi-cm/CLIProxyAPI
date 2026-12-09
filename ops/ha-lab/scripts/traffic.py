@@ -2,7 +2,7 @@
 import argparse
 from contextlib import nullcontext
 import csv
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -11,9 +11,11 @@ import sys
 import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 FORWARDER = "http://127.0.0.1:28317"
+STREAM_KINDS = ("chat-sse", "responses-sse")
 CSV_FIELDS = ("timestamp", "status", "latency_ms", "backend", "started_ns", "ended_ns")
 
 
@@ -48,6 +50,13 @@ def http(url, *, key=None, data=None, timeout=0.5, headers=None, include_errors=
         return 0, b""
 
 
+def attribution(payload):
+    """Return the serving site a or b from a fake-provider payload, or "" when it is not one."""
+    if not isinstance(payload, dict) or payload.get("fake_key") != os.environ["LAB_PROVIDER_KEY"]:
+        return ""
+    return {os.environ["NODE_A_IP"]: "a", os.environ["NODE_B_IP"]: "b"}.get(payload.get("fake_source"), "")
+
+
 def load_request():
     start = boottime_ns()
     code, body = http(
@@ -60,20 +69,130 @@ def load_request():
     backend = ""
     if code == 200:
         try:
-            payload = json.loads(body)
-            if payload["fake_key"] != os.environ["LAB_PROVIDER_KEY"]:
-                raise ValueError("unexpected fixture API key")
-            backend = {
-                os.environ["NODE_A_IP"]: "a",
-                os.environ["NODE_B_IP"]: "b",
-            }.get(payload["fake_source"], "")
-        except (TypeError, ValueError, KeyError):
+            backend = attribution(json.loads(body))
+        except ValueError:
             pass
     return {
         "timestamp": timestamp(time.time_ns()), "status": code,
         "latency_ms": round((end - start) / 1_000_000, 2), "backend": backend,
         "started_ns": start, "ended_ns": end,
     }
+
+
+def error_event(event):
+    """True for a chat SSE error chunk or a Responses error or response.failed event."""
+    return isinstance(event.get("error"), dict) or event.get("type") in ("error", "response.failed")
+
+
+class StreamProbe:
+    """Sort one SSE body into completed, error (an error event or a transport abort) or silent.
+
+    A silent end is a clean end of the body with neither a completion nor an
+    error event: the client cannot tell a cut stream from a short answer.
+    """
+
+    def __init__(self, kind, attribute=None):
+        self.kind = kind
+        self.attribute = attribute or (lambda _: "")
+        self.backend = ""
+        self.stopped = self.completed = False
+        self.event_error = self.end = ""
+
+    def feed(self, line):
+        """Read one body line; return True once the stream reached its last event."""
+        if not line.startswith(b"data: "):
+            return False
+        payload = line[6:].strip()
+        if payload == b"[DONE]":
+            self.completed = self.kind == "chat-sse" and self.stopped and not self.event_error
+            self.end = "" if self.completed else "[DONE] without a finished answer"
+            return True
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            event = None
+        if not isinstance(event, dict):
+            return False
+        if error_event(event):
+            self.event_error = self.event_error or json.dumps(event.get("error") or event)[:160]
+            return False
+        self.backend = self.backend or self.attribute(event)
+        if self.kind == "chat-sse":
+            self.stopped = self.stopped or any(c.get("finish_reason") == "stop" for c in event.get("choices") or [])
+        elif event.get("type") == "response.completed":
+            status = (event.get("response") or {}).get("status")
+            self.completed = status == "completed" and not self.event_error
+            self.end = "" if self.completed else f"response.completed with status {status}"
+            return True
+        return False
+
+    def result(self, transport=""):
+        kinds = [k for k, v in (("event", self.event_error), ("transport", transport)) if v]
+        if self.completed:
+            outcome, detail = "completed", ""
+        elif kinds:
+            outcome, detail = "error", self.event_error or transport
+        else:
+            outcome, detail = "silent", self.end or "stream ended before completion"
+        return {"backend": self.backend, "ok": outcome == "completed", "outcome": outcome,
+                "error_kind": "+".join(kinds) if outcome == "error" else "", "detail": detail}
+
+
+def stream_request(kind, key, *, attribute=attribution, timeout=15, delay_ms="60"):
+    """Send one streaming request through the forwarder and classify how its body ended."""
+    if kind == "chat-sse":
+        path = "/v1/chat/completions"
+        data = {"model": "lab-small", "messages": [{"role": "user", "content": "fixture"}],
+                "max_tokens": 8, "stream": True}
+    else:
+        path = "/v1/responses"
+        data = {"model": "lab-small", "input": "fixture", "stream": True, "max_output_tokens": 8}
+    row = {"kind": kind, "status": 0, "started_ns": boottime_ns(), "ended_ns": 0, "backend": "", "detail": "",
+           "ok": False, "outcome": "", "error_kind": ""}
+    address = urlsplit(FORWARDER)
+    conn = HTTPConnection(address.hostname, address.port, timeout=timeout)
+    probe, transport = StreamProbe(kind, attribute), ""
+    try:
+        conn.request("POST", path, json.dumps(data),
+                     {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                      "X-Fake-Delay-Ms": delay_ms})
+        response = conn.getresponse()
+        row["status"] = response.status
+        if response.status != 200:
+            row.update(outcome="error", error_kind="status",
+                       detail=response.read(160).decode(errors="replace").strip())
+            return row
+        # read1 raises IncompleteRead on a chunked body cut before its last chunk;
+        # HTTPResponse.readline would report that cut as a clean end.
+        pending, finished = b"", False
+        while not finished:
+            data = response.read1(65536)
+            if not data:
+                probe.feed(pending)
+                break
+            *lines, pending = (pending + data).split(b"\n")
+            finished = any(probe.feed(line) for line in lines)
+    except (OSError, HTTPException, ValueError) as error:
+        transport = f"{type(error).__name__}: {error}"[:160]
+    finally:
+        conn.close()
+        row["ended_ns"] = boottime_ns()
+    if row["outcome"] != "error":
+        row.update(probe.result(transport))
+    return row
+
+
+def stream_outcomes(rows, after_ns=0):
+    """Count stream outcomes that ended at or after after_ns: completed, silent and errors by kind."""
+    counts = {"completed": 0, "error": 0, "silent": 0, "error_kinds": {}}
+    for row in rows:
+        if row["ended_ns"] < after_ns or not row.get("outcome"):
+            continue
+        counts[row["outcome"]] += 1
+        if row["outcome"] == "error":
+            kinds = counts["error_kinds"]
+            kinds[row["error_kind"]] = kinds.get(row["error_kind"], 0) + 1
+    return counts
 
 
 def csv_writer(file):

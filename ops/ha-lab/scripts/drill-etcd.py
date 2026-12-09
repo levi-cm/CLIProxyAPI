@@ -15,7 +15,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import gzip
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -29,10 +29,10 @@ import threading
 import time
 
 import drill as lab
-from traffic import FORWARDER, boottime_ns, http, timestamp
+from traffic import (FORWARDER, STREAM_KINDS, attribution, boottime_ns, http, stream_outcomes,
+                     stream_request, timestamp)
 
 KEY = os.environ["LAB_CLIENT_KEY"]
-PROVIDER_KEY = os.environ["LAB_PROVIDER_KEY"]
 MEMBERS = ("a", "b", "w")
 KINDS = ("chat", "chat-sse", "responses-sse")
 D_NS = 4_000_000_000
@@ -144,12 +144,6 @@ def unix_ns(iso):
     return int(datetime.fromisoformat(head + "+00:00").timestamp()) * 10**9 + int(digits)
 
 
-def attribution(payload):
-    if not isinstance(payload, dict) or payload.get("fake_key") != PROVIDER_KEY:
-        return ""
-    return {os.environ["NODE_A_IP"]: "a", os.environ["NODE_B_IP"]: "b"}.get(payload.get("fake_source"), "")
-
-
 def chat_request():
     start = boottime_ns()
     code, body = http(FORWARDER + "/v1/chat/completions", key=KEY, timeout=13, include_errors=True,
@@ -162,51 +156,6 @@ def chat_request():
     else:
         row["detail"] = body[:160].decode(errors="replace").strip()
     row["ok"] = bool(row["backend"])
-    return row
-
-
-def stream_request(kind):
-    if kind == "chat-sse":
-        path = "/v1/chat/completions"
-        data = {"model": "lab-small", "messages": [{"role": "user", "content": "fixture"}],
-                "max_tokens": 8, "stream": True}
-    else:
-        path = "/v1/responses"
-        data = {"model": "lab-small", "input": "fixture", "stream": True, "max_output_tokens": 8}
-    row = {"status": 0, "started_ns": boottime_ns(), "ended_ns": 0, "backend": "", "detail": "", "ok": False}
-    conn = HTTPConnection("127.0.0.1", 28317, timeout=15)
-    try:
-        conn.request("POST", path, json.dumps(data),
-                     {"Authorization": f"Bearer {KEY}", "Content-Type": "application/json",
-                      "X-Fake-Delay-Ms": "60"})
-        response = conn.getresponse()
-        row["status"] = response.status
-        if response.status != 200:
-            row["detail"] = response.read(160).decode(errors="replace").strip()
-            return row
-        stopped = done = False
-        for line in iter(response.readline, b""):
-            if not line.startswith(b"data: "):
-                continue
-            payload = line[6:].strip()
-            if payload == b"[DONE]":
-                done = stopped
-                break
-            event = lab.decoded(payload)
-            row["backend"] = row["backend"] or attribution(event)
-            if kind == "chat-sse":
-                stopped = stopped or any(c.get("finish_reason") == "stop" for c in event.get("choices") or [])
-            elif event.get("type") == "response.completed":
-                done = (event.get("response") or {}).get("status") == "completed"
-                break
-        row["ok"] = done
-        if not done:
-            row["detail"] = "stream ended before completion"
-    except (OSError, HTTPException, ValueError) as error:
-        row["detail"] = f"{type(error).__name__}: {error}"[:160]
-    finally:
-        conn.close()
-        row["ended_ns"] = boottime_ns()
     return row
 
 
@@ -233,8 +182,8 @@ class Load:
         self.rows = {kind: [] for kind in KINDS}
         self.status, self.ready, self.provider, self.forwarder, self.psi = [], [], [], [], []
         self.jobs = [pool.submit(self.loop, "chat", chat_request),
-                     pool.submit(self.loop, "chat-sse", lambda: stream_request("chat-sse")),
-                     pool.submit(self.loop, "responses-sse", lambda: stream_request("responses-sse")),
+                     pool.submit(self.loop, "chat-sse", lambda: stream_request("chat-sse", KEY)),
+                     pool.submit(self.loop, "responses-sse", lambda: stream_request("responses-sse", KEY)),
                      pool.submit(self.sample, self.status, 0.075, lambda: self.pair(lab.agent)),
                      pool.submit(self.sample, self.ready, 0.05, lambda: self.pair(probe_ready)),
                      pool.submit(self.sample, self.provider, 0.1, self.provider_sample),
@@ -525,6 +474,10 @@ def analyze(result, load, before, after, history):
             result.setdefault("failure_detail", {})[kind] = details
     result["failed"] = failed
     result["failed_total"] = sum(failed.values())
+    # Stream ends: a stream cut by a fence must fail visibly, never end silently.
+    result["stream_outcomes"] = {kind: stream_outcomes(load.rows[kind]) for kind in STREAM_KINDS}
+    silent = sum(o["silent"] for o in result["stream_outcomes"].values())
+    require(not silent, f"{silent} stream(s) ended silently, without completion or error")
     ok_ends = sorted(r["ended_ns"] for r in load.rows["chat"] if r["ok"] and r["ended_ns"] >= fault_ns - 10**9)
     # Count the tail too: a writer that stops serving for good leaves no later success.
     ok_ends = ok_ends or [fault_ns]
@@ -725,7 +678,7 @@ def run_case(case, index, folder, plan):
     summary = {k: result.get(k) for k in ("leader", "renewal_gap_s", "renewal_gap_unresolved", "authority",
                                           "failed", "max_success_gap_s", "self_fences", "key_deleted", "inject_s",
                                           "quorum_s", "healthy_s", "serve_after_quorum_s", "winner",
-                                          "lease_expired_by_member")}
+                                          "lease_expired_by_member", "stream_outcomes")}
     print(f"{case} run {index} {plan['label']} {json.dumps(summary)}", flush=True)
     for error in result["errors"]:
         print(f"{case} run {index}: {error}", file=sys.stderr, flush=True)
@@ -793,14 +746,24 @@ def fmt(value, digits=3):
     return f"{value:.{digits}f}" if isinstance(value, float) else str(value)
 
 
+def stream_cell(outcomes):
+    if not outcomes:
+        return "—"
+    cells = []
+    for kind, o in outcomes.items():
+        kinds = ", ".join(f"{k} {n}" for k, n in sorted(o["error_kinds"].items()))
+        cells.append(f"{kind} {o['completed']}/{o['error']}/{o['silent']}" + (f" ({kinds})" if kinds else ""))
+    return "<br>".join(cells)
+
+
 def write_report(path, case, results):
     lines = [f"# etcd fault drill {case}", "",
              "| Run | Case | Leader | Targets | Inject (s) | Renewal gap (s) | Unresolved gap / sample hole (s) | "
              "Min margin (ms) | Authority | Key deleted | Self-fences | Failed chat/SSE/Resp | Max success gap (s) | "
              "Quorum (s) | Healthy (s) | Serve after quorum (s) | Winner | Fwd max holding | Max fdatasync (s) | "
-             "PSI full max | Result |",
+             "PSI full max | Stream ends completed/error/silent | Result |",
              "| ---: | --- | --- | --- | ---: | ---: | --- | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: "
-             "| --- | ---: | ---: | ---: | --- |"]
+             "| --- | ---: | ---: | ---: | --- | --- |"]
     for r in results:
         fences = ", ".join(f"{f['site']}:{f['reason']}@{f['after_fault_s']}s" +
                            (f"(+{f['writer_again_s']}s)" if f["writer_again_s"] is not None else "(no return)")
@@ -817,7 +780,7 @@ def write_report(path, case, results):
             f"{' → '.join(r.get('authority', []))} | {fmt(r.get('key_deleted'))} | {fences} | {'/'.join(str(failed.get(k, '—')) for k in KINDS)} | {fmt(r.get('max_success_gap_s'))} | "
             f"{fmt(r.get('quorum_s'))} | {fmt(r.get('healthy_s'))} | {fmt(r.get('serve_after_quorum_s'))} | "
             f"{r.get('winner') or '—'} | {fmt((r.get('forwarder') or {}).get('max_holding'))} | {fmt(worst)} | "
-            f"{fmt(r.get('psi_full_avg10_max'), 1)} | {outcome} |")
+            f"{fmt(r.get('psi_full_avg10_max'), 1)} | {stream_cell(r.get('stream_outcomes'))} | {outcome} |")
     lines += ["", "| Case | Runs | Renewal gap median (s) | Renewal gap max (s) | Failed requests | "
               "Authority changes | Self-fences | Serve after quorum max (s) |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]

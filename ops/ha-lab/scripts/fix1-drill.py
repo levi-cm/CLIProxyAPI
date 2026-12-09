@@ -17,7 +17,8 @@ from urllib.parse import quote
 
 import drill as lab
 from fix1_websocket import UpgradeError, WebSocket
-from traffic import FORWARDER, boottime_ns, http, load_request, timestamp
+from traffic import (FORWARDER, STREAM_KINDS, boottime_ns, http, load_request, stream_outcomes,
+                     stream_request, timestamp)
 
 DRILLS = {"pod-delete": 5, "websocket-idle": 5, "websocket-active": 1,
           "agent-loss": 5, "cpu-stall": 10, "relay-fence": 5}
@@ -32,6 +33,8 @@ CREDENTIAL_LOG = re.compile(r"cooldown|cooling|auth_unavailable|disabled|quota|s
 # already refuses at the deadline, so allow the timer and logging latency.
 FENCE_LOG_SLACK_NS = 20_000_000
 HANDBACK = False
+# Drills that also run chat SSE and Responses SSE probes and check how each stream ended.
+STREAM_PROBES = ("agent-loss",)
 
 
 def source(snapshot, site):
@@ -120,6 +123,20 @@ def monitor_provider(stop, observations):
         except RuntimeError:
             pass
         stop.wait(0.075)
+
+
+def monitor_streams(stop, kind, rows):
+    """Chat SSE or Responses SSE through the forwarder; each row records how the stream ended."""
+    while not stop.is_set():
+        rows.append(stream_request(kind, KEY))
+        stop.wait(0.05)
+
+
+def stream_summary(result, streams):
+    result["stream_outcomes"] = {kind: stream_outcomes(rows) for kind, rows in streams.items()}
+    silent = sum(o["silent"] for o in result["stream_outcomes"].values())
+    if silent:
+        result["errors"].append(f"{silent} stream(s) ended silently, without completion or error")
 
 
 def direct_request():
@@ -493,9 +510,11 @@ def trial(fault, folder):
     result = {"fault": fault, "errors": [], "clean": False}
     before = after = sampler = None
     history, readiness, provider_samples, direct = [], [], [], []
+    streams = {kind: [] for kind in STREAM_KINDS} if fault in STREAM_PROBES else {}
     pod, follower, direct_job = None, None, None
+    stream_jobs = []
     interrupted = False
-    with ExitStack() as resources, ThreadPoolExecutor(max_workers=6) as pool:
+    with ExitStack() as resources, ThreadPoolExecutor(max_workers=6 + len(streams)) as pool:
         try:
             lab.restore_a()
             pod = lab.proxy_pod()
@@ -505,6 +524,7 @@ def trial(fault, folder):
                             if fault == "agent-loss" else None)
             direct_job = (pool.submit(monitor_direct, sampler.stop, direct)
                           if fault == "agent-loss" and HANDBACK else None)
+            stream_jobs = [pool.submit(monitor_streams, sampler.stop, kind, rows) for kind, rows in streams.items()]
             lab.wait_for(lambda: any(row["status"] == 200 and row["backend"] == "a" for row in sampler.traffic),
                          12, "fixture load on A")
             current = lab.authority()
@@ -576,6 +596,10 @@ def trial(fault, folder):
                     cleanup(provider_job.result, "Agent-loss provider sampler")
                 if direct_job:
                     cleanup(direct_job.result, "Direct A prober")
+                for job in stream_jobs:
+                    cleanup(job.result, "Stream prober")
+                if streams:
+                    stream_summary(result, streams)
             if follower:
                 if follower.poll() is None:
                     follower.terminate()
@@ -619,7 +643,7 @@ def trial(fault, folder):
         "result": result, "provider_before": before, "provider_after": after,
         "authority_history": history, "proxy_a": readiness, "provider_samples": provider_samples,
         "agent_status": sampler.status if sampler else [], "traffic": sampler.traffic if sampler else [],
-        "direct_a": direct,
+        "direct_a": direct, "streams": streams,
     }, indent=2) + "\n")
     return result, interrupted
 
@@ -647,7 +671,8 @@ def main():
         for index in range(args.runs or DRILLS[fault]):
             result, interrupted = trial(fault, root / f"{fault}-{index + 1:02d}")
             print(json.dumps({key: result[key] for key in ("fault", "errors", "clean", "gap_s",
-                                                          "socket_end", "sse_completed") if key in result}), flush=True)
+                                                          "socket_end", "sse_completed", "stream_outcomes")
+                              if key in result}), flush=True)
             if "m4" in result:
                 m4 = result["m4"]
                 print(json.dumps({key: m4.get(key) for key in (
