@@ -24,9 +24,13 @@ DRILLS = {"pod-delete": 5, "websocket-idle": 5, "websocket-active": 1,
 KEY = os.environ["LAB_CLIENT_KEY"]
 AGENT = "/usr/local/bin/cliproxy-ha-agent"
 AUTH_DIR = "/var/lib/cliproxy/auth"
-# Proxy log lines that may indicate a credential-state change or a gateway 403.
-CREDENTIAL_LOG = re.compile(r"egress refused|cooldown|cooling|auth_unavailable|unavailable|disabled|"
-                            r"quota|suspend|retry.after|\b403\b|\b502\b", re.IGNORECASE)
+# Proxy log lines that may indicate a credential-state change or a gateway 403/502.
+# Dropped "egress refused" results are counted separately: they are expected.
+CREDENTIAL_LOG = re.compile(r"cooldown|cooling|auth_unavailable|disabled|quota|suspend|retry.after|"
+                            r"\b403\b|\b502\b", re.IGNORECASE)
+# The proxy's own deadline timer logs its fence just after valid_until; Admit
+# already refuses at the deadline, so allow the timer and logging latency.
+FENCE_LOG_SLACK_NS = 20_000_000
 HANDBACK = False
 
 
@@ -150,6 +154,11 @@ def auth_dir(pod):
     return lab.run(lab.KUBECTL + ["exec", pod, "-c", "proxy", "--", "ls", "-la", "--time-style=full-iso", AUTH_DIR])
 
 
+def credential_files(listing):
+    """Regular-file rows of an auth-dir listing; the proxy's logs/ directory is not credential state."""
+    return [row for row in listing.splitlines() if row.startswith("-")]
+
+
 def gateway_series(status, fault_ns):
     """A's gateway counters whenever they changed, relative to the fault."""
     out, previous = [], None
@@ -198,12 +207,13 @@ def handback_check(pod, result):
     lines = logs(pod, "proxy", result)
     m4["proxy_log_lines"] = len(lines)
     m4["proxy_log_credential_matches"] = [line for line in lines if CREDENTIAL_LOG.search(line)][:50]
+    m4["proxy_log_egress_refused"] = sum("egress refused" in line for line in lines)
     if first["status"] != 200:
         result["errors"].append(f"First direct request to A after handback failed (HTTP {first['status']})")
     if state["proxy"] != result["containers_before"]["proxy"]:
         result["errors"].append("Proxy container restarted before the handback")
-    if m4["auth_dir_before"] != m4["auth_dir_after_handback"]:
-        result["errors"].append("Auth directory listing changed during the agent-loss trial")
+    if credential_files(m4["auth_dir_before"]) != credential_files(m4["auth_dir_after_handback"]):
+        result["errors"].append("Credential files changed during the agent-loss trial")
 
 
 def complete_socket(socket):
@@ -427,7 +437,8 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
         if not fence or fence["end_ns"] > result["old_deadline_ns"]:
             line = next((s for s in result.get("proxy_log", []) if
                          "writer authority lost; fencing admitted requests" in s), "")
-            if not line or unix_ns(line.split()[0]) > deadline_unix:
+            slack = FENCE_LOG_SLACK_NS if 'reason="deadline passed"' in line else 0
+            if not line or unix_ns(line.split()[0]) > deadline_unix + slack:
                 errors.append("No A proxy fence observed by the previous valid_until")
         if replacement := result.get("replacement_a_incarnation"):
             inc = result["initial"]["entry"]["incarnation"]
