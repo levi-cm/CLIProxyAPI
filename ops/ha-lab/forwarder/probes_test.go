@@ -193,3 +193,39 @@ func TestConfirmProbeFailuresBeforeCutting(t *testing.T) {
 		}
 	})
 }
+
+func TestTaggedRefusalHoldsOffSameIncarnationReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := labConfig()
+		cfg.Backends = []backendConfig{{"a", "http://fixture.invalid", "http://fixture.invalid/readyz"}}
+		f := newForwarder(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+		b := f.backends[0]
+		observe := func(inc int64) string {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.observeProbeLocked(b, "serving", inc)
+			return b.state
+		}
+		refuse := func() {
+			_, s := f.acquire(t.Context(), &time.Time{}, true)
+			f.refusedAdmission(b, s)
+			s.cancel()
+		}
+		observe(1)
+		refuse()
+		// A node that reports serving but refuses every request must not be
+		// marked up by the immediate probe of the next hold.
+		if got := observe(1); got != "draining" {
+			t.Fatalf("readiness right after a refusal restored %s", got)
+		}
+		time.Sleep(time.Duration(cfg.ProbeIntervalHolding))
+		if got := observe(1); got != "serving" {
+			t.Fatalf("readiness one holding interval later left %s", got)
+		}
+		// A newer grant is trusted at once.
+		refuse()
+		if got := observe(2); got != "serving" {
+			t.Fatalf("newer incarnation after a refusal left %s", got)
+		}
+	})
+}

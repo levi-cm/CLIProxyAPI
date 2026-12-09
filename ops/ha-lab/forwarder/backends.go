@@ -26,6 +26,8 @@ type backend struct {
 	generation  uint64
 	probeCancel context.CancelFunc
 	sessions    map[*session]struct{}
+	// Last tagged refusal while serving; see observeProbeLocked.
+	refusedAt time.Time
 }
 
 type session struct {
@@ -178,6 +180,14 @@ func (f *forwarder) observeProbeLocked(b *backend, state string, inc int64) {
 		if inc > 0 && inc < b.incarnation {
 			return
 		}
+		// A node can report serving while it refuses every request, e.g. after
+		// its egress gateway died. The immediate probe of a new hold would mark
+		// it up again at once and retry in a tight loop, so wait one holding
+		// interval before trusting the same incarnation again.
+		if state == "serving" && b.state == "draining" && inc == b.incarnation &&
+			time.Since(b.refusedAt) < time.Duration(f.cfg.ProbeIntervalHolding) {
+			return
+		}
 		if state == "serving" && !f.acceptServingLocked(b, inc) {
 			return
 		}
@@ -251,6 +261,7 @@ func (f *forwarder) refusedAdmission(b *backend, s *session) {
 		return
 	}
 	b.generation++
+	b.refusedAt = time.Now()
 	f.transitionLocked(b, "draining", b.incarnation, "not_admitted")
 }
 
