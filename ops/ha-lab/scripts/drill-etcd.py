@@ -309,11 +309,26 @@ def deadlines(load, site):
     return values
 
 
-def fence_windows(load, site, start_ns, end_ns):
+def lease_start(load, site, deadline, incarnation, after_ns, offset):
+    """Earliest instant a newly observed deadline proves a lease.
+
+    A renewal sends at valid_until - D. A renewal right after acquisition can
+    replace the first deadline before the status sampler sees it, so the agent's
+    own last lease_confirmed transition after after_ns is the tighter bound: the
+    proxy serves only after the agent publishes that confirmation.
+    """
+    send = deadline - D_NS
+    confirms = [unix_ns(row["at"]) - offset for pair in load.status
+                for row in pair[site]["body"].get("last_transitions") or []
+                if row.get("reason") == "lease_confirmed" and row.get("incarnation") == incarnation]
+    return max((at for at in confirms if after_ns < at < send), default=send)
+
+
+def fence_windows(load, site, start_ns, end_ns, offset):
     """Intervals in which the site held no unexpired observed lease deadline.
 
-    A renewal sends at valid_until - D, so a later deadline proves a lease only
-    from its send time onward. The last window ends with the last status sample.
+    A later deadline proves a lease only from lease_start onward. The last
+    window ends with the last status sample.
     """
     observed = deadlines(load, site)
     windows = []
@@ -321,10 +336,11 @@ def fence_windows(load, site, start_ns, end_ns):
     if not observed:
         return [(start_ns, end_ns)]
     if first is None or not lab.status_writer(first):
-        windows.append((start_ns, observed[0][0] - D_NS))
-    for (deadline, _, _), (following, _, _) in zip(observed, observed[1:]):
-        if following - D_NS > deadline:
-            windows.append((deadline, following - D_NS))
+        windows.append((start_ns, lease_start(load, site, observed[0][0], observed[0][1], start_ns, offset)))
+    for (deadline, _, _), (following, incarnation, _) in zip(observed, observed[1:]):
+        start = lease_start(load, site, following, incarnation, deadline, offset)
+        if start > deadline:
+            windows.append((deadline, start))
     if observed[-1][0] < end_ns:
         windows.append((observed[-1][0], end_ns))
     return windows
@@ -405,7 +421,7 @@ def analyze(result, load, before, after, history):
             require(holders.get(inc, site) == site, f"Site {site} claimed incarnation {inc} held by another site")
     start_ns = load.status[0]["a"]["start_ns"] if load.status else fault_ns
     last_status_ns = load.status[-1]["a"]["end_ns"] if load.status else 0
-    windows = {site: fence_windows(load, site, start_ns, last_status_ns) for site in lab.SITES}
+    windows = {site: fence_windows(load, site, start_ns, last_status_ns, offset) for site in lab.SITES}
     result["fence_windows_s"] = {site: [[round((lo - fault_ns) / 1e9, 3), round((hi - fault_ns) / 1e9, 3)]
                                         for lo, hi in rows] for site, rows in windows.items()}
     for pair in load.ready:
