@@ -33,6 +33,7 @@ type arrival struct {
 type counters struct {
 	ByKey    map[string]uint64       `json:"by_key"`
 	BySource map[string]arrivalCount `json:"by_source_ip"`
+	Keys     map[string]*keyStats    `json:"keys"`
 	InFlight uint64                  `json:"in_flight"`
 	Epoch    uint64                  `json:"epoch"`
 }
@@ -46,14 +47,20 @@ type arrivalCount struct {
 type provider struct {
 	mu   sync.Mutex
 	data counters
+	keys map[string]*keyState
+	log  []requestEntry
 	next uint64
-	now  func() time.Time
-	wait func(context.Context, time.Duration) bool
+	// logged counts appended log entries; it survives resets so readers can page.
+	logged uint64
+	now    func() time.Time
+	wait   func(context.Context, time.Duration) bool
 }
 
 func newProvider() *provider {
 	return &provider{
-		data: counters{ByKey: make(map[string]uint64), BySource: make(map[string]arrivalCount)},
+		data: counters{ByKey: make(map[string]uint64), BySource: make(map[string]arrivalCount),
+			Keys: make(map[string]*keyStats)},
+		keys: make(map[string]*keyState),
 		now:  time.Now, wait: waitToken,
 	}
 }
@@ -65,12 +72,15 @@ func (p *provider) handler() http.Handler {
 	mux.HandleFunc("POST /v1/responses", p.track(p.complete))
 	mux.HandleFunc("GET /_fake/counters", p.snapshot)
 	mux.HandleFunc("POST /_fake/reset", p.reset)
+	mux.HandleFunc("POST /_fake/quota", p.quota)
+	mux.HandleFunc("GET /_fake/requests", p.requests)
 	return mux
 }
 
 type requestInfo struct {
 	id, key, source string
 	at              time.Time
+	note            *requestNote
 }
 
 func apiKey(r *http.Request) string {
@@ -95,6 +105,7 @@ func (p *provider) track(next func(http.ResponseWriter, *http.Request, requestIn
 		p.next++
 		id := strconv.FormatUint(p.next, 10)
 		p.data.ByKey[key]++
+		p.stats(key).Requests++
 		p.data.InFlight++
 		entry := p.data.BySource[source]
 		entry.Requests++
@@ -103,6 +114,8 @@ func (p *provider) track(next func(http.ResponseWriter, *http.Request, requestIn
 		p.data.BySource[source] = entry
 		p.mu.Unlock()
 
+		req := requestInfo{id: id, key: key, source: source, at: now, note: &requestNote{}}
+		recorder := &statusWriter{ResponseWriter: w}
 		defer func() {
 			p.mu.Lock()
 			p.data.InFlight--
@@ -110,8 +123,9 @@ func (p *provider) track(next func(http.ResponseWriter, *http.Request, requestIn
 			entry.InFlight--
 			p.data.BySource[source] = entry
 			p.mu.Unlock()
+			p.finish(req, r.URL.Path, recorder.status)
 		}()
-		next(w, r, requestInfo{id: id, key: key, source: source, at: now})
+		next(recorder, r, req)
 	}
 }
 
@@ -128,18 +142,36 @@ func (p *provider) snapshot(w http.ResponseWriter, r *http.Request) {
 	for source, entry := range p.data.BySource {
 		data.BySource[source] = entry
 	}
+	keys := make(map[string]object, len(p.keys)+len(p.data.Keys))
+	now := p.now()
+	for name, stats := range p.data.Keys {
+		keys[name] = object{"stats": *stats}
+	}
+	for name, state := range p.keys {
+		entry := keys[name]
+		if entry == nil {
+			entry = object{"stats": keyStats{}}
+			keys[name] = entry
+		}
+		entry["stored_responses"] = len(state.order)
+		entry["quota_until_unix_ms"] = unixMS(state.quotaUntil)
+		entry["quota_active"] = now.Before(state.quotaUntil)
+	}
 	p.mu.Unlock()
 
 	key := apiKey(r)
 	w.Header().Set("X-Fake-Key", key)
 	writeJSON(w, http.StatusOK, object{"fake_key": key, "by_key": data.ByKey,
-		"by_source_ip": data.BySource, "in_flight": data.InFlight, "epoch": data.Epoch})
+		"by_source_ip": data.BySource, "keys": keys, "in_flight": data.InFlight,
+		"epoch": data.Epoch, "now_unix_ns": now.UnixNano()})
 }
 
 func (p *provider) reset(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	p.data.Epoch++
 	clear(p.data.ByKey)
+	clear(p.data.Keys)
+	p.log = nil
 	for source, entry := range p.data.BySource {
 		if entry.InFlight == 0 {
 			delete(p.data.BySource, source)
@@ -161,16 +193,30 @@ func (p *provider) models(w http.ResponseWriter, _ *http.Request, req requestInf
 		"data": []object{
 			{"id": "fake-small", "object": "model", "created": 0, "owned_by": "fixture"},
 			{"id": "fake-large", "object": "model", "created": 0, "owned_by": "fixture"},
+			{"id": "fake-codex", "object": "model", "created": 0, "owned_by": "fixture"},
 		},
 	})
 }
 
 type completion struct {
-	Model               string `json:"model"`
-	Stream              bool   `json:"stream"`
-	MaxTokens           *int   `json:"max_tokens"`
-	MaxCompletionTokens *int   `json:"max_completion_tokens"`
-	MaxOutputTokens     *int   `json:"max_output_tokens"`
+	Model               string          `json:"model"`
+	Stream              bool            `json:"stream"`
+	MaxTokens           *int            `json:"max_tokens"`
+	MaxCompletionTokens *int            `json:"max_completion_tokens"`
+	MaxOutputTokens     *int            `json:"max_output_tokens"`
+	PreviousResponseID  string          `json:"previous_response_id"`
+	PromptCacheKey      string          `json:"prompt_cache_key"`
+	Include             []string        `json:"include"`
+	Input               json.RawMessage `json:"input"`
+}
+
+func sessionHeader(r *http.Request) string {
+	for _, name := range []string{"Session_id", "Session-Id", "X-Session-Id"} {
+		if value := r.Header.Get(name); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (c completion) length() int {
@@ -183,12 +229,19 @@ func (c completion) length() int {
 }
 
 func (p *provider) complete(w http.ResponseWriter, r *http.Request, req requestInfo) {
+	req.note.SessionID = sessionHeader(r)
+	if until, limited := p.quotaUntil(req.key, req.at); limited {
+		writeQuota(w, r.URL.Path, req, until, req.at)
+		return
+	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	var spec completion
 	if err := decoder.Decode(&spec); err != nil || decoder.Decode(new(any)) != io.EOF {
 		writeRequestError(w, req, "expected a JSON request object")
 		return
 	}
+	req.note.Model, req.note.Stream = spec.Model, spec.Stream
+	req.note.PreviousResponseID, req.note.PromptCacheKey = spec.PreviousResponseID, spec.PromptCacheKey
 	tokens := spec.length()
 	if spec.Model == "" || tokens < 1 || tokens > 4096 {
 		writeRequestError(w, req, "model is required and token length must be between 1 and 4096")
@@ -206,6 +259,17 @@ func (p *provider) complete(w http.ResponseWriter, r *http.Request, req requestI
 
 	answer := answer{req: req, model: spec.Model, tokens: tokens}
 	responses := r.URL.Path == "/v1/responses"
+	if responses {
+		if !p.continuation(w, req, spec) {
+			return
+		}
+		req.note.ResponseID = answer.responseID()
+		p.storeResponse(req.key, req.note.ResponseID)
+		if wantsEncryptedReasoning(spec.Include) {
+			answer.reasoning = reasoningToken(req.key, req.note.ResponseID, req.at)
+			req.note.ReasoningIssued = true
+		}
+	}
 	if spec.Stream {
 		stream, err := startStream(w)
 		if err != nil {
@@ -225,7 +289,7 @@ func (p *provider) complete(w http.ResponseWriter, r *http.Request, req requestI
 		}
 	}
 	if responses {
-		writeJSON(w, http.StatusOK, answer.response("completed", []object{answer.item("completed", []object{textPart(answer.text())})}))
+		writeJSON(w, http.StatusOK, answer.response("completed", answer.output("completed", []object{textPart(answer.text())})))
 	} else {
 		body := answer.chat("chat.completion", object{"role": "assistant", "content": answer.text()}, "message", "stop")
 		body["usage"] = answer.chatUsage()

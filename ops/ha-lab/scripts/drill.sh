@@ -9,12 +9,12 @@ check_topology
 exec 9>"$TMPDIR/cliproxy-lab-drill.lock"
 flock -n 9 || die "Another WP4 drill is running."
 export PYTHONDONTWRITEBYTECODE=1
-if [[ ${1:-} == fix1 ]]; then
-    shift
-    exec python3 "$SCRIPTS/fix1-drill.py" "$@"
-fi
-if [[ ${1:-} == etcd ]]; then
-    shift
-    exec python3 "$SCRIPTS/drill-etcd.py" "$@"
-fi
+case ${1:-} in
+    fix1) shift; exec python3 "$SCRIPTS/fix1-drill.py" "$@" ;;
+    etcd) shift; exec python3 "$SCRIPTS/drill-etcd.py" "$@" ;;
+    continuity) shift; exec python3 "$SCRIPTS/drill-continuity.py" "$@" ;;
+    restart) shift; exec python3 "$SCRIPTS/drill-restart.py" "$@" ;;
+    # The drill lock (fd 9) stays held for the whole soak because exec keeps it open.
+    soak) shift; exec python3 "$SCRIPTS/soak.py" "$@" ;;
+esac
 exec python3 "$SCRIPTS/drill.py" "$@"
