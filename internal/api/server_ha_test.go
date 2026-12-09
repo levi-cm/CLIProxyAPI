@@ -103,7 +103,7 @@ func assertAdmitted(t *testing.T, recorder *httptest.ResponseRecorder) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
-	if _, present := recorder.Header()[ha.NotAdmittedHeader]; present {
+	if present := len(recorder.Header().Values(ha.NotAdmittedHeader)) > 0; present {
 		t.Fatalf("admitted response carries %s", ha.NotAdmittedHeader)
 	}
 }
@@ -575,4 +575,80 @@ func TestHAFrozenHijackReturnsNoBufferedReader(t *testing.T) {
 	defer raw.Close()
 	defer peer.Close()
 	engine.ServeHTTP(&haHijackRecorder{httptest.NewRecorder(), raw}, httptest.NewRequest(http.MethodGet, "/v1/ws", nil))
+}
+
+// TestHARefusedRequestAnswersNotAdmitted covers Gate H's answer when the
+// egress gateway refused a request's upstream attempts.
+func TestHARefusedRequestAnswersNotAdmitted(t *testing.T) {
+	refused := func(ctx context.Context) { ha.SkipFailedResult(ctx, 0, ha.EgressRefusedReason, nil) }
+	reached := func(ctx context.Context) { ha.SkipFailedResult(ctx, http.StatusForbidden, "forbidden", nil) }
+	for _, tc := range []struct {
+		name     string
+		attempts []func(context.Context)
+		fence    bool
+		started  bool // the handler sent its headers before the attempts
+		status   int
+		want     int
+		marker   bool
+	}{
+		{name: "every attempt refused", attempts: []func(context.Context){refused, refused}, status: http.StatusBadGateway, want: http.StatusServiceUnavailable, marker: true},
+		{name: "a provider answered", attempts: []func(context.Context){reached, refused}, status: http.StatusBadGateway, want: http.StatusBadGateway},
+		{name: "fenced", attempts: []func(context.Context){refused}, fence: true, status: http.StatusBadGateway, want: http.StatusBadGateway},
+		{name: "no upstream attempt", status: http.StatusBadRequest, want: http.StatusBadRequest},
+		{name: "success", attempts: []func(context.Context){refused}, status: http.StatusOK, want: http.StatusOK},
+		{name: "stream already started", attempts: []func(context.Context){refused}, started: true, status: http.StatusBadGateway, want: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, clock := newHAClient(ha.ModeEnforce)
+			client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+			installHADefault(t, client)
+			gin.SetMode(gin.TestMode)
+			engine := gin.New()
+			engine.Use(haGateMiddleware(client))
+			engine.POST("/v1/chat/completions", func(c *gin.Context) {
+				if tc.started {
+					c.Status(http.StatusOK)
+					c.Writer.Flush()
+				}
+				// Handlers run upstream attempts on a fresh context that carries the admission.
+				execCtx := ha.WithAdmissionFrom(context.Background(), c.Request.Context())
+				for _, attempt := range tc.attempts {
+					attempt(execCtx)
+				}
+				if tc.fence {
+					client.ApplyAuthority(ha.Authority{Seq: 2, Role: ha.RoleStandby, Incarnation: 1, Admission: "closed"})
+				}
+				c.JSON(tc.status, gin.H{"error": "upstream"})
+			})
+			recorder := serveHA(engine, http.MethodPost, "/v1/chat/completions")
+			if recorder.Code != tc.want {
+				t.Fatalf("status = %d, want %d", recorder.Code, tc.want)
+			}
+			marked := len(recorder.Header().Values(ha.NotAdmittedHeader)) > 0
+			if marked != tc.marker || (tc.marker && recorder.Header().Get("Retry-After") != "1") {
+				t.Fatalf("headers = %v, want marker %v", recorder.Header(), tc.marker)
+			}
+		})
+	}
+}
+
+// TestHAAdmissionRefusalNeverRunsHandler: Gate H answers before the handler,
+// so a refused request never reaches credential accounting.
+func TestHAAdmissionRefusalNeverRunsHandler(t *testing.T) {
+	client, clock := newHAClient(ha.ModeEnforce)
+	installHADefault(t, client)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(haGateMiddleware(client))
+	calls := 0
+	engine.POST("/v1/chat/completions", func(c *gin.Context) { calls++ })
+	assertNotAdmitted(t, serveHA(engine, http.MethodPost, "/v1/chat/completions"), "not_writer")
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	if errCommand := client.ApplyCommand("close_admission"); errCommand != nil {
+		t.Fatal(errCommand)
+	}
+	assertNotAdmitted(t, serveHA(engine, http.MethodPost, "/v1/chat/completions"), "admission_closed")
+	if calls != 0 {
+		t.Fatalf("handler ran %d times for refused requests", calls)
+	}
 }

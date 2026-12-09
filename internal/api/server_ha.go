@@ -150,14 +150,28 @@ func haRefuse(c *gin.Context, reason string) {
 // registers hijacked connections with the admission.
 type haResponseWriter struct {
 	gin.ResponseWriter
-	admission *ha.Admission
+	admission   *ha.Admission
+	notAdmitted bool
 }
 
 func (w *haResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *haResponseWriter) stripMarker() { w.ResponseWriter.Header().Del(ha.NotAdmittedHeader) }
+func (w *haResponseWriter) stripMarker() {
+	if !w.notAdmitted {
+		w.ResponseWriter.Header().Del(ha.NotAdmittedHeader)
+	}
+}
 
+// WriteHeader turns an error answer into the not-admitted 503 when the egress
+// gateway refused every upstream attempt: no provider saw the request, so the
+// client may replay it at the other site.
 func (w *haResponseWriter) WriteHeader(code int) {
+	if code >= http.StatusBadRequest && !w.Written() && w.admission.NotAdmitted() {
+		w.notAdmitted = true
+		w.ResponseWriter.Header().Set("Retry-After", "1")
+		w.ResponseWriter.Header().Set(ha.NotAdmittedHeader, "1")
+		code = http.StatusServiceUnavailable
+	}
 	w.stripMarker()
 	w.ResponseWriter.WriteHeader(code)
 }
