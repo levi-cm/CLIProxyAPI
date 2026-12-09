@@ -47,6 +47,22 @@ class AuthorityTimeoutTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("Final state unreadable", problems[0])
 
+    def test_authority_poller_survives_timeout(self):
+        ev = object.__new__(labwatch.Evidence)
+        ev.stop, ev.authority, ev.errors = labwatch.threading.Event(), [], []
+
+        def read():
+            if ev.errors:
+                ev.stop.set()
+                return {"revision": 42, "entry": None}
+            stall()
+
+        with mock.patch.object(labwatch.lab, "authority", side_effect=read):
+            ev.poll_authority(0)
+        self.assertEqual(len(ev.errors), 1)
+        self.assertIn("timed out", ev.errors[0])
+        self.assertEqual(len(ev.authority), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

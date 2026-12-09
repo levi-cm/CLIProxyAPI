@@ -137,7 +137,7 @@ class Evidence:
                 row = lab.authority()
                 row["at_ns"] = start
                 self.authority.append(row)
-            except (RuntimeError, ValueError, KeyError, OSError) as error:
+            except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
                 self.errors.append(f"authority poll at {start}: {error}")
             self.stop.wait(interval)
 
