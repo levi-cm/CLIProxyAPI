@@ -9,11 +9,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha/hatest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -170,6 +172,13 @@ type haCredentialFixture struct {
 
 func newHACredentialFixture(t *testing.T, exec ProviderExecutor) *haCredentialFixture {
 	t.Helper()
+	return newHACredentialFixtureMeta(t, exec, map[string]any{"access_token": "fixture-token", "refresh_token": "fixture-refresh"})
+}
+
+// newHACredentialFixtureMeta is newHACredentialFixture with the credential's
+// metadata.
+func newHACredentialFixtureMeta(t *testing.T, exec ProviderExecutor, metadata map[string]any) *haCredentialFixture {
+	t.Helper()
 	store := &haCountingStore{}
 	manager := NewManager(store, nil, nil)
 	manager.RegisterExecutor(exec)
@@ -180,7 +189,7 @@ func newHACredentialFixture(t *testing.T, exec ProviderExecutor) *haCredentialFi
 		ID:       haTestAuthID,
 		Provider: haTestProvider,
 		Status:   StatusActive,
-		Metadata: map[string]any{"access_token": "fixture-token", "refresh_token": "fixture-refresh"},
+		Metadata: metadata,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -434,6 +443,27 @@ func TestHAGateRRefusedUnauthorizedLeavesCredentialUntouched(t *testing.T) {
 	f.requireUntouched(t)
 }
 
+// Round 2, item 4: Gate R applies only when a refresh would run. A 401 on a
+// credential without a refresh credential, such as an API key, is the
+// provider's verdict and counts, even inside the refresh margin.
+func TestHAGateRSkipsUnauthorizedWithoutRefreshCredential(t *testing.T) {
+	client, _ := installHAClient(t, time.Second)
+	if !client.Writer() || client.MayRefresh() {
+		t.Fatal("fixture must be a writer inside the refresh margin")
+	}
+	exec := &haRefusalExecutor{execute: failWith(func(context.Context) error {
+		return &Error{HTTPStatus: http.StatusUnauthorized, Code: "unauthorized", Message: "401 unauthorized"}
+	})}
+	f := newHACredentialFixtureMeta(t, exec, map[string]any{"api_key": "fixture-key"})
+	if err := f.execute(haAdmit(t, client).Context()); err == nil {
+		t.Fatal("401 succeeded")
+	}
+	if calls := exec.refreshes.Load(); calls != 0 {
+		t.Fatalf("refresh ran %d times without a refresh credential", calls)
+	}
+	f.requireCounted(t)
+}
+
 // Finding 4, request path: the refresh a 401 prompts is refused by the egress
 // gateway. No issuer saw it, so neither the refresh failure nor the 401 may
 // count. The provider's 401 itself still marks its token rejected in memory.
@@ -549,6 +579,126 @@ func TestHAReachedAttemptIsNeverNotAdmitted(t *testing.T) {
 				t.Fatal("request that reached a provider reported as not admitted")
 			}
 		})
+	}
+}
+
+// Round 2, item 3: a stream whose first payload arrived reached its provider.
+// After a refused first attempt, the request must not be reported as not
+// admitted while the stream runs or after it fails mid-way, or the handler
+// would answer the replayable 503 for a request the provider billed.
+func TestHAStartedStreamIsNeverNotAdmitted(t *testing.T) {
+	refusing := hatest.StartProxy(t, hatest.GatewayRefusal)
+	client, _ := installHAClientAt(t, time.Minute, refusing)
+	tr := haTransport(refusing)
+	exec := &haRefusalExecutor{stream: func(ctx context.Context) (*cliproxyexecutor.StreamResult, error) {
+		return nil, haSend(ctx, tr, haPlainTarget)
+	}}
+	f := newHACredentialFixture(t, exec)
+	admission := haAdmit(t, client)
+	stream := func() (*cliproxyexecutor.StreamResult, error) {
+		return f.manager.ExecuteStream(admission.Context(), []string{haTestProvider}, cliproxyexecutor.Request{Model: haTestModel}, cliproxyexecutor.Options{})
+	}
+	if _, err := stream(); err == nil {
+		t.Fatal("refused stream started")
+	}
+	if !admission.NotAdmitted() {
+		t.Fatal("refused stream not reported as not admitted")
+	}
+
+	cut := make(chan struct{})
+	exec.stream = func(context.Context) (*cliproxyexecutor.StreamResult, error) {
+		chunks := make(chan cliproxyexecutor.StreamChunk)
+		go func() {
+			defer close(chunks)
+			chunks <- cliproxyexecutor.StreamChunk{Payload: []byte("data: {}\n\n")}
+			<-cut
+			chunks <- cliproxyexecutor.StreamChunk{Err: customStatusError{code: http.StatusBadGateway, msg: "upstream reset"}}
+		}()
+		return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
+	}
+	result, err := stream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunk := <-result.Chunks; chunk.Err != nil || len(chunk.Payload) == 0 {
+		t.Fatalf("first chunk = %+v", chunk)
+	}
+	if admission.NotAdmitted() {
+		t.Fatal("running stream reported as not admitted")
+	}
+	close(cut)
+	for range result.Chunks {
+	}
+	if admission.NotAdmitted() {
+		t.Fatal("stream cut mid-way reported as not admitted")
+	}
+}
+
+// haCreditsExecutor is an Antigravity executor: the haRefusalExecutor under
+// the provider name the credits fallback serves.
+type haCreditsExecutor struct{ *haRefusalExecutor }
+
+func (haCreditsExecutor) Identifier() string { return "antigravity" }
+
+// haResultHook records the results accounting saw, and whether each came from
+// a credits attempt.
+type haResultHook struct {
+	NoopHook
+	mu      sync.Mutex
+	results []Result
+	credits []bool
+}
+
+func (h *haResultHook) OnResult(ctx context.Context, result Result) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.results = append(h.results, result)
+	h.credits = append(h.credits, AntigravityCreditsRequested(ctx))
+}
+
+// Round 2, item 5: each Antigravity credits attempt has its own egress
+// record, so the gateway's refusal of it is recognised and never recorded.
+func TestHAAntigravityCreditsRefusalIsNotRecorded(t *testing.T) {
+	const authID, model = "ha-credits-auth", "claude-ha-credits-model"
+	refusing := hatest.StartProxy(t, hatest.GatewayRefusal)
+	client, _ := installHAClientAt(t, time.Minute, refusing)
+	tr := haTransport(refusing)
+	var creditsAttempts atomic.Int32
+	exec := haCreditsExecutor{&haRefusalExecutor{execute: func(ctx context.Context, _ *Auth) (cliproxyexecutor.Response, error) {
+		if !AntigravityCreditsRequested(ctx) {
+			return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "MODEL_CAPACITY_EXHAUSTED"}
+		}
+		creditsAttempts.Add(1)
+		return cliproxyexecutor.Response{}, haSend(ctx, tr, haHTTPSTarget)
+	}}}
+	hook := &haResultHook{}
+	manager := NewManager(nil, nil, hook)
+	manager.SetConfig(&internalconfig.Config{QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true}})
+	manager.SetRetryConfig(0, 0, 1)
+	manager.RegisterExecutor(exec)
+	if _, err := manager.Register(context.Background(), &Auth{ID: authID, Provider: "antigravity", Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authID, "antigravity", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { reg.UnregisterClient(authID) })
+	manager.RefreshSchedulerEntry(authID)
+
+	if _, err := manager.Execute(haAdmit(t, client).Context(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err == nil {
+		t.Fatal("refused credits attempt succeeded")
+	}
+	if creditsAttempts.Load() == 0 {
+		t.Fatal("credits fallback did not run")
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	for i, credits := range hook.credits {
+		if credits {
+			t.Fatalf("refused credits attempt recorded: %+v", hook.results[i])
+		}
+	}
+	if len(hook.results) == 0 {
+		t.Fatal("the capacity failure before the fallback was not recorded")
 	}
 }
 

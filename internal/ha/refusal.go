@@ -94,6 +94,16 @@ func (s *requestState) markRefreshRefused() {
 	s.c.mu.Unlock()
 }
 
+// NoteReached records that the request in ctx reached a provider. A stream
+// whose first payload arrived is not replayable, however it ends.
+func NoteReached(ctx context.Context) {
+	if s := stateFrom(ctx); s != nil {
+		s.c.mu.Lock()
+		s.reached = true
+		s.c.mu.Unlock()
+	}
+}
+
 // RefreshRefused applies Gate R to a refresh prompted by a failed request.
 // On refusal it marks the request, so that failure is not counted against
 // the credential even if authority returns meanwhile.
