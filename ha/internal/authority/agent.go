@@ -21,8 +21,9 @@ const (
 	checkInterval = 25 * time.Millisecond
 	streamPeriod  = 250 * time.Millisecond
 	hangRecovery  = 30 * time.Second
-	// observeGap is the longest pause between successful authority reads
-	// before a standby restarts its takeover wait.
+	// observeGap is the longest normal pause between successful authority
+	// reads. After a longer one, a standby leaves the incumbent at least
+	// observeGap to heartbeat before it takes over.
 	observeGap = 2 * pollInterval
 )
 
@@ -642,9 +643,11 @@ func (a *Agent) observeLocked(sample authorityRead) {
 		o.auth, o.beat, o.since = auth, beat, sample.at
 		o.released = auth != 0 && released(sample.beat) == auth
 	case sample.at-o.read > int64(observeGap):
-		// This node could not read etcd for a while, for example during a
-		// quorum loss. Give the incumbent a full wait to heartbeat again.
-		o.since = sample.at
+		// This node could not read etcd for a while, for example during an
+		// election or a quorum loss. Keep the wait from the last heartbeat it
+		// saw, so an election overlaps the wait, but give a live incumbent at
+		// least observeGap to heartbeat again. This can only delay a takeover.
+		o.since = max(o.since, sample.at-int64(a.cfg.TakeoverWait)+int64(observeGap))
 	}
 	o.read, o.revision = sample.at, sample.revision
 }

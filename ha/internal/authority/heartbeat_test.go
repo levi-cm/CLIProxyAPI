@@ -536,6 +536,56 @@ func TestHeartbeatAuthority(t *testing.T) {
 		}
 	})
 
+	t.Run("ReadGapKeepsTakeoverDeadline", func(t *testing.T) {
+		// B cannot read etcd for a while, as during the election after the
+		// holder's site died. B keeps the wait from the last heartbeat it saw,
+		// so the election overlaps the wait, but it leaves a live incumbent at
+		// least observeGap after its reads resume. A stays silent throughout.
+		wait := testConfig(t, "b", endpoint).TakeoverWait
+		for _, tc := range []struct {
+			name     string
+			gap      time.Duration
+			takeover time.Duration // after B's last read before the gap
+		}{
+			{"Election", 2 * time.Second, wait},
+			{"LongOutage", wait, wait + observeGap},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				proxy := newFaultProxy(t, endpoint)
+				cfgB := testConfig(t, "b", proxy.endpoint())
+				cfgB.CallTimeout = 200 * time.Millisecond
+				a, b := pair(t, testConfig(t, "a", endpoint), cfgB)
+				_, inc := a.role()
+				b.poll(t)
+				proxy.cut()
+				// Failed reads change nothing. One is enough, and a short real
+				// outage keeps the client's reconnect backoff short.
+				b.clock.advance(tc.gap)
+				if sample := b.read(t); sample.err == nil {
+					t.Fatal("read succeeded without etcd")
+				}
+				proxy.restore()
+				eventually(t, "B to read etcd again", func() bool {
+					sample := b.read(t)
+					if sample.err != nil {
+						return false
+					}
+					b.agent.reconcile(t.Context(), sample)
+					return true
+				})
+				b.pollFor(t, tc.takeover-tc.gap-time.Nanosecond)
+				if _, current := b.role(); current != 0 {
+					t.Fatalf("standby acquired before %v: %d", tc.takeover, current)
+				}
+				b.clock.advance(time.Nanosecond)
+				b.poll(t)
+				if _, current := b.role(); current <= inc {
+					t.Fatalf("standby did not take over at %v: %d", tc.takeover, current)
+				}
+			})
+		}
+	})
+
 	t.Run("ClockDrift", func(t *testing.T) {
 		// A's clock runs slow and B's runs fast, by MaxClockDrift each. B reads
 		// A's last heartbeat at the instant A sent it, the worst case.
