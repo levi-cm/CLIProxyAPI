@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -878,6 +879,11 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 
 // MarkResult records an execution result and notifies hooks.
 func (m *Manager) MarkResult(ctx context.Context, result Result) {
+	// Fork (two-site HA): an HA refusal or fenced work is never a credential failure.
+	if !result.Success && result.Error != nil && ha.Default() != nil && ha.SkipFailedResult(ctx, statusCodeFromResult(result.Error), result.Error.Message, internallogging.GetResponseHeaders(ctx)) {
+		finishPolicyAttempt(result.Options)
+		return
+	}
 	if !result.Success && result.Provider == "codex" && result.Error != nil && codexcapacity.IsCapacity([]byte(result.Error.Message)) {
 		result.Error = cloneError(result.Error)
 		result.Error.Code = ErrorCodeCapacity

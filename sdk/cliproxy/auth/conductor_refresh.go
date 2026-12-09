@@ -1138,6 +1138,9 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.runtimeConfigSnapshot()); ruleMatched {
 		return auth, false
 	}
+	if ha.RefreshRefused(ctx) {
+		return auth, false // Gate R: the token and the credential stay for the writer to refresh.
+	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)
 	if failedToken != "" {
 		m.markRejectedAccessToken(auth.ID, failedToken)
