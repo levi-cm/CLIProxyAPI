@@ -24,6 +24,7 @@ import (
 
 	"go.etcd.io/etcd/server/v3/embed"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/clock"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/gateway"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
@@ -66,7 +67,7 @@ func testConfig(t *testing.T, node string, endpoints ...string) config.Config {
 		Node: node, Prefix: "/wp1-test/" + t.Name() + "/", Etcd: config.Etcd{Endpoints: endpoints},
 		ConfigHash: "fixture", CallTimeout: 2 * time.Second, Heartbeat: 250 * time.Millisecond,
 		Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second, SelfFence: 4 * time.Second, Mode: "enforce",
-		Proxy: config.Proxy{HangThreshold: 5 * time.Second},
+		MaxClockRatePPM: config.DefaultClockRatePPM, Proxy: config.Proxy{HangThreshold: 5 * time.Second},
 	}
 }
 
@@ -359,6 +360,7 @@ func TestAuthority(t *testing.T) {
 		waitDisconnected(t, f.agent.proxy)
 		_, inc, _ := f.agent.Snapshot()
 		f.agent.sampleProxy(t.Context())
+		f.agent.releases.Wait()
 		f.assertReleased(t, inc)
 		if f.fences.Load() != 1 {
 			t.Fatal("proxy death did not fence")
@@ -530,6 +532,7 @@ func TestAuthority(t *testing.T) {
 
 		f.clock.advance(time.Nanosecond)
 		f.agent.sampleProxy(t.Context())
+		f.agent.releases.Wait()
 		f.assertReleased(t, inc)
 		if got := f.agent.Status(); !slices.Contains(got.EligibilityReasons, "proxy_hang_cooldown") {
 			t.Fatalf("disconnected holder missed cooldown: %+v", got)
@@ -561,6 +564,7 @@ func TestAuthority(t *testing.T) {
 		}
 		f.clock.advance(1500 * time.Millisecond)
 		f.agent.sampleProxy(t.Context())
+		f.agent.releases.Wait()
 		f.assertReleased(t, inc)
 		f.unhealthy.Store(false)
 		f.clock.advance(time.Second)
@@ -647,6 +651,7 @@ func newNodeAgent(t *testing.T, cfg config.Config, pid int) *proxyAgent {
 	}
 	_ = f.conn.SetReadDeadline(time.Time{})
 	f.agent = NewAgent(cfg, store, f.clock, server, func() { f.fences.Add(1) })
+	f.agent.discipline = func() (clock.Discipline, error) { return clock.Discipline{Tick: 10000}, nil }
 	t.Cleanup(f.agent.stopTakeoverTimer)
 	return f
 }
@@ -672,7 +677,11 @@ func (f *proxyAgent) read(t *testing.T) authorityRead {
 
 func (f *proxyAgent) poll(t *testing.T) {
 	t.Helper()
-	f.agent.reconcile(t.Context(), f.read(t))
+	sample := f.read(t)
+	if sample.err != nil {
+		t.Fatalf("authority read: %v", sample.err)
+	}
+	f.agent.reconcile(t.Context(), sample)
 }
 
 // releasedIncarnation returns the incarnation the heartbeat key releases, or 0.
@@ -682,7 +691,7 @@ func (f *proxyAgent) releasedIncarnation(t *testing.T) int64 {
 	if sample.err != nil {
 		t.Fatal(sample.err)
 	}
-	return released(sample.beat)
+	return sample.releasedIncarnation()
 }
 
 // assertReleased checks that incarnation still names the authority key and

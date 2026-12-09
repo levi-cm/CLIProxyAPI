@@ -53,6 +53,10 @@ func run(ctx context.Context, args []string) error {
 	if retire {
 		return status.Retire(ctx, cfg)
 	}
+	for _, field := range cfg.Deprecated() {
+		slog.Warn("agent_config_deprecated", "field", field, "detail", "the heartbeat authority uses no lease; the field has no effect")
+	}
+	logClockDiscipline(cfg)
 	store, err := authority.NewStore(cfg)
 	if err != nil {
 		return err
@@ -123,4 +127,17 @@ func shutdownAgent(ctx context.Context, budget time.Duration, withdraw, closeHTT
 	errFence := withdraw(shutdown)
 	stopServices()
 	return errors.Join(errFence, closeHTTP(shutdown))
+}
+
+// logClockDiscipline records the clock rate bound at start-up. The agent
+// checks it again before every campaign and heartbeat.
+func logClockDiscipline(cfg config.Config) {
+	d, err := clock.ReadDiscipline()
+	if err != nil {
+		slog.Warn("clock_discipline", "node", cfg.Node, "error", err)
+		return
+	}
+	slog.Info("clock_discipline", "node", cfg.Node, "bound_ppm", d.RateBound()*1e6+config.OscillatorPPM,
+		"limit_ppm", cfg.MaxClockRatePPM, "tick", d.Tick, "freq_ppm", float64(d.Freq)/65536,
+		"offset", d.Offset, "status", d.Status, "constant", d.Constant, "pending_us", d.Pending)
 }

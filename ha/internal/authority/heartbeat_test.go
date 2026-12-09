@@ -171,6 +171,17 @@ func (f *proxyAgent) pollFor(t *testing.T, d time.Duration) {
 	}
 }
 
+// readWithin samples authority under a short context. Use it only for reads
+// that are expected to fail.
+func (f *proxyAgent) readWithin(t *testing.T, d time.Duration) authorityRead {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	defer cancel()
+	sample := f.agent.store.readAuthority(ctx)
+	sample.at = f.agent.clock.Now()
+	return sample
+}
+
 func (f *proxyAgent) role() (string, int64) {
 	role, inc, _ := f.agent.Snapshot()
 	return role, inc
@@ -221,17 +232,25 @@ func TestHeartbeatStore(t *testing.T) {
 		sample := readStore(t, a)
 		beat, err := decode[Beat](sample.beat)
 		if err != nil || sample.owner.ModRevision != inc || sample.owner.Lease != 0 || sample.beat.Lease != 0 ||
-			beat.Mod <= inc || beat.Value != (Beat{Node: "a", Incarnation: inc}) {
+			beat.Mod <= inc || beat.Value != (Beat{Node: "a", Incarnation: inc, SelfFence: int64(4 * time.Second), ClockRatePPM: 1000}) {
 			t.Fatalf("unexpected authority keys: %+v %+v %v", sample.owner, sample.beat, err)
 		}
-		if err := a.release(t.Context(), 0); err != nil || released(readStore(t, a).beat) != 0 {
-			t.Fatalf("release of a foreign incarnation applied: %v", err)
+		if applied, err := a.release(t.Context(), 0); applied || err != nil || readStore(t, a).released != nil {
+			t.Fatalf("release of a foreign incarnation applied: %v %v", applied, err)
 		}
-		if err := a.release(t.Context(), inc); err != nil || released(readStore(t, a).beat) != inc {
-			t.Fatalf("release did not apply: %v", err)
+		if applied, err := a.release(t.Context(), inc); !applied || err != nil || readStore(t, a).releasedIncarnation() != inc {
+			t.Fatalf("release did not apply: %v %v", applied, err)
 		}
-		if current := readStore(t, a).owner; current == nil || current.ModRevision != inc {
-			t.Fatal("release changed the authority key")
+		if current := readStore(t, a); current.owner == nil || current.owner.ModRevision != inc || beatMod(current) != beat.Mod {
+			t.Fatal("release changed the authority or heartbeat key")
+		}
+		// A heartbeat that commits after the release, such as an ambiguous one,
+		// leaves the release in place.
+		if ok, err := a.heartbeat(t.Context(), inc); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if got := readStore(t, a).releasedIncarnation(); got != inc {
+			t.Fatalf("a late heartbeat hid the release: %d", got)
 		}
 	})
 	t.Run("TakeoverComparesHeartbeat", func(t *testing.T) {
@@ -263,8 +282,8 @@ func TestHeartbeatStore(t *testing.T) {
 		if ok, errBeat := a.heartbeat(t.Context(), inc); ok || errBeat != nil {
 			t.Fatalf("old incarnation heartbeat applied: %v %v", ok, errBeat)
 		}
-		if errRelease := a.release(t.Context(), inc); errRelease != nil || readStore(t, b).beat != nil {
-			t.Fatalf("old incarnation release applied: %v", errRelease)
+		if applied, errRelease := a.release(t.Context(), inc); applied || errRelease != nil || readStore(t, b).released != nil {
+			t.Fatalf("old incarnation release applied: %v %v", applied, errRelease)
 		}
 		if view, errView := b.Transfer(t.Context()); errView != nil || view.Incarnation != newInc || view.Acquired.Mod != newInc {
 			t.Fatalf("acquisition marker: %+v %v", view, errView)
@@ -402,6 +421,7 @@ func TestHeartbeatAuthority(t *testing.T) {
 		if a.fences.Load() != 1 {
 			t.Fatal("proxy death did not fence before the release")
 		}
+		a.agent.releases.Wait()
 		a.assertReleased(t, inc)
 		before := b.clock.Now()
 		b.poll(t)
@@ -413,7 +433,6 @@ func TestHeartbeatAuthority(t *testing.T) {
 	t.Run("AmbiguousHeartbeatNeverExtendsDeadline", func(t *testing.T) {
 		proxy := newFaultProxy(t, endpoint)
 		cfgA, cfgB := configs(t, proxy.endpoint())
-		cfgA.CallTimeout = 300 * time.Millisecond
 		cfgB.Etcd.Endpoints = []string{endpoint}
 		a, b := pair(t, cfgA, cfgB)
 		_, inc := a.role()
@@ -425,7 +444,9 @@ func TestHeartbeatAuthority(t *testing.T) {
 
 		a.clock.advance(a.agent.cfg.Heartbeat)
 		proxy.hold()
-		ok := a.agent.beat(t.Context())
+		short, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		ok := a.agent.beat(short)
+		cancel()
 		proxy.resume()
 		if ok {
 			t.Fatal("a heartbeat without a reply was reported as confirmed")
@@ -485,7 +506,6 @@ func TestHeartbeatAuthority(t *testing.T) {
 	t.Run("QuorumLossFencesWithoutTakeover", func(t *testing.T) {
 		proxy := newFaultProxy(t, endpoint)
 		cfgA, cfgB := configs(t, proxy.endpoint())
-		cfgA.CallTimeout, cfgB.CallTimeout = 200*time.Millisecond, 200*time.Millisecond
 		a, b := pair(t, cfgA, cfgB)
 		direct := testStore(t, testConfig(t, "a", endpoint))
 		_, inc := a.role()
@@ -494,11 +514,13 @@ func TestHeartbeatAuthority(t *testing.T) {
 
 		proxy.cut()
 		a.clock.advance(a.agent.cfg.Heartbeat)
-		if a.agent.beat(t.Context()) {
+		short, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if a.agent.beat(short) {
 			t.Fatal("heartbeat succeeded without etcd")
 		}
 		b.clock.advance(pollInterval)
-		b.poll(t)
+		b.agent.reconcile(t.Context(), b.readWithin(t, 200*time.Millisecond))
 		if reasons := b.agent.Status().EligibilityReasons; !slices.Contains(reasons, "etcd_unavailable") {
 			t.Fatalf("standby did not report the outage: %v", reasons)
 		}
@@ -509,7 +531,7 @@ func TestHeartbeatAuthority(t *testing.T) {
 		}
 		// The outage outlasts the takeover wait on B's clock.
 		b.clock.advance(b.agent.cfg.TakeoverWait + time.Second)
-		b.poll(t)
+		b.agent.reconcile(t.Context(), b.readWithin(t, 200*time.Millisecond))
 
 		proxy.restore()
 		eventually(t, "B to read etcd again", func() bool {
@@ -553,7 +575,6 @@ func TestHeartbeatAuthority(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				proxy := newFaultProxy(t, endpoint)
 				cfgB := testConfig(t, "b", proxy.endpoint())
-				cfgB.CallTimeout = 200 * time.Millisecond
 				a, b := pair(t, testConfig(t, "a", endpoint), cfgB)
 				_, inc := a.role()
 				b.poll(t)
@@ -561,7 +582,7 @@ func TestHeartbeatAuthority(t *testing.T) {
 				// Failed reads change nothing. One is enough, and a short real
 				// outage keeps the client's reconnect backoff short.
 				b.clock.advance(tc.gap)
-				if sample := b.read(t); sample.err == nil {
+				if sample := b.readWithin(t, 200*time.Millisecond); sample.err == nil {
 					t.Fatal("read succeeded without etcd")
 				}
 				proxy.restore()
@@ -587,27 +608,38 @@ func TestHeartbeatAuthority(t *testing.T) {
 	})
 
 	t.Run("ClockDrift", func(t *testing.T) {
-		// A's clock runs slow and B's runs fast, by MaxClockDrift each. B reads
-		// A's last heartbeat at the instant A sent it, the worst case.
+		// A's clock runs slow and B's runs fast. B reads A's last heartbeat at
+		// the instant A sent it, the worst case. B waits at least
+		// MinTakeoverWait for A's self_fence at the larger of both rate
+		// bounds, whatever its own takeover_wait says.
+		minimum := config.MinTakeoverWait(4*time.Second, 1e-3)
 		for _, tc := range []struct {
-			name    string
-			wait    time.Duration
-			overlap bool
+			name       string
+			drift      int64 // each clock's rate error, in ppm
+			writerPPM  int64
+			standbyPPM int64
+			wait       time.Duration // B's takeover_wait
+			overlap    bool
 		}{
-			{"MinimumWait", config.MinTakeoverWait(4 * time.Second), false},
-			{"DefaultWait", 5 * time.Second, false},
-			{"WaitWithoutDriftMargin", 4*time.Second + config.FenceSlack, true},
-			{"WaitEqualsSelfFence", 4 * time.Second, true},
+			{"MinimumWait", 1000, 1000, 1000, minimum, false},
+			{"DefaultWait", 1000, 1000, 1000, 5 * time.Second, false},
+			// A takeover_wait below the minimum cannot shorten the wait.
+			{"ShortWaitRaisedToMinimum", 1000, 1000, 1000, 4 * time.Second, false},
+			// The bound is tight: clocks outside it overlap.
+			{"RateAboveBound", 5000, 1000, 1000, minimum, true},
+			// The writer's larger bound, carried in its heartbeat, covers it.
+			{"WriterRateRaisesWait", 5000, 5000, 1000, minimum, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var real atomic.Int64
 				real.Store(int64(time.Second))
 				cfgA, cfgB := configs(t, endpoint)
+				cfgA.MaxClockRatePPM, cfgB.MaxClockRatePPM = tc.writerPPM, tc.standbyPPM
 				cfgB.TakeoverWait = tc.wait
 				a := newNodeAgent(t, cfgA, os.Getpid())
 				b := newNodeAgent(t, cfgB, os.Getpid())
-				a.agent.clock = &driftClock{real: &real, num: 1000, den: 1001}
-				b.agent.clock = &driftClock{real: &real, num: 1001, den: 1000}
+				a.agent.clock = &driftClock{real: &real, num: 1e6 - tc.drift, den: 1e6}
+				b.agent.clock = &driftClock{real: &real, num: 1e6 + tc.drift, den: 1e6}
 				a.arm(t)
 				b.agent.sampleProxy(t.Context())
 				_, _, until := a.agent.Snapshot()

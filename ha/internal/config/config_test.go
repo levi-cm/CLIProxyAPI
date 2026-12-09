@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,8 +41,16 @@ config_hash: fixture
 		cfg.Prefix != "/cliproxy-ha/v1/" || len(cfg.Gateway.StandbyAllow) != 0 {
 		t.Fatalf("unexpected configuration: %+v %v", cfg, err)
 	}
-	if cfg.Heartbeat != 250*time.Millisecond || cfg.Retry != 100*time.Millisecond || cfg.TakeoverWait != 5*time.Second {
+	if cfg.Heartbeat != 250*time.Millisecond || cfg.Retry != 100*time.Millisecond || cfg.TakeoverWait != 5*time.Second ||
+		cfg.MaxClockRatePPM != DefaultClockRatePPM {
 		t.Fatalf("unexpected heartbeat defaults: %+v", cfg)
+	}
+	if got := cfg.Deprecated(); len(got) != 2 || got[0] != "lease_ttl_seconds" || got[1] != "renew_interval" {
+		t.Fatalf("deprecated fields = %v", got)
+	}
+	write(strings.Replace(strings.Replace(base, "lease_ttl_seconds: 5\n", "", 1), "renew_interval: 500ms\n", "", 1))
+	if cfg, errLoad := Load([]string{"--config", path}); errLoad != nil || len(cfg.Deprecated()) != 0 {
+		t.Fatalf("defaults set deprecated fields: %v %v", cfg.Deprecated(), errLoad)
 	}
 	// The deprecated lease fields still load, so existing manifests keep working.
 	for _, ttl := range []string{"4", "1", "0"} {
@@ -57,24 +66,39 @@ config_hash: fixture
 		}
 	}
 	write(base)
-	if got := MinTakeoverWait(4 * time.Second); got < 4509*time.Millisecond || got > 4510*time.Millisecond {
+	if got := MinTakeoverWait(4*time.Second, 1e-3); got < 4509*time.Millisecond || got > 4510*time.Millisecond {
 		t.Fatalf("minimum takeover wait for D=4s = %v, want about 4.509s", got)
+	}
+	// (1+r)/(1-r), not (1+r)^2: at r = 5 % the two differ by about 0.5 %.
+	if got := MinTakeoverWait(4*time.Second, 0.05); got != time.Duration(math.Ceil(4.5e9*1.05/0.95)) {
+		t.Fatalf("minimum takeover wait at r=5%% = %v", got)
 	}
 	for _, tc := range []struct {
 		args []string
-		ok   bool
+		err  string
 	}{
-		{[]string{"--takeover-wait=4509ms"}, false},
-		{[]string{"--takeover-wait=4510ms"}, true},
-		{[]string{"--self-fence=4600ms"}, false},
-		{[]string{"--self-fence=4600ms", "--takeover-wait=5111ms"}, true},
-		{[]string{"--heartbeat-interval=0s"}, false},
-		{[]string{"--heartbeat-retry=0s"}, false},
-		{[]string{"--heartbeat-interval=3600ms"}, false},
+		{[]string{"--takeover-wait=4509ms"}, "takeover_wait must be at least"},
+		{[]string{"--takeover-wait=4510ms"}, ""},
+		{[]string{"--self-fence=4600ms"}, "takeover_wait must be at least"},
+		{[]string{"--self-fence=4600ms", "--takeover-wait=5111ms"}, ""},
+		{[]string{"--max-clock-rate-ppm=10000"}, ""},
+		{[]string{"--max-clock-rate-ppm=100000"}, "takeover_wait must be at least"},
+		{[]string{"--max-clock-rate-ppm=100000", "--takeover-wait=5501ms"}, ""},
+		{[]string{"--max-clock-rate-ppm=100"}, "max_clock_rate_ppm must be above 100"},
+		{[]string{"--max-clock-rate-ppm=100001"}, "max_clock_rate_ppm must be above 100"},
+		{[]string{"--heartbeat-interval=0s"}, "heartbeat_interval must be positive"},
+		{[]string{"--heartbeat-interval=-1s"}, "heartbeat_interval must be positive"},
+		{[]string{"--heartbeat-retry=0s"}, "heartbeat_retry must be positive"},
+		{[]string{"--call-timeout=0s"}, "call_timeout must be positive"},
+		{[]string{"--self-fence=0s"}, "self_fence must be positive"},
+		{[]string{"--self-fence=-4s"}, "self_fence must be positive"},
+		{[]string{"--heartbeat-interval=3600ms"}, "heartbeat_interval plus call_timeout"},
+		{[]string{"--heartbeat-retry=3600ms"}, "heartbeat_retry plus call_timeout"},
+		{[]string{"--renew-interval=-1s"}, "deprecated renew_interval must not be negative"},
 	} {
 		_, errLoad := Load(append([]string{"--config", path}, tc.args...))
-		if (errLoad == nil) != tc.ok {
-			t.Errorf("%v: ok=%v, got %v", tc.args, tc.ok, errLoad)
+		if tc.err == "" && errLoad != nil || tc.err != "" && (errLoad == nil || !strings.Contains(errLoad.Error(), tc.err)) {
+			t.Errorf("%v: want error %q, got %v", tc.args, tc.err, errLoad)
 		}
 	}
 	write(base + "heartbeat_interval: 200ms\nheartbeat_retry: 50ms\ntakeover_wait: 6s\n")

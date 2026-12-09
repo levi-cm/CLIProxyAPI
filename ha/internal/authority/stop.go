@@ -53,6 +53,10 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 		a.withdrawal = withdrawal{
 			incarnation: a.incarnation, pending: a.pending, pid: a.publishedPID, deadline: a.publishedUntil,
 		}
+		if a.incarnation == 0 && a.owed.incarnation != 0 {
+			// A proxy failure cleared the epoch and its release is still owed.
+			a.withdrawal.incarnation, a.withdrawal.pid, a.withdrawal.deadline = a.owed.incarnation, a.owed.pid, a.owed.deadline
+		}
 		a.pending = nil
 		a.stopTakeoverTimerLocked()
 		a.attempt, a.frozen = "", false

@@ -3,6 +3,7 @@ package authority
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -38,9 +39,10 @@ type Agent struct {
 	fence    func()
 	wake     chan struct{}
 	beatWake chan struct{}
-	// beatMu orders heartbeat writes before a release, so a finished
-	// heartbeat can never overwrite the release.
-	beatMu sync.Mutex
+	// discipline reads the kernel clock discipline; tests replace it.
+	discipline func() (clock.Discipline, error)
+	// releases tracks owed releases still being written.
+	releases sync.WaitGroup
 
 	mu          sync.Mutex
 	stopped     bool
@@ -59,6 +61,10 @@ type Agent struct {
 	frozen      bool
 	observed    observation
 	takeover    *time.Timer
+	clockReason string
+	// owed is a release still due for an incarnation that a proxy failure
+	// cleared. It is written once the proxy's last deadline has passed.
+	owed withdrawal
 
 	probedPeer        uint64
 	live              bool
@@ -82,11 +88,13 @@ type Agent struct {
 }
 
 // observation is the standby's view of the current authority. since is the
-// first local boottime at which this node read the pair (auth, beat).
+// first local boottime at which this node read the pair (auth, beat), and
+// wait is how long that pair must stay unchanged before a takeover.
 type observation struct {
 	auth, beat int64
 	released   bool
 	since      int64
+	wait       time.Duration
 	read       int64
 	revision   int64
 }
@@ -99,20 +107,20 @@ type Transition struct {
 }
 
 type Status struct {
-	Role               string       `json:"role"`
-	Incarnation        int64        `json:"incarnation"`
-	Holder             string       `json:"holder"`
-	ValidUntil         int64        `json:"valid_until_boottime_ns"`
-	ValidUntilMarginMS float64      `json:"valid_until_margin_ms"`
-	EligibilityReasons []string     `json:"eligibility_reasons"`
-	LastTransitions    []Transition `json:"last_transitions"`
-	RenewalLatenciesMS []float64    `json:"renewal_latencies_ms"`
+	Role                 string       `json:"role"`
+	Incarnation          int64        `json:"incarnation"`
+	Holder               string       `json:"holder"`
+	ValidUntil           int64        `json:"valid_until_boottime_ns"`
+	ValidUntilMarginMS   float64      `json:"valid_until_margin_ms"`
+	EligibilityReasons   []string     `json:"eligibility_reasons"`
+	LastTransitions      []Transition `json:"last_transitions"`
+	HeartbeatLatenciesMS []float64    `json:"heartbeat_latencies_ms"`
 }
 
 func NewAgent(cfg config.Config, store *Store, c clock.Clock, proxy *ipc.Server, fence func()) *Agent {
 	transport := &http.Transport{DisableKeepAlives: true}
 	return &Agent{
-		cfg: cfg, store: store, clock: c, proxy: proxy, fence: fence,
+		cfg: cfg, store: store, clock: c, proxy: proxy, fence: fence, discipline: clock.ReadDiscipline,
 		http: &http.Client{Transport: transport, Timeout: 400 * time.Millisecond,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		wake: make(chan struct{}, 1), beatWake: make(chan struct{}, 1), role: "standby",
@@ -168,6 +176,7 @@ func (a *Agent) Run(ctx context.Context) {
 			a.publish()
 		case <-ctx.Done():
 			workers.Wait()
+			a.releases.Wait()
 			return
 		}
 	}
@@ -316,7 +325,36 @@ func (a *Agent) eligibilityLocked(now int64) []string {
 	if a.cooldown && (a.healthySince == 0 || now-a.healthySince < int64(hangRecovery)) {
 		reasons = append(reasons, "proxy_hang_cooldown")
 	}
+	if reason := a.clockRateLocked(); reason != "" {
+		reasons = append(reasons, reason)
+	}
 	return reasons
+}
+
+// clockRateLocked reads the kernel clock discipline and returns why the local
+// clock rate could exceed max_clock_rate_ppm, or "". The proof needs that bound
+// on both nodes, so this node neither campaigns nor extends its deadline while
+// it fails. Only changes are logged.
+func (a *Agent) clockRateLocked() string {
+	d, err := a.discipline()
+	reason, bound := "", 0.0
+	if err != nil {
+		reason = "clock_rate_unavailable"
+	} else if bound = d.RateBound()*1e6 + config.OscillatorPPM; bound > float64(a.cfg.MaxClockRatePPM) {
+		reason = "clock_rate_unbounded"
+	}
+	if reason != a.clockReason {
+		fields := []any{"node", a.cfg.Node, "reason", reason, "bound_ppm", bound, "limit_ppm", a.cfg.MaxClockRatePPM,
+			"tick", d.Tick, "freq_ppm", float64(d.Freq) / 65536, "offset", d.Offset, "status", d.Status,
+			"constant", d.Constant, "pending_us", d.Pending}
+		if reason == "" {
+			slog.Info("clock_rate_restored", fields...)
+		} else {
+			slog.Warn("clock_rate_exceeded", append(fields, "error", err)...)
+		}
+		a.clockReason = reason
+	}
+	return reason
 }
 
 func (a *Agent) Status() Status {
@@ -335,43 +373,64 @@ func (a *Agent) Status() Status {
 	return Status{
 		Role: role, Incarnation: inc, Holder: a.holder, ValidUntil: deadline,
 		ValidUntilMarginMS: margin, EligibilityReasons: reasons,
-		LastTransitions:    append([]Transition{}, a.transitions...),
-		RenewalLatenciesMS: append([]float64{}, a.latencies...),
+		LastTransitions:      append([]Transition{}, a.transitions...),
+		HeartbeatLatenciesMS: append([]float64{}, a.latencies...),
 	}
 }
 
-// heartbeatLoop starts a heartbeat every Heartbeat interval, and Retry after
-// a failure. A heartbeat never waits for the previous interval to end.
+// heartbeatLoop runs one heartbeat at a time, through runHeartbeats. A beatWake
+// starts the next heartbeat at once.
 func (a *Agent) heartbeatLoop(ctx context.Context) {
-	for ctx.Err() == nil {
-		started := time.Now()
-		next := a.cfg.Retry
-		if a.beat(ctx) {
-			next = a.cfg.Heartbeat - time.Since(started)
-		}
-		timer := time.NewTimer(next)
+	runHeartbeats(ctx, a.cfg, a.beat, func(ctx context.Context, d time.Duration) bool {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
+			return false
 		case <-timer.C:
 		case <-a.beatWake:
-			timer.Stop()
+		}
+		return true
+	}, time.Now)
+}
+
+// runHeartbeats starts the next heartbeat Heartbeat after the previous one
+// started if that one was decided, at once if it took longer, or Retry after
+// it ended if it failed or its outcome is unknown. A heartbeat never overlaps
+// the previous one, so Heartbeat + CallTimeout bounds the gap between sends.
+func runHeartbeats(ctx context.Context, cfg config.Config, beat func(context.Context) bool,
+	wait func(context.Context, time.Duration) bool, now func() time.Time) {
+	for ctx.Err() == nil {
+		started := now()
+		next := cfg.Retry
+		if beat(ctx) {
+			next = cfg.Heartbeat - now().Sub(started)
+		}
+		if !wait(ctx, next) {
+			return
 		}
 	}
 }
 
 // beat writes one heartbeat for the current incarnation. Only a confirmed
 // write extends the deadline, from the boottime taken before the request.
-// It reports false when the write failed or its outcome is unknown.
+// It reports false when the write failed, its outcome is unknown, or the
+// clock rate check refused it.
 func (a *Agent) beat(ctx context.Context) bool {
-	a.beatMu.Lock()
-	defer a.beatMu.Unlock()
 	a.mu.Lock()
 	inc, generation, stopped := a.incarnation, a.generation, a.stopped
+	clockReason := ""
+	if !stopped && inc != 0 {
+		clockReason = a.clockRateLocked()
+	}
 	a.mu.Unlock()
 	if stopped || inc == 0 {
 		return true
+	}
+	if clockReason != "" {
+		// Without the rate bound the standby's wait proves nothing, so send
+		// no heartbeat. The deadline lapses and the standby takes over after W.
+		return false
 	}
 	sent := a.clock.Now()
 	ok, err := false, errBoottime
@@ -426,12 +485,44 @@ func (a *Agent) canPublishHeartbeatLocked(inc int64, generation uint64, sent int
 		!a.paused && a.fencing == 0 && a.liveLocked() && sent > a.lastSend && now >= sent && now-sent < int64(a.cfg.SelfFence)
 }
 
-// releaseFenced tells the standby that incarnation is fenced. Waiting for
-// beatMu keeps an earlier heartbeat from committing after the release.
+// releaseFenced tells the standby that incarnation is fenced. Call it only
+// after the fence is confirmed. It retries at the Retry cadence until the
+// release applies, authority has moved on, or ctx ends. The release has its
+// own key, so a heartbeat that commits late cannot overwrite it.
 func (a *Agent) releaseFenced(ctx context.Context, incarnation int64) error {
-	a.beatMu.Lock()
-	defer a.beatMu.Unlock()
-	return a.store.release(ctx, incarnation)
+	failed := false
+	for {
+		applied, err := a.store.release(ctx, incarnation)
+		if err == nil {
+			slog.Info("authority_released", "node", a.cfg.Node, "incarnation", incarnation, "applied", applied)
+			return nil
+		}
+		if !failed {
+			failed = true
+			slog.Error("authority_release_failed", "node", a.cfg.Node, "incarnation", incarnation, "error", err)
+		}
+		timer := time.NewTimer(a.cfg.Retry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("release incarnation %d: %w", incarnation, errors.Join(err, ctx.Err()))
+		case <-timer.C:
+		}
+	}
+}
+
+// releaseOwed writes the release that a proxy failure left owed, once the
+// proxy's last published deadline has passed or its process is gone.
+func (a *Agent) releaseOwed(ctx context.Context, owed withdrawal) {
+	if a.waitForProxy(ctx, owed) != nil || a.releaseFenced(ctx, owed.incarnation) != nil {
+		return // Shutdown takes over the owed release.
+	}
+	a.mu.Lock()
+	if a.owed.incarnation == owed.incarnation {
+		a.owed = withdrawal{}
+	}
+	a.mu.Unlock()
+	signal(a.wake)
 }
 
 func (a *Agent) clearEpochLocked(reason string) {
@@ -514,12 +605,15 @@ func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live,
 	threshold := int64(a.cfg.Proxy.HangThreshold)
 	hung := !responsive && a.failedSince > 0 && now-a.failedSince >= threshold
 	ipcHung := a.disconnectedSince > 0 && now-a.disconnectedSince >= threshold
-	var release int64
+	var owed withdrawal
 	if a.incarnation != 0 && (gone || hung || ipcHung) {
-		// A hung proxy fences itself at the last deadline it received.
-		if gone || now > 0 && now >= a.publishedUntil {
-			release = a.incarnation
+		// A hung proxy fences itself at the last deadline it received, so the
+		// release waits for that deadline. A gone proxy has no gates left.
+		owed = withdrawal{incarnation: a.incarnation, pid: a.publishedPID, deadline: a.publishedUntil}
+		if gone {
+			owed.deadline = 0
 		}
+		a.owed = owed
 		reason := "proxy_gone"
 		if !gone {
 			a.cooldown = true
@@ -533,8 +627,8 @@ func (a *Agent) applyProbe(ctx context.Context, peer ipc.Peer, responsive, live,
 	}
 	a.publishLocked()
 	a.mu.Unlock()
-	if release != 0 {
-		_ = a.releaseFenced(context.WithoutCancel(ctx), release)
+	if owed.incarnation != 0 {
+		a.releases.Go(func() { a.releaseOwed(ctx, owed) })
 		signal(a.wake)
 		return
 	}
@@ -589,6 +683,14 @@ func (a *Agent) reconcile(ctx context.Context, sample authorityRead) {
 		a.setRemoteReason("")
 		return
 	}
+	if owner != nil && owner.Lease != 0 {
+		// An older build holds authority with an etcd lease. Its keepalives
+		// extend its grant out of this node's sight and its checks ignore a
+		// rewrite, so no wait proves it fenced; only the key's deletion does.
+		a.stopTakeoverTimer()
+		a.setRemoteReason("lease_holder")
+		return
+	}
 	state, err := a.store.campaign(ctx)
 	if err != nil {
 		a.setRemoteReason("campaign_state_unavailable")
@@ -601,14 +703,14 @@ func (a *Agent) reconcile(ctx context.Context, sample authorityRead) {
 	}
 	a.mu.Lock()
 	now := a.clock.Now()
-	from, beat, ready := a.takeoverLocked(owner, now)
+	from, beat, ready := a.takeoverLocked(owner, state, now)
 	if !ready || a.stopped || a.incarnation != 0 || a.pending != nil || len(a.eligibilityLocked(now)) != 0 {
 		a.mu.Unlock()
 		return
 	}
 	candidate := a.store.propose(state, from, beat)
 	a.pending = &candidate
-	waited, wasReleased := time.Duration(now-a.observed.since), a.observed.released
+	waited, wasReleased, wait := time.Duration(now-a.observed.since), a.observed.released, a.observed.wait
 	a.mu.Unlock()
 
 	rev, err := a.store.acquire(ctx, state, candidate)
@@ -616,9 +718,10 @@ func (a *Agent) reconcile(ctx context.Context, sample authorityRead) {
 		a.resolveAcquire(ctx, &candidate)
 		return
 	}
-	if rev != 0 && from != 0 {
+	if rev != 0 && (from != 0 || beat != 0) {
 		slog.Info("authority_takeover", "node", a.cfg.Node, "incarnation", rev, "from_incarnation", from,
-			"released", wasReleased, "waited_ms", waited.Milliseconds())
+			"from_heartbeat", beat, "released", wasReleased, "handover", state.attempt.Value.State == "committed",
+			"observed_ms", waited.Milliseconds(), "wait_ms", wait.Milliseconds())
 	}
 	a.finishAcquire(&candidate, rev)
 }
@@ -641,36 +744,59 @@ func (a *Agent) observeLocked(sample authorityRead) {
 	switch {
 	case o.since == 0 || auth != o.auth || beat != o.beat:
 		o.auth, o.beat, o.since = auth, beat, sample.at
-		o.released = auth != 0 && released(sample.beat) == auth
+		o.wait = a.takeoverWait(sample.beat)
 	case sample.at-o.read > int64(observeGap):
 		// This node could not read etcd for a while, for example during an
 		// election or a quorum loss. Keep the wait from the last heartbeat it
 		// saw, so an election overlaps the wait, but give a live incumbent at
 		// least observeGap to heartbeat again. This can only delay a takeover.
-		o.since = max(o.since, sample.at-int64(a.cfg.TakeoverWait)+int64(observeGap))
+		// read is when the previous reply arrived, so the gap also counts the
+		// time this read spent in flight.
+		o.since = max(o.since, sample.at-int64(o.wait)+int64(observeGap))
 	}
+	// A release does not change the pair, so check it on every read.
+	o.released = sample.releasedIncarnation() != 0
 	o.read, o.revision = sample.at, sample.revision
 }
 
+// takeoverWait is how long the heartbeat kv must stay unchanged before this
+// node may take over. The writer's D and clock rate bound come from its
+// heartbeat, so a writer with a longer D than this node's own still gets
+// MinTakeoverWait for its D. Missing or unreadable values fall back to this
+// node's own, and the result is never below this node's TakeoverWait.
+func (a *Agent) takeoverWait(kv *mvccpb.KeyValue) time.Duration {
+	fence, ppm := a.cfg.SelfFence, a.cfg.MaxClockRatePPM
+	if beat, err := decode[Beat](kv); err == nil {
+		if beat.Value.SelfFence > 0 {
+			fence = time.Duration(min(beat.Value.SelfFence, int64(time.Hour)))
+		}
+		ppm = min(max(ppm, beat.Value.ClockRatePPM), config.MaxClockRatePPM)
+	}
+	return max(a.cfg.TakeoverWait, config.MinTakeoverWait(fence, float64(ppm)/1e6))
+}
+
 // takeoverLocked reports whether this node may acquire now, and which
-// authority and heartbeat revisions the acquisition must compare. An absent
-// key is free at once. A present one is free after its holder released it, or
-// after TakeoverWait without a newer heartbeat.
-func (a *Agent) takeoverLocked(owner *mvccpb.KeyValue, now int64) (int64, int64, bool) {
-	if owner == nil {
-		a.stopTakeoverTimerLocked()
-		return 0, 0, true
+// authority and heartbeat revisions the acquisition must compare. An
+// incarnation is free once its release is visible, or after its wait without a
+// newer heartbeat. An absent key is free at once when no heartbeat is left,
+// its incarnation was released, or a committed handover names this node.
+// Otherwise someone deleted a live writer's key, and the same wait applies.
+// Lease-backed keys never reach here (see reconcile).
+func (a *Agent) takeoverLocked(owner *mvccpb.KeyValue, state campaignState, now int64) (int64, int64, bool) {
+	a.stopTakeoverTimerLocked()
+	var auth int64
+	if owner != nil {
+		auth = owner.ModRevision
 	}
 	o := a.observed
-	if o.since <= 0 || o.auth != owner.ModRevision || now <= 0 {
+	if owner != nil && owner.Lease != 0 || o.since <= 0 || o.auth != auth || now <= 0 {
 		return 0, 0, false
 	}
-	wait := int64(a.cfg.TakeoverWait) - (now - o.since)
-	if o.released || wait <= 0 {
-		a.stopTakeoverTimerLocked()
+	directed := owner == nil && state.attempt.Value.State == "committed" && state.attempt.Value.To == a.cfg.Node
+	wait := int64(o.wait) - (now - o.since)
+	if o.released || directed || owner == nil && o.beat == 0 || wait <= 0 {
 		return o.auth, o.beat, true
 	}
-	a.stopTakeoverTimerLocked()
 	a.takeover = time.AfterFunc(time.Duration(wait), func() { signal(a.wake) })
 	return 0, 0, false
 }

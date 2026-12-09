@@ -226,7 +226,8 @@ func launch(t *testing.T, node, endpoint string, frozenBusy bool) *fixture {
 	cfg := config.Config{
 		Node: node, Prefix: "/wp1-test/" + t.Name() + "/", Etcd: config.Etcd{Endpoints: []string{endpoint}},
 		Heartbeat: 250 * time.Millisecond, Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second,
-		CallTimeout: 2 * time.Second, SelfFence: 4 * time.Second, Mode: "enforce", ConfigHash: "fixture", Socket: filepath.Join(dir, "agent.sock"),
+		CallTimeout: 2 * time.Second, SelfFence: 4 * time.Second, MaxClockRatePPM: config.DefaultClockRatePPM,
+		Mode: "enforce", ConfigHash: "fixture", Socket: filepath.Join(dir, "agent.sock"),
 		Proxy: config.Proxy{LivezURL: httpProxy.URL + "/livez", StartupzURL: httpProxy.URL + "/startupz", HangThreshold: 5 * time.Second},
 	}
 	tokenFile := filepath.Join(dir, "token")

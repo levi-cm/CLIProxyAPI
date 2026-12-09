@@ -50,13 +50,20 @@ type Gateway struct {
 	StandbyAllow []string `yaml:"standby_allow"`
 }
 
-// Heartbeat timing bounds. A writer is fenced by FenceSlack after its local
-// deadline. A standby waits TakeoverWait after it first sees the latest
+// Heartbeat timing bounds. A writer's gates close within FenceSlack after its
+// local deadline. A standby waits TakeoverWait after it first sees the latest
 // heartbeat, which must cover SelfFence plus FenceSlack, stretched by the
-// clock rate error on both sides.
+// clock rate error on both sides (see MinTakeoverWait).
 const (
-	FenceSlack    = 500 * time.Millisecond
-	MaxClockDrift = 1e-3
+	FenceSlack = 500 * time.Millisecond
+	// DefaultClockRatePPM is the default max_clock_rate_ppm.
+	DefaultClockRatePPM = 1000
+	// OscillatorPPM is the rate error assumed for the clock source itself.
+	// The kernel does not report it, so the agent adds it to the discipline
+	// rate it reads before comparing with max_clock_rate_ppm.
+	OscillatorPPM = 100
+	// MaxClockRatePPM caps max_clock_rate_ppm, and any rate a heartbeat carries.
+	MaxClockRatePPM = 100_000
 )
 
 type Config struct {
@@ -73,18 +80,39 @@ type Config struct {
 	TakeoverWait time.Duration `yaml:"takeover_wait"`
 	CallTimeout  time.Duration `yaml:"call_timeout"`
 	SelfFence    time.Duration `yaml:"self_fence"`
-	Proxy        Proxy         `yaml:"proxy"`
-	Socket       string        `yaml:"socket"`
-	Status       Status        `yaml:"status"`
-	Gateway      Gateway       `yaml:"gateway"`
-	ConfigHash   string        `yaml:"config_hash"`
-	Mode         string        `yaml:"-"`
+	// MaxClockRatePPM bounds the local boottime rate error, in parts per
+	// million. The agent refuses to campaign or extend its deadline while the
+	// kernel's clock discipline could exceed it.
+	MaxClockRatePPM int64   `yaml:"max_clock_rate_ppm"`
+	Proxy           Proxy   `yaml:"proxy"`
+	Socket          string  `yaml:"socket"`
+	Status          Status  `yaml:"status"`
+	Gateway         Gateway `yaml:"gateway"`
+	ConfigHash      string  `yaml:"config_hash"`
+	Mode            string  `yaml:"-"`
 }
 
-// MinTakeoverWait is the smallest safe standby wait for a SelfFence.
-func MinTakeoverWait(selfFence time.Duration) time.Duration {
-	stretch := (1 + MaxClockDrift) * (1 + MaxClockDrift)
-	return time.Duration(math.Ceil(float64(selfFence+FenceSlack) * stretch))
+// ClockRate returns max_clock_rate_ppm as a fraction.
+func (c Config) ClockRate() float64 { return float64(c.MaxClockRatePPM) / 1e6 }
+
+// Deprecated lists the deprecated fields that are set.
+func (c Config) Deprecated() []string {
+	var fields []string
+	if c.LeaseTTL != 0 {
+		fields = append(fields, "lease_ttl_seconds")
+	}
+	if c.Renew != 0 {
+		fields = append(fields, "renew_interval")
+	}
+	return fields
+}
+
+// MinTakeoverWait is the smallest safe standby wait for a writer's SelfFence
+// when both clocks keep their rate error within rate. The writer's deadline
+// plus FenceSlack can last up to (D+r)/(1-rate) real time, and the standby's
+// wait W lasts at least W/(1+rate), so W >= (D+r)(1+rate)/(1-rate).
+func MinTakeoverWait(selfFence time.Duration, rate float64) time.Duration {
+	return time.Duration(math.Ceil(float64(selfFence+FenceSlack) * (1 + rate) / (1 - rate)))
 }
 
 func defaults() Config {
@@ -93,9 +121,9 @@ func defaults() Config {
 		mode = "enforce"
 	}
 	return Config{
-		Prefix: "/cliproxy-ha/v1/", LeaseTTL: 5, Renew: 500 * time.Millisecond,
+		Prefix:    "/cliproxy-ha/v1/",
 		Heartbeat: 250 * time.Millisecond, Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second,
-		CallTimeout: 400 * time.Millisecond, SelfFence: 4 * time.Second,
+		CallTimeout: 400 * time.Millisecond, SelfFence: 4 * time.Second, MaxClockRatePPM: DefaultClockRatePPM,
 		Proxy:  Proxy{HangThreshold: 5 * time.Second},
 		Status: Status{Listen: "127.0.0.1:8318"}, Gateway: Gateway{Listen: "127.0.0.1:18080"},
 		Socket: os.Getenv("CLIPROXY_HA_SOCKET"), Mode: mode,
@@ -131,6 +159,7 @@ func Load(args []string) (Config, error) {
 	fs.DurationVar(&cfg.TakeoverWait, "takeover-wait", cfg.TakeoverWait, "standby wait after the latest heartbeat")
 	fs.DurationVar(&cfg.CallTimeout, "call-timeout", cfg.CallTimeout, "etcd call timeout")
 	fs.DurationVar(&cfg.SelfFence, "self-fence", cfg.SelfFence, "local writer deadline from heartbeat send")
+	fs.Int64Var(&cfg.MaxClockRatePPM, "max-clock-rate-ppm", cfg.MaxClockRatePPM, "largest accepted boottime rate error in ppm")
 	fs.StringVar(&cfg.Proxy.LivezURL, "proxy.livez-url", "", "proxy liveness probe URL")
 	fs.StringVar(&cfg.Proxy.StartupzURL, "proxy.startupz-url", "", "proxy startup probe URL")
 	fs.DurationVar(&cfg.Proxy.HangThreshold, "proxy.hang-threshold", cfg.Proxy.HangThreshold, "revoke after continuous liveness failure")
@@ -189,13 +218,25 @@ func (c Config) validate() error {
 		return errors.New("prefix must be a non-root absolute key prefix with a trailing slash")
 	case c.LeaseTTL < 0:
 		return errors.New("deprecated lease_ttl_seconds must not be negative")
+	case c.Renew < 0:
+		return errors.New("deprecated renew_interval must not be negative")
 	case c.SelfFence <= 0 || c.SelfFence > time.Hour:
 		return errors.New("self_fence must be positive and at most one hour")
-	case c.Heartbeat <= 0 || c.Retry <= 0 || c.CallTimeout <= 0 || c.Heartbeat+c.CallTimeout >= c.SelfFence:
-		return errors.New("heartbeat interval plus call timeout must be shorter than self_fence")
-	case c.TakeoverWait < MinTakeoverWait(c.SelfFence):
-		return fmt.Errorf("takeover_wait must be at least (self_fence + %v) * (1 + %g)^2 = %v",
-			FenceSlack, MaxClockDrift, MinTakeoverWait(c.SelfFence))
+	case c.Heartbeat <= 0:
+		return errors.New("heartbeat_interval must be positive")
+	case c.Retry <= 0:
+		return errors.New("heartbeat_retry must be positive")
+	case c.CallTimeout <= 0:
+		return errors.New("call_timeout must be positive")
+	case c.Heartbeat+c.CallTimeout >= c.SelfFence:
+		return errors.New("heartbeat_interval plus call_timeout must be shorter than self_fence")
+	case c.Retry+c.CallTimeout >= c.SelfFence:
+		return errors.New("heartbeat_retry plus call_timeout must be shorter than self_fence")
+	case c.MaxClockRatePPM <= OscillatorPPM || c.MaxClockRatePPM > MaxClockRatePPM:
+		return fmt.Errorf("max_clock_rate_ppm must be above %d and at most %d", OscillatorPPM, MaxClockRatePPM)
+	case c.TakeoverWait < MinTakeoverWait(c.SelfFence, c.ClockRate()):
+		return fmt.Errorf("takeover_wait must be at least (self_fence + %v)(1 + r)/(1 - r) = %v, with r = max_clock_rate_ppm/10^6",
+			FenceSlack, MinTakeoverWait(c.SelfFence, c.ClockRate()))
 	case c.Proxy.HangThreshold < c.SelfFence:
 		return errors.New("proxy.hang_threshold must be at least self_fence")
 	case !filepath.IsAbs(c.Socket) || strings.HasSuffix(c.Socket, "/"):
