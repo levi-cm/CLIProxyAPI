@@ -30,7 +30,7 @@ func (s *Store) Transfer(ctx context.Context) (TransferView, error) {
 	}
 	view := TransferView{Attempt: attempt, Acquired: acquired}
 	if kvs[2] != nil {
-		view.Incarnation = kvs[2].CreateRevision
+		view.Incarnation = kvs[2].ModRevision
 	}
 	return view, nil
 }

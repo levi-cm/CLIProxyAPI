@@ -101,7 +101,7 @@ func (a *Agent) Reopen(ctx context.Context, inc int64, attempt string) (bool, er
 		}
 		a.publishLocked()
 		a.mu.Unlock()
-		signal(a.renewWake)
+		signal(a.beatWake)
 		return true, nil
 	}
 	a.mu.Unlock()

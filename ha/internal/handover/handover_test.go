@@ -64,7 +64,7 @@ func TestAgentHandover(t *testing.T) {
 			t.Fatalf("invalid authority: %s %d, %s %d, etcd %d %v", lrole, linc, rrole, rinc, inc, err)
 		}
 	})
-	t.Run("RetireFencesBeforeRevokeAndPeerAcquires", func(t *testing.T) {
+	t.Run("RetireFencesBeforeReleaseAndPeerAcquires", func(t *testing.T) {
 		a := launch(t, "a", endpoint, false)
 		a.started.Store(true)
 		old := waitWriter(t, a)
@@ -89,7 +89,7 @@ func TestAgentHandover(t *testing.T) {
 		select {
 		case fence := <-observed:
 			if fence.incarnation != old || fence.reason != "retire" || a.fences.Load() == 0 {
-				t.Fatalf("proxy fence = %+v, want retirement before revoking incarnation %d", fence, old)
+				t.Fatalf("proxy fence = %+v, want retirement before releasing incarnation %d", fence, old)
 			}
 		default:
 			t.Fatal("proxy never received fence_now")
@@ -225,8 +225,8 @@ func launch(t *testing.T, node, endpoint string, frozenBusy bool) *fixture {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	cfg := config.Config{
 		Node: node, Prefix: "/wp1-test/" + t.Name() + "/", Etcd: config.Etcd{Endpoints: []string{endpoint}},
-		LeaseTTL: 5, Renew: 500 * time.Millisecond, CallTimeout: 2 * time.Second,
-		SelfFence: 4 * time.Second, Mode: "enforce", ConfigHash: "fixture", Socket: filepath.Join(dir, "agent.sock"),
+		Heartbeat: 250 * time.Millisecond, Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second,
+		CallTimeout: 2 * time.Second, SelfFence: 4 * time.Second, Mode: "enforce", ConfigHash: "fixture", Socket: filepath.Join(dir, "agent.sock"),
 		Proxy: config.Proxy{LivezURL: httpProxy.URL + "/livez", StartupzURL: httpProxy.URL + "/startupz", HangThreshold: 5 * time.Second},
 	}
 	tokenFile := filepath.Join(dir, "token")
