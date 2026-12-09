@@ -63,7 +63,10 @@ type Config struct {
 	Status      Status        `yaml:"status"`
 	Gateway     Gateway       `yaml:"gateway"`
 	ConfigHash  string        `yaml:"config_hash"`
-	Mode        string        `yaml:"-"`
+	// RetireHandoverTimeout bounds the planned handover that retire runs on a
+	// writer before it retires. Zero disables the handover.
+	RetireHandoverTimeout time.Duration `yaml:"retire_handover_timeout"`
+	Mode                  string        `yaml:"-"`
 }
 
 func defaults() Config {
@@ -77,6 +80,7 @@ func defaults() Config {
 		Proxy:  Proxy{HangThreshold: 5 * time.Second},
 		Status: Status{Listen: "127.0.0.1:8318"}, Gateway: Gateway{Listen: "127.0.0.1:18080"},
 		Socket: os.Getenv("CLIPROXY_HA_SOCKET"), Mode: mode,
+		RetireHandoverTimeout: 20 * time.Second,
 	}
 }
 
@@ -115,6 +119,7 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&cfg.Gateway.Listen, "gateway.listen", cfg.Gateway.Listen, "gateway listen address")
 	list(&cfg.Gateway.StandbyAllow, "gateway.standby-allow", "comma-separated standby hosts or host:port entries")
 	fs.StringVar(&cfg.ConfigHash, "config-hash", "", "eligible config hash")
+	fs.DurationVar(&cfg.RetireHandoverTimeout, "retire-handover-timeout", cfg.RetireHandoverTimeout, "bound for the planned handover before retire; 0 disables it")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -174,6 +179,8 @@ func (c Config) validate() error {
 		return errors.New("socket must be an absolute Unix socket path")
 	case c.Status.TokenFile == "" || strings.TrimSpace(c.ConfigHash) == "":
 		return errors.New("status.token_file and config_hash are required")
+	case c.RetireHandoverTimeout < 0:
+		return errors.New("retire_handover_timeout must not be negative")
 	}
 	for _, address := range []string{c.Status.Listen, c.Gateway.Listen} {
 		if _, port, err := net.SplitHostPort(address); err != nil || port == "" {

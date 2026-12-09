@@ -553,7 +553,7 @@ def trial(fault, folder):
                 lab.wait_for(lambda: any(lab.status_writer(p["b"]) for p in sampler.status[-3:]), 2,
                              "a B writer status sample after its first success")
             if fault == "pod-delete":
-                lab.run(lab.KUBECTL + ["wait", "--for=delete", "pod", pod, "--timeout=30s"], timeout=33)
+                lab.run(lab.KUBECTL + ["wait", "--for=delete", "pod", pod, "--timeout=45s"], timeout=48)
         except KeyboardInterrupt:
             result["errors"].append("Interrupted")
             interrupted = True

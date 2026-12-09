@@ -40,6 +40,21 @@ config_hash: fixture
 		cfg.Prefix != "/cliproxy-ha/v1/" || len(cfg.Gateway.StandbyAllow) != 0 {
 		t.Fatalf("unexpected configuration: %+v %v", cfg, err)
 	}
+	if cfg.RetireHandoverTimeout != 20*time.Second {
+		t.Fatalf("retire handover timeout default = %s", cfg.RetireHandoverTimeout)
+	}
+	write(base + "retire_handover_timeout: 12s\n")
+	if cfg, err = Load([]string{"--config", path}); err != nil || cfg.RetireHandoverTimeout != 12*time.Second {
+		t.Fatalf("retire handover timeout from YAML = %s, %v", cfg.RetireHandoverTimeout, err)
+	}
+	if cfg, err = Load([]string{"--config", path, "--retire-handover-timeout=0s"}); err != nil || cfg.RetireHandoverTimeout != 0 {
+		t.Fatalf("retire handover timeout from flag = %s, %v", cfg.RetireHandoverTimeout, err)
+	}
+	write(base + "retire_handover_timeout: -1s\n")
+	if _, errLoad := Load([]string{"--config", path}); errLoad == nil {
+		t.Error("accepted negative retire handover timeout")
+	}
+	write(base)
 	for _, ttl := range []string{"5.1", "5.0", `"5"`, "4"} {
 		write(strings.Replace(base, "lease_ttl_seconds: 5", "lease_ttl_seconds: "+ttl, 1))
 		if _, errLoad := Load([]string{"--config", path}); errLoad == nil {

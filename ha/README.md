@@ -21,5 +21,11 @@ The status listener exposes `GET /healthz`. Supply the bearer token from
 `{"to":"b"}`, and `GET /v1/handover/<id>`. The source agent keeps the latest
 64 attempt results and their observed timestamps in memory.
 
+`cliproxy-ha-agent retire --config <file>` retires the local agent through
+`POST /v1/retire`. On a writer it first runs a planned handover to the other
+node through the same API, bounded by `retire_handover_timeout` (default
+`20s`, `0s` disables). When it exits, it creates `retired` next to the socket
+for the proxy's preStop hook. See `ops/ha-lab/README.md` for the timing budget.
+
 The agent binds the gateway listener before campaigning. A local fence closes
 writer tunnels before the agent revokes the lease or completes a transfer.

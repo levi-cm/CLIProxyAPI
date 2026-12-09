@@ -43,6 +43,22 @@ The Markdown report and raw CSV and JSON evidence are under `$LAB/results/increm
 
 Each drill releases its fault and waits for ready proxies and a single A writer before allowing the next run. After measuring a crash and recording its evidence, the drill recreates A's pod while B holds authority to reset kubelet's cumulative restart backoff. After measuring isolation, cleanup restores A's bridge address and restarts its lab k3d container to rebuild the flannel routes lost when Docker replaced its interface. Hang cleanup sends SIGCONT to the proxy. If cleanup fails, the suite stops and retains the evidence. If a non-catchable interruption leaves a fault in place, use `node-fault.sh unpause` or `node-fault.sh reconnect` from the scripts directory for the corresponding fault. For a stopped proxy process, send SIGCONT using the process-identification logic in `proxy-signal.sh` through the lab kubeconfig and the A pod's agent container.
 
+## Writer pod shutdown
+
+When a pod is deleted, rolled or evicted, the agent's preStop hook runs `cliproxy-ha-agent retire`. On a writer, retire first hands authority to the other site with a planned handover through the agent API, so admitted requests drain before the fence. It reads `GET /v1/status`, starts `POST /v1/handover`, and polls `GET /v1/handover/<id>`. It then runs the usual retire (fence, then lease revoke) as soon as the attempt commits, fails, or reaches `retire_handover_timeout` (default `20s`, `0s` disables). An attempt cancelled with `drain_deadline` is retried within the bound, because a long request may end in the next 4 s drain. A standby, or an agent whose status call fails, retires at once.
+
+The proxy's preStop waits up to 28 s for `/run/cliproxy-ha/retired`, which retire creates when it exits. The proxy closes its HTTP server as soon as it receives SIGTERM, so it must outlive the handover; a fixed sleep would also delay every standby deletion. The agent removes a stale marker when it starts.
+
+Keep `terminationGracePeriodSeconds` at least `retire_handover_timeout` plus the retire budget (`self_fence` + 2 × `call_timeout` + 1 s, 5.8 s in the lab) plus a margin to stop both containers. Keep the proxy's wait cap between the agent's worst case and the grace period. The lab uses a 20 s bound, a 28 s cap and a 30 s grace period. Change the three together.
+
+Retire's own output stays in the hook; kubelet shows it only in a `FailedPreStopHook` event. The agent log shows the sequence: `handover_transition` (prepared, draining, committed, then acquired, or cancelled with its reason), then `retire_received` with `handover` set to `committed`, `failed`, `timeout`, `skipped` or `disabled`, then `authority_transition` with reason `retire`, and `authority_revoked`.
+
+Production trade-off:
+
+- A longer bound protects longer streams, but every writer rollout, drain or eviction can then take that long, and the grace period grows with it. A rolling restart of both sites pays it once per writer. With the `Recreate` strategy, the site has no replacement pod until the old one is gone.
+- Each attempt drains for at most 4 s (the handover drain limit, matched to the forwarder's 10 s hold). A retry helps only if all admitted work ends inside one drain window. Requests held during a drain are admitted in the short reopen before the next attempt. Under steady traffic of long streams, the streams still in flight when the bound ends are cut. To protect minute-long streams, hand over before the rollout, or make the drain limit configurable (a handover change, with a matching forwarder hold).
+- Retire cannot see whether the peer is eligible. If the peer cannot take over, the attempt still commits, and neither site writes until the replacement pod acquires. The committed attempt is cancelled after 1.5 s, by the old agent if it is still running, otherwise by the replacement agent's recovery. This is the outage of a plain retire, plus up to that 1.5 s.
+
 ## Continuity, restart and soak drills
 
 These tools need the fake-provider image and proxy template from this branch. Run `build.sh` (or `build.sh --fake-only` when only the fake provider changed), then `undeploy.sh` and `deploy.sh`. The deploy adds the two Codex fixture keys (`codex-key-1`, `codex-key-2`) under the fixtures directory and a `lab-codex` group with session affinity to the proxy configuration. Keep the forwarder running and no other load or drill active. All three tools take the drill lock through `drill.sh`, so they never overlap with another drill.

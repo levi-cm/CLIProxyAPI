@@ -14,12 +14,18 @@ import (
 func TestRetireCLI(t *testing.T) {
 	requests := make(chan string, 1)
 	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/retire" {
+		switch {
+		case r.Header.Get("Authorization") != "Bearer test-retire-token":
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			// A standby retires at once, without a handover.
+			_, _ = w.Write([]byte(`{"role":"standby"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/retire":
+			requests <- r.URL.Query().Get("handover")
+			w.WriteHeader(http.StatusNoContent)
+		default:
 			http.Error(w, "wrong request", http.StatusNotFound)
-			return
 		}
-		requests <- r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(admin.Close)
 	_, port, err := net.SplitHostPort(admin.Listener.Addr().String())
@@ -42,12 +48,15 @@ func TestRetireCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case token := <-requests:
-		if token != "Bearer test-retire-token" {
-			t.Fatal("retire CLI did not send the configured bearer token")
+	case outcome := <-requests:
+		if outcome != "skipped" {
+			t.Fatalf("retire CLI reported handover %q, want skipped", outcome)
 		}
 	default:
-		t.Fatal("retire CLI did not call the admin listener")
+		t.Fatal("retire CLI did not call the admin listener with the configured bearer token")
+	}
+	if marker, errRead := os.ReadFile(filepath.Join(dir, "retired")); errRead != nil || string(marker) != "skipped\n" {
+		t.Fatalf("retired marker = %q, %v", marker, errRead)
 	}
 }
 
