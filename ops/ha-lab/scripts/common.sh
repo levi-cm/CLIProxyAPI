@@ -109,13 +109,21 @@ load_fixtures() {
     [[ $LAB_CLIENT_KEY =~ ^lab-[a-f0-9]{48}$ && $LAB_PROVIDER_KEY =~ ^lab-[a-f0-9]{48}$ ]] ||
         die "Invalid generated lab API keys."
     export LAB_CLIENT_KEY LAB_PROVIDER_KEY
+    # The Codex fixture keys exist after the first deploy with the two-key template.
+    local n value
+    for n in 1 2; do
+        [[ -e $LAB_FIXTURES/codex-key-$n ]] || continue
+        value=$(<"$LAB_FIXTURES/codex-key-$n")
+        [[ $value =~ ^lab-[a-f0-9]{48}$ ]] || die "Invalid generated Codex fixture key."
+        export "LAB_CODEX_KEY_$n=$value"
+    done
 }
 
 new_fixtures() (
     mkdir -p "$LAB_FIXTURES"
     chmod 700 "$LAB_FIXTURES"
     flock 9
-    for kind in client-key provider-key admin-token; do
+    for kind in client-key provider-key admin-token codex-key-1 codex-key-2; do
         file="$LAB_FIXTURES/$kind"
         if [[ ! -e $file ]]; then
             tmp=$(mktemp "$LAB_FIXTURES/.key.XXXXXX")

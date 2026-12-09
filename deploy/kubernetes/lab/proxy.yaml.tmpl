@@ -21,7 +21,24 @@ data:
       disable-control-panel: true
     requests:
       proxy-url: "http://127.0.0.1:18080"
+    # Session affinity keeps a conversation on one Codex fixture key within a
+    # pod. The binding is process-local, which the continuity drill measures.
+    routing:
+      session-affinity: true
     api-keys:
+      # Two fixture keys on the Codex Responses path. The fake provider binds
+      # response ids and encrypted reasoning to the key that created them.
+      codex:
+        - name: "fake-codex"
+          base-url: "$FAKE_PROVIDER_URL/v1"
+          headers:
+            X-Fake-Delay-Ms: "$$X-Fake-Delay-Ms"
+          models:
+            - name: "fake-codex"
+              alias: "lab-codex"
+          keys:
+            - api-key: "$LAB_CODEX_KEY_1"
+            - api-key: "$LAB_CODEX_KEY_2"
       openai-compatibility:
         - name: "fake-fixture"
           base-url: "$FAKE_PROVIDER_URL/v1"

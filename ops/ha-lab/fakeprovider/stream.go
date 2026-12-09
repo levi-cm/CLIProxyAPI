@@ -16,6 +16,8 @@ type answer struct {
 	req    requestInfo
 	model  string
 	tokens int
+	// reasoning is a key-bound encrypted reasoning token, or empty.
+	reasoning string
 }
 
 func (a answer) text() string { return strings.Repeat(token, a.tokens) }
@@ -32,9 +34,11 @@ func (a answer) chatUsage() object {
 	return object{"prompt_tokens": 1, "completion_tokens": a.tokens, "total_tokens": a.tokens + 1}
 }
 
+func (a answer) responseID() string { return "resp_fixture_" + a.req.id }
+
 func (a answer) response(status string, output []object) object {
 	body := object{
-		"id": "resp_fixture_" + a.req.id, "object": "response", "created_at": a.req.at.Unix(),
+		"id": a.responseID(), "object": "response", "created_at": a.req.at.Unix(),
 		"model": a.model, "status": status, "output": output, "fake_key": a.req.key,
 		"fake_source": a.req.source, "usage": nil,
 	}
@@ -47,6 +51,25 @@ func (a answer) response(status string, output []object) object {
 func (a answer) item(status string, content []object) object {
 	return object{"id": "msg_fixture_" + a.req.id, "type": "message", "role": "assistant",
 		"status": status, "content": content}
+}
+
+// reasoningItem returns the reasoning output item; encrypted adds the token.
+func (a answer) reasoningItem(encrypted bool) object {
+	item := object{"id": "rs_fixture_" + a.req.id, "type": "reasoning", "summary": []any{}}
+	if encrypted {
+		item["encrypted_content"] = a.reasoning
+	}
+	return item
+}
+
+// output returns the response output items: the reasoning item first when a
+// token was issued, then the assistant message.
+func (a answer) output(status string, content []object) []object {
+	message := a.item(status, content)
+	if a.reasoning == "" {
+		return []object{message}
+	}
+	return []object{a.reasoningItem(true), message}
 }
 
 func textPart(text string) object {
@@ -116,16 +139,26 @@ func (p *provider) streamResponses(ctx context.Context, s eventStream, a answer,
 		sequence++
 		return s.send(event, fields)
 	}
+	if !send("response.created", object{"response": a.response("in_progress", []object{})}) {
+		return
+	}
+	index := 0
+	if a.reasoning != "" {
+		if !send("response.output_item.added", object{"output_index": 0, "item": a.reasoningItem(false)}) ||
+			!send("response.output_item.done", object{"output_index": 0, "item": a.reasoningItem(true)}) {
+			return
+		}
+		index = 1
+	}
 	item := a.item("in_progress", []object{})
 	itemID := item["id"]
-	if !send("response.created", object{"response": a.response("in_progress", []object{})}) ||
-		!send("response.output_item.added", object{"output_index": 0, "item": item}) ||
-		!send("response.content_part.added", object{"item_id": itemID, "output_index": 0, "content_index": 0, "part": textPart("")}) {
+	if !send("response.output_item.added", object{"output_index": index, "item": item}) ||
+		!send("response.content_part.added", object{"item_id": itemID, "output_index": index, "content_index": 0, "part": textPart("")}) {
 		return
 	}
 	for range a.tokens {
 		if !p.wait(ctx, delay) || !send("response.output_text.delta", object{
-			"item_id": itemID, "output_index": 0, "content_index": 0, "delta": token,
+			"item_id": itemID, "output_index": index, "content_index": 0, "delta": token,
 		}) {
 			return
 		}
@@ -133,9 +166,9 @@ func (p *provider) streamResponses(ctx context.Context, s eventStream, a answer,
 	text := a.text()
 	part := textPart(text)
 	item = a.item("completed", []object{part})
-	if send("response.output_text.done", object{"item_id": itemID, "output_index": 0, "content_index": 0, "text": text}) &&
-		send("response.content_part.done", object{"item_id": itemID, "output_index": 0, "content_index": 0, "part": part}) &&
-		send("response.output_item.done", object{"output_index": 0, "item": item}) {
-		send("response.completed", object{"response": a.response("completed", []object{item})})
+	if send("response.output_text.done", object{"item_id": itemID, "output_index": index, "content_index": 0, "text": text}) &&
+		send("response.content_part.done", object{"item_id": itemID, "output_index": index, "content_index": 0, "part": part}) &&
+		send("response.output_item.done", object{"output_index": index, "item": item}) {
+		send("response.completed", object{"response": a.response("completed", a.output("completed", []object{part}))})
 	}
 }
