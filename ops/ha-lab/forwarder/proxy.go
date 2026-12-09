@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,30 @@ var errNotAdmitted = errors.New("backend refused admission")
 type upstreamDialError struct{ error }
 
 func (e *upstreamDialError) Unwrap() error { return e.error }
+
+// writeGuard proves whether an attempt sent any byte to its backend. The
+// transport keeps request context values for the dial, so dialBackend wraps
+// the attempt's connection with it.
+type writeGuard struct{ state atomic.Int32 } // 0 unused, 1 written, 2 sealed
+
+type writeGuardKey struct{}
+
+func (g *writeGuard) begin() bool { return g.state.CompareAndSwap(0, 1) || g.state.Load() == 1 }
+
+// seal forbids later writes and reports whether none had started.
+func (g *writeGuard) seal() bool { return g.state.CompareAndSwap(0, 2) }
+
+type guardedConn struct {
+	net.Conn
+	guard *writeGuard
+}
+
+func (c guardedConn) Write(p []byte) (int, error) {
+	if !c.guard.begin() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
 
 // A request gets one hold window across all attempts. Registration and
 // selection share the transition lock so mark-down cannot miss a new session.
@@ -222,7 +247,8 @@ func (f *forwarder) attempt(w http.ResponseWriter, r *http.Request, body *reques
 		s.cancel()
 		f.mu.Unlock()
 	}()
-	req := r.WithContext(s.ctx)
+	guard := new(writeGuard)
+	req := r.WithContext(context.WithValue(s.ctx, writeGuardKey{}, guard))
 	req.Body = body.reader()
 	retry := false
 	p := httputil.ReverseProxy{
@@ -259,6 +285,12 @@ func (f *forwarder) attempt(w http.ResponseWriter, r *http.Request, body *reques
 				// TCP never connected, so the transport could not write
 				// headers or read even a streaming request body.
 				f.failed(b, s, "dial")
+				retry = true
+				return
+			}
+			// A mark-down or newer incarnation cancelled the attempt before a
+			// byte went out, e.g. while it was still dialing: hold it again.
+			if s.ctx.Err() != nil && r.Context().Err() == nil && body.once == nil && guard.seal() {
 				retry = true
 				return
 			}
