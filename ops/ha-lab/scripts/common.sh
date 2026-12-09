@@ -103,6 +103,26 @@ check_topology() {
     done
 }
 
+# Kubelet image GC and the eviction manager's image reclaim skip images that
+# CRI reports as pinned. Pin the imported lab images (pull policy Never) and the
+# sandbox image on every node, so disk pressure cannot delete them.
+pin_images() {
+    local node ref sandbox pinned
+    for node in "$NODE_A_CONTAINER" "$NODE_B_CONTAINER" "$FAKE_NODE_CONTAINER"; do
+        lab_container "$node"
+        sandbox=$(docker exec "$node" sed -n 's/^ *sandbox = "\(.*\)"$/\1/p' \
+            /var/lib/rancher/k3s/agent/etc/containerd/config.toml)
+        [[ $sandbox == */* ]] || sandbox=library/$sandbox
+        for ref in "$@" "$sandbox"; do
+            [[ $ref == docker.io/* ]] || ref=docker.io/$ref
+            docker exec "$node" ctr -n k8s.io images label "$ref" io.cri-containerd.pinned=pinned >/dev/null
+            pinned=$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.pinned}}' "$ref")
+            [[ $pinned == true ]] || die "Image $ref is not pinned on $node."
+            echo "pinned $ref on $node"
+        done
+    done
+}
+
 load_fixtures() {
     LAB_CLIENT_KEY=$(<"$LAB_FIXTURES/client-key")
     LAB_PROVIDER_KEY=$(<"$LAB_FIXTURES/provider-key")
