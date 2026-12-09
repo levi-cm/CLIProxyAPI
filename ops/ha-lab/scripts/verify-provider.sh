@@ -49,8 +49,9 @@ YAML
 import json
 import sys
 body = json.loads(sys.stdin.read().splitlines()[-1])
-if body["fake_source"] != sys.argv[1] or len(body["data"]) != 2:
-    raise SystemExit("NodePort did not preserve the expected source IP or return both models")
+models = {model["id"] for model in body["data"]}
+if body["fake_source"] != sys.argv[1] or not {"fake-small", "fake-large", "fake-codex"} <= models:
+    raise SystemExit("NodePort did not preserve the expected source IP or return the fixture models")
 print(f"Site {sys.argv[2]} resolved the Service and reached the NodePort from {body["fake_source"]}")
 ' "$ip" "$site"
 done
