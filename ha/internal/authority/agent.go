@@ -62,8 +62,13 @@ type Agent struct {
 	observed    observation
 	takeover    *time.Timer
 	clockReason string
+	// clockSince is the boottime of the first clock discipline sample after
+	// the last failed one, or 0 while the last sample failed. A takeover wait
+	// counts only from here, so every sample during it passed.
+	clockSince int64
 	// owed is a release still due for an incarnation that a proxy failure
-	// cleared. It is written once the proxy's last deadline has passed.
+	// cleared. It is written once the proxy's last deadline plus FenceSlack
+	// has passed.
 	owed withdrawal
 
 	probedPeer        uint64
@@ -93,10 +98,14 @@ type Agent struct {
 type observation struct {
 	auth, beat int64
 	released   bool
-	since      int64
-	wait       time.Duration
-	read       int64
-	revision   int64
+	// untimed is set when the heartbeat carries no valid timing fields, so
+	// no wait can prove its writer fenced; only a release or a newer valid
+	// heartbeat frees it.
+	untimed  bool
+	since    int64
+	wait     time.Duration
+	read     int64
+	revision int64
 }
 
 type Transition struct {
@@ -198,7 +207,9 @@ func periodic(ctx context.Context, interval time.Duration, wake <-chan struct{},
 
 func (a *Agent) publish() {
 	a.mu.Lock()
-	expired := a.expireLocked(a.clock.Now())
+	// Every tick samples the clock discipline. A failed sample ends a writer's
+	// deadline at once and restarts a standby's takeover wait.
+	expired := a.expireLocked(a.clock.Now(), a.clockRateLocked())
 	a.publishLocked()
 	if expired {
 		a.fenceLocked()
@@ -216,13 +227,22 @@ func (a *Agent) fenceLocked() {
 	a.fencing--
 }
 
-func (a *Agent) expireLocked(now int64) bool {
-	if a.role != "writer" || (now > 0 && now < a.deadline) {
+// expireLocked ends a writer's deadline once it has passed, or at once when
+// clockReason reports a failed clock rate check. It reports whether it did.
+func (a *Agent) expireLocked(now int64, clockReason string) bool {
+	if a.role != "writer" {
+		return false
+	}
+	reason := clockReason
+	if now <= 0 || now >= a.deadline {
+		reason = "local_deadline"
+	}
+	if reason == "" {
 		return false
 	}
 	a.deadline = 0
 	a.generation++
-	a.transitionLocked("fenced", "local_deadline")
+	a.transitionLocked("fenced", reason)
 	return true
 }
 
@@ -333,8 +353,9 @@ func (a *Agent) eligibilityLocked(now int64) []string {
 
 // clockRateLocked reads the kernel clock discipline and returns why the local
 // clock rate could exceed max_clock_rate_ppm, or "". The proof needs that bound
-// on both nodes, so this node neither campaigns nor extends its deadline while
-// it fails. Only changes are logged.
+// on both nodes, so while it fails this node does not campaign, a writer ends
+// its deadline, and a standby's takeover wait restarts (see clockSince). Only
+// changes are logged.
 func (a *Agent) clockRateLocked() string {
 	d, err := a.discipline()
 	reason, bound := "", 0.0
@@ -342,6 +363,12 @@ func (a *Agent) clockRateLocked() string {
 		reason = "clock_rate_unavailable"
 	} else if bound = d.RateBound()*1e6 + config.OscillatorPPM; bound > float64(a.cfg.MaxClockRatePPM) {
 		reason = "clock_rate_unbounded"
+	}
+	// Taken after the read, so a passing sample never starts a wait early.
+	if now := a.clock.Now(); reason != "" {
+		a.clockSince = 0
+	} else if a.clockSince == 0 && now > 0 {
+		a.clockSince = now
 	}
 	if reason != a.clockReason {
 		fields := []any{"node", a.cfg.Node, "reason", reason, "bound_ppm", bound, "limit_ppm", a.cfg.MaxClockRatePPM,
@@ -419,19 +446,22 @@ func runHeartbeats(ctx context.Context, cfg config.Config, beat func(context.Con
 func (a *Agent) beat(ctx context.Context) bool {
 	a.mu.Lock()
 	inc, generation, stopped := a.incarnation, a.generation, a.stopped
-	clockReason := ""
-	if !stopped && inc != 0 {
-		clockReason = a.clockRateLocked()
-	}
-	a.mu.Unlock()
 	if stopped || inc == 0 {
+		a.mu.Unlock()
 		return true
 	}
-	if clockReason != "" {
-		// Without the rate bound the standby's wait proves nothing, so send
-		// no heartbeat. The deadline lapses and the standby takes over after W.
+	if reason := a.clockRateLocked(); reason != "" {
+		// Without the rate bound the standby's wait proves nothing, so end the
+		// deadline at once, as the local deadline does, and send no heartbeat.
+		// The standby takes over after W unless the bound holds again first.
+		if a.expireLocked(a.clock.Now(), reason) {
+			a.publishLocked()
+			a.fenceLocked()
+		}
+		a.mu.Unlock()
 		return false
 	}
+	a.mu.Unlock()
 	sent := a.clock.Now()
 	ok, err := false, errBoottime
 	if sent > 0 {
@@ -467,7 +497,7 @@ func (a *Agent) beat(ctx context.Context) bool {
 	if !a.canPublishHeartbeatLocked(inc, generation, sent) {
 		return true
 	}
-	if a.expireLocked(a.clock.Now()) {
+	if a.expireLocked(a.clock.Now(), "") {
 		a.publishLocked()
 		a.fenceLocked()
 		return true
@@ -512,7 +542,7 @@ func (a *Agent) releaseFenced(ctx context.Context, incarnation int64) error {
 }
 
 // releaseOwed writes the release that a proxy failure left owed, once the
-// proxy's last published deadline has passed or its process is gone.
+// proxy's gates have closed (see waitForProxy).
 func (a *Agent) releaseOwed(ctx context.Context, owed withdrawal) {
 	if a.waitForProxy(ctx, owed) != nil || a.releaseFenced(ctx, owed.incarnation) != nil {
 		return // Shutdown takes over the owed release.
@@ -729,6 +759,8 @@ func (a *Agent) reconcile(ctx context.Context, sample authorityRead) {
 // observeLocked records when this node first read the current authority and
 // heartbeat revisions. A newer heartbeat or authority restarts the wait.
 func (a *Agent) observeLocked(sample authorityRead) {
+	// Every poll also samples the clock discipline (see clockSince).
+	a.clockRateLocked()
 	o := &a.observed
 	if sample.at <= 0 {
 		*o = observation{revision: sample.revision}
@@ -743,8 +775,13 @@ func (a *Agent) observeLocked(sample authorityRead) {
 	}
 	switch {
 	case o.since == 0 || auth != o.auth || beat != o.beat:
-		o.auth, o.beat, o.since = auth, beat, sample.at
-		o.wait = a.takeoverWait(sample.beat)
+		wait, err := a.takeoverWait(sample.beat)
+		if err != nil && !o.untimed {
+			// Logged once per run of invalid heartbeats.
+			slog.Warn("authority_heartbeat_invalid", "node", a.cfg.Node, "authority", auth, "heartbeat", beat,
+				"error", err)
+		}
+		o.auth, o.beat, o.since, o.wait, o.untimed = auth, beat, sample.at, wait, err != nil
 	case sample.at-o.read > int64(observeGap):
 		// This node could not read etcd for a while, for example during an
 		// election or a quorum loss. Keep the wait from the last heartbeat it
@@ -762,17 +799,27 @@ func (a *Agent) observeLocked(sample authorityRead) {
 // takeoverWait is how long the heartbeat kv must stay unchanged before this
 // node may take over. The writer's D and clock rate bound come from its
 // heartbeat, so a writer with a longer D than this node's own still gets
-// MinTakeoverWait for its D. Missing or unreadable values fall back to this
-// node's own, and the result is never below this node's TakeoverWait.
-func (a *Agent) takeoverWait(kv *mvccpb.KeyValue) time.Duration {
+// MinTakeoverWait for its D. The result is never below this node's
+// TakeoverWait. Without a heartbeat the writer holds no deadline yet, so this
+// node's own values apply. A heartbeat that cannot be decoded, or whose
+// self_fence_ns or max_clock_rate_ppm is missing or outside the range the
+// config accepts, returns an error: no wait is then known to be safe.
+func (a *Agent) takeoverWait(kv *mvccpb.KeyValue) (time.Duration, error) {
 	fence, ppm := a.cfg.SelfFence, a.cfg.MaxClockRatePPM
-	if beat, err := decode[Beat](kv); err == nil {
-		if beat.Value.SelfFence > 0 {
-			fence = time.Duration(min(beat.Value.SelfFence, int64(time.Hour)))
+	if kv != nil {
+		beat, err := decode[Beat](kv)
+		if err != nil {
+			return 0, err
 		}
-		ppm = min(max(ppm, beat.Value.ClockRatePPM), config.MaxClockRatePPM)
+		if beat.Value.SelfFence <= 0 || beat.Value.SelfFence > int64(time.Hour) {
+			return 0, fmt.Errorf("heartbeat self_fence_ns %d is missing or out of range", beat.Value.SelfFence)
+		}
+		if beat.Value.ClockRatePPM <= config.OscillatorPPM || beat.Value.ClockRatePPM > config.MaxClockRatePPM {
+			return 0, fmt.Errorf("heartbeat max_clock_rate_ppm %d is missing or out of range", beat.Value.ClockRatePPM)
+		}
+		fence, ppm = time.Duration(beat.Value.SelfFence), max(ppm, beat.Value.ClockRatePPM)
 	}
-	return max(a.cfg.TakeoverWait, config.MinTakeoverWait(fence, float64(ppm)/1e6))
+	return max(a.cfg.TakeoverWait, config.MinTakeoverWait(fence, float64(ppm)/1e6)), nil
 }
 
 // takeoverLocked reports whether this node may acquire now, and which
@@ -781,6 +828,8 @@ func (a *Agent) takeoverWait(kv *mvccpb.KeyValue) time.Duration {
 // newer heartbeat. An absent key is free at once when no heartbeat is left,
 // its incarnation was released, or a committed handover names this node.
 // Otherwise someone deleted a live writer's key, and the same wait applies.
+// The wait counts only time over which every clock sample passed, and a
+// heartbeat without valid timing fields gets no timed takeover at all.
 // Lease-backed keys never reach here (see reconcile).
 func (a *Agent) takeoverLocked(owner *mvccpb.KeyValue, state campaignState, now int64) (int64, int64, bool) {
 	a.stopTakeoverTimerLocked()
@@ -793,8 +842,14 @@ func (a *Agent) takeoverLocked(owner *mvccpb.KeyValue, state campaignState, now 
 		return 0, 0, false
 	}
 	directed := owner == nil && state.attempt.Value.State == "committed" && state.attempt.Value.To == a.cfg.Node
-	wait := int64(o.wait) - (now - o.since)
-	if o.released || directed || owner == nil && o.beat == 0 || wait <= 0 {
+	if o.released || directed || owner == nil && o.beat == 0 {
+		return o.auth, o.beat, true
+	}
+	if o.untimed || a.clockSince <= 0 {
+		return 0, 0, false
+	}
+	wait := int64(o.wait) - (now - max(o.since, a.clockSince))
+	if wait <= 0 {
 		return o.auth, o.beat, true
 	}
 	a.takeover = time.AfterFunc(time.Duration(wait), func() { signal(a.wake) })

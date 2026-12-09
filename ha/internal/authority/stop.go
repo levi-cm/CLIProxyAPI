@@ -19,10 +19,11 @@ type withdrawal struct {
 	deadline    int64
 }
 
-// ShutdownBudget allows for the last local grant to expire and leaves time
-// for settling a pending acquisition, the release and the HTTP server shutdown.
+// ShutdownBudget allows for the last local grant to expire and the proxy's
+// gates to close, and leaves time for settling a pending acquisition, the
+// release and the HTTP server shutdown.
 func ShutdownBudget(cfg config.Config) time.Duration {
-	return cfg.SelfFence + 3*cfg.CallTimeout + time.Second
+	return cfg.SelfFence + config.FenceSlack + 3*cfg.CallTimeout + time.Second
 }
 
 // Retire permanently excludes this process from campaigning. Complete the
@@ -111,6 +112,10 @@ func proxyPIDGone(pid int) bool {
 	return pid > 0 && errors.Is(err, os.ErrNotExist)
 }
 
+// waitForProxy returns once the proxy that received deadline w.deadline has
+// closed its gates: FenceSlack after that deadline, as the standby's wait
+// assumes, or once its process is gone. A release written earlier would let
+// the standby take over while the proxy may still admit requests.
 func (a *Agent) waitForProxy(ctx context.Context, w withdrawal) error {
 	if w.deadline == 0 {
 		return nil
@@ -122,7 +127,8 @@ func (a *Agent) waitForProxy(ctx context.Context, w withdrawal) error {
 	defer tick.Stop()
 	for {
 		now := a.clock.Now()
-		if now >= w.deadline || proxyPIDGone(w.pid) || time.Since(start) >= a.cfg.SelfFence {
+		if now >= w.deadline+int64(config.FenceSlack) || proxyPIDGone(w.pid) ||
+			time.Since(start) >= a.cfg.SelfFence+config.FenceSlack {
 			return nil
 		}
 		select {

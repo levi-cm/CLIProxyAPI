@@ -102,19 +102,29 @@ func TestTakeoverWaitFromHeartbeat(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		kv   *mvccpb.KeyValue
-		want time.Duration
+		want time.Duration // 0: no timed takeover
 	}{
 		{"NoHeartbeat", nil, 5 * time.Second},
-		{"LegacyHeartbeat", beat(`{"holder":"a","incarnation":3}`), 5 * time.Second},
-		{"Unreadable", beat(`{`), 5 * time.Second},
 		{"LongerSelfFence", beat(`{"self_fence_ns":8000000000,"max_clock_rate_ppm":1000}`), config.MinTakeoverWait(8*time.Second, 1e-3)},
 		{"LargerRate", beat(`{"self_fence_ns":4000000000,"max_clock_rate_ppm":100000}`), config.MinTakeoverWait(4*time.Second, 0.1)},
-		{"RateCapped", beat(`{"self_fence_ns":4000000000,"max_clock_rate_ppm":999999999}`), config.MinTakeoverWait(4*time.Second, 0.1)},
-		{"SelfFenceCapped", beat(`{"self_fence_ns":9000000000000000000}`), config.MinTakeoverWait(time.Hour, 1e-3)},
+		{"LongestSelfFence", beat(`{"self_fence_ns":3600000000000,"max_clock_rate_ppm":1000}`), config.MinTakeoverWait(time.Hour, 1e-3)},
 		{"ShorterIsIgnored", beat(`{"self_fence_ns":1000000000,"max_clock_rate_ppm":200}`), 5 * time.Second},
+		// Without valid timing fields no wait is known to be safe.
+		{"Unreadable", beat(`{`), 0},
+		{"WrongType", beat(`{"self_fence_ns":"4s","max_clock_rate_ppm":1000}`), 0},
+		{"MissingFields", beat(`{"holder":"a","incarnation":3}`), 0},
+		{"MissingSelfFence", beat(`{"max_clock_rate_ppm":1000}`), 0},
+		{"NegativeSelfFence", beat(`{"self_fence_ns":-1,"max_clock_rate_ppm":1000}`), 0},
+		{"SelfFenceTooLong", beat(`{"self_fence_ns":3600000000001,"max_clock_rate_ppm":1000}`), 0},
+		{"MissingRate", beat(`{"self_fence_ns":4000000000}`), 0},
+		{"RateAtOscillator", beat(`{"self_fence_ns":4000000000,"max_clock_rate_ppm":100}`), 0},
+		{"RateTooLarge", beat(`{"self_fence_ns":4000000000,"max_clock_rate_ppm":100001}`), 0},
 	} {
-		if got := a.takeoverWait(tc.kv); got != tc.want {
-			t.Errorf("%s: wait %v, want %v", tc.name, got, tc.want)
+		got, err := a.takeoverWait(tc.kv)
+		if tc.want == 0 && err == nil {
+			t.Errorf("%s: wait %v from a heartbeat without valid timing fields", tc.name, got)
+		} else if tc.want != 0 && (got != tc.want || err != nil) {
+			t.Errorf("%s: wait %v %v, want %v", tc.name, got, err, tc.want)
 		}
 	}
 }
@@ -264,9 +274,18 @@ func TestHeartbeatGuards(t *testing.T) {
 				if f.clock.Now() >= until {
 					t.Fatal("fixture: the hang must fire before the published deadline")
 				}
-				// A hung proxy keeps its gates open until its last deadline.
+				// A hung proxy keeps its gates open until FenceSlack after its
+				// last deadline, which is what the standby's wait assumes.
+				gatesClosed := until + int64(config.FenceSlack)
+				f.clock.now.Store(gatesClosed - 1)
+				done, stop := context.WithCancel(t.Context())
+				stop()
+				owed := withdrawal{incarnation: inc, pid: os.Getpid(), deadline: until}
+				if err := f.agent.waitForProxy(done, owed); err == nil {
+					t.Fatal("proxy counted as fenced before FenceSlack after its deadline")
+				}
 				if got := f.releasedIncarnation(t); got != 0 {
-					t.Fatalf("released %d before the proxy's last deadline", got)
+					t.Fatalf("released %d before the proxy's gates closed", got)
 				}
 				if shutdown {
 					cancel()
@@ -274,12 +293,12 @@ func TestHeartbeatGuards(t *testing.T) {
 					if got := f.releasedIncarnation(t); got != 0 {
 						t.Fatalf("canceled release applied: %d", got)
 					}
-					f.clock.now.Store(until)
+					f.clock.now.Store(gatesClosed)
 					if err := f.agent.Shutdown(t.Context()); err != nil {
 						t.Fatal(err)
 					}
 				} else {
-					f.clock.now.Store(until)
+					f.clock.now.Store(gatesClosed)
 					f.agent.releases.Wait()
 				}
 				f.assertReleased(t, inc)
@@ -390,6 +409,20 @@ func TestHeartbeatGuards(t *testing.T) {
 		_, _, until := f.agent.Snapshot()
 		committed := beatMod(f.read(t))
 
+		fenced := func(reason string) {
+			t.Helper()
+			fences := f.fences.Load()
+			role, _, deadline := f.agent.Snapshot()
+			transitions := f.agent.Status().LastTransitions
+			if last := transitions[len(transitions)-1]; role != "fenced" || deadline != 0 || last.Reason != reason {
+				t.Fatalf("kept the deadline without a clock rate bound: %s %d, last transition %+v", role, deadline, last)
+			}
+			if fences == 0 {
+				t.Fatal("deadline ended without fencing the gateway")
+			}
+			f.fences.Store(0)
+		}
+		f.fences.Store(0)
 		f.setDiscipline(clock.Discipline{}, errors.New("fixture: adjtimex unavailable"))
 		f.clock.advance(f.agent.cfg.Heartbeat)
 		if f.agent.beat(t.Context()) {
@@ -398,9 +431,8 @@ func TestHeartbeatGuards(t *testing.T) {
 		if got := beatMod(f.read(t)); got != committed {
 			t.Fatal("wrote a heartbeat without a clock rate bound")
 		}
-		if _, _, deadline := f.agent.Snapshot(); deadline != until {
-			t.Fatalf("extended the deadline without a clock rate bound: %d to %d", until, deadline)
-		}
+		// The failed check ends the deadline at once, well before until.
+		fenced("clock_rate_unavailable")
 		if reasons := f.agent.Status().EligibilityReasons; !slices.Contains(reasons, "clock_rate_unavailable") {
 			t.Fatalf("missing clock reason: %v", reasons)
 		}
@@ -408,12 +440,120 @@ func TestHeartbeatGuards(t *testing.T) {
 		if !f.agent.beat(t.Context()) {
 			t.Fatal("heartbeat failed after the clock recovered")
 		}
-		if _, _, deadline := f.agent.Snapshot(); deadline <= until {
+		_, _, recovered := f.agent.Snapshot()
+		if recovered <= until {
 			t.Fatal("deadline not extended after the clock recovered")
+		}
+		// The publish tick samples the clock between heartbeats too, so a
+		// slew that starts after a passing check ends the deadline at once.
+		f.setDiscipline(clock.Discipline{Tick: 10010}, nil)
+		f.clock.advance(checkInterval)
+		if f.clock.Now() >= recovered {
+			t.Fatal("fixture: the tick must come before the deadline")
+		}
+		f.agent.publish()
+		fenced("clock_rate_unbounded")
+		f.setDiscipline(clock.Discipline{Tick: 10000}, nil)
+		f.agent.publish()
+		if role, _ := f.role(); role != "fenced" {
+			t.Fatalf("a passing tick restored the deadline without a heartbeat: %s", role)
+		}
+		if !f.agent.beat(t.Context()) {
+			t.Fatal("heartbeat failed after the clock recovered")
+		}
+		if role, _ := f.role(); role != "writer" {
+			t.Fatalf("did not resume as writer: %s", role)
 		}
 		for _, event := range []string{`"msg":"clock_rate_exceeded"`, `"msg":"clock_rate_restored"`} {
 			if !strings.Contains(logs.String(), event) {
 				t.Fatalf("missing log %s", event)
+			}
+		}
+	})
+
+	t.Run("StandbyWaitRestartsOnClockFailure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			sample func(*testing.T, *proxyAgent)
+		}{
+			{"Poll", func(t *testing.T, f *proxyAgent) { f.poll(t) }},
+			{"Tick", func(_ *testing.T, f *proxyAgent) { f.agent.publish() }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a, b := pair(t, testConfig(t, "a", endpoint), testConfig(t, "b", endpoint))
+				_, inc := a.role()
+				wait := b.agent.cfg.TakeoverWait
+				b.poll(t)
+				b.pollFor(t, wait/2)
+				// A slew starts and ends inside the wait. The wait restarts at
+				// the first passing sample after it.
+				b.setDiscipline(clock.Discipline{Tick: 10010}, nil)
+				b.clock.advance(checkInterval)
+				tc.sample(t, b)
+				b.setDiscipline(clock.Discipline{Tick: 10000}, nil)
+				b.clock.advance(checkInterval)
+				tc.sample(t, b)
+				b.pollFor(t, wait-time.Nanosecond)
+				if _, current := b.role(); current != 0 {
+					t.Fatalf("standby counted a wait that contained a failed clock sample: %d", current)
+				}
+				b.clock.advance(time.Nanosecond)
+				b.poll(t)
+				if _, current := b.role(); current <= inc {
+					t.Fatalf("standby did not take over a full wait after the clock recovered: %d", current)
+				}
+			})
+		}
+	})
+
+	t.Run("InvalidHeartbeatNeverTimesOut", func(t *testing.T) {
+		for _, tc := range []struct{ name, value string }{
+			{"Unreadable", `{`},
+			{"MissingSelfFence", `{"holder":"a","incarnation":1,"max_clock_rate_ppm":1000}`},
+			{"SelfFenceOutOfRange", `{"holder":"a","incarnation":1,"self_fence_ns":0,"max_clock_rate_ppm":1000}`},
+		} {
+			for _, recovery := range []string{"Release", "ValidHeartbeat"} {
+				t.Run(tc.name+"/"+recovery, func(t *testing.T) {
+					logs := captureLogs(t)
+					a, b := pair(t, testConfig(t, "a", endpoint), testConfig(t, "b", endpoint))
+					_, inc := a.role()
+					store := b.agent.store
+					if _, err := store.client.Put(t.Context(), store.key(heartbeatKey), tc.value); err != nil {
+						t.Fatal(err)
+					}
+					b.poll(t)
+					b.pollFor(t, 3*b.agent.cfg.TakeoverWait)
+					if _, current := b.role(); current != 0 {
+						t.Fatalf("standby timed out a heartbeat without a valid self_fence_ns: %d", current)
+					}
+					if !strings.Contains(logs.String(), `"msg":"authority_heartbeat_invalid"`) {
+						t.Fatal("invalid heartbeat not logged")
+					}
+					if recovery == "Release" {
+						if applied, err := a.agent.store.release(t.Context(), inc); !applied || err != nil {
+							t.Fatal(applied, err)
+						}
+						b.poll(t)
+						if _, current := b.role(); current <= inc {
+							t.Fatalf("standby did not take over a released incarnation at once: %d", current)
+						}
+						return
+					}
+					// A later valid heartbeat restores the normal wait from its first read.
+					if ok, err := a.agent.store.heartbeat(t.Context(), inc); !ok || err != nil {
+						t.Fatal(ok, err)
+					}
+					b.poll(t)
+					b.pollFor(t, b.agent.cfg.TakeoverWait-time.Nanosecond)
+					if _, current := b.role(); current != 0 {
+						t.Fatalf("standby took over before the wait for the valid heartbeat: %d", current)
+					}
+					b.clock.advance(time.Nanosecond)
+					b.poll(t)
+					if _, current := b.role(); current <= inc {
+						t.Fatalf("standby did not take over after the valid heartbeat's wait: %d", current)
+					}
+				})
 			}
 		}
 	})

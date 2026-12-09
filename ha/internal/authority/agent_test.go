@@ -415,7 +415,8 @@ func TestAuthority(t *testing.T) {
 		if got := f.releasedIncarnation(t); got != 0 {
 			t.Fatalf("released incarnation %d before the last published deadline", got)
 		}
-		f.clock.now.Store(until)
+		// The proxy's gates close within FenceSlack after its deadline.
+		f.clock.now.Store(until + int64(config.FenceSlack))
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -437,6 +438,7 @@ func TestAuthority(t *testing.T) {
 
 		f.clock.now.Store(deadline)
 		f.agent.publish()
+		f.clock.advance(config.FenceSlack)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		if err := f.agent.Shutdown(ctx); err == nil {
