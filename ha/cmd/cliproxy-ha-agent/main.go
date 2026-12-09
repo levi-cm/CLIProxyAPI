@@ -53,6 +53,10 @@ func run(ctx context.Context, args []string) error {
 	if retire {
 		return status.Retire(ctx, cfg)
 	}
+	// A marker left by an earlier retire would end the proxy's preStop wait early.
+	if errMarker := os.Remove(status.RetiredMarker(cfg)); errMarker != nil && !errors.Is(errMarker, os.ErrNotExist) {
+		slog.Warn("retire_marker_cleanup_failed", "error", errMarker.Error())
+	}
 	store, err := authority.NewStore(cfg)
 	if err != nil {
 		return err

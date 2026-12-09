@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -52,6 +53,9 @@ func New(tokenFile string, agent *authority.Agent, handovers *handover.Manager, 
 		}{agent.Status(), gatewayCounters()})
 	})
 	mux.HandleFunc("POST /v1/retire", func(w http.ResponseWriter, r *http.Request) {
+		// The retire command reports how its handover ended. Its own output stays
+		// in the preStop hook, so this puts the outcome in the agent log.
+		slog.Info("retire_received", "handover", reportedHandover(r.URL.Query().Get("handover")))
 		if errRetire := agent.Retire(r.Context()); errRetire != nil {
 			write(w, http.StatusServiceUnavailable, map[string]string{"error": "retire_unconfirmed"})
 			return
