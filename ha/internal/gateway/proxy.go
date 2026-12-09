@@ -77,13 +77,37 @@ func (g *Gateway) serveProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	proxy := httputil.ReverseProxy{Transport: transport, FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) { p.Out.Host = p.In.URL.Host; p.Out.URL.RawQuery = p.In.URL.RawQuery },
-		// Only the gateway may tag a refusal.
-		ModifyResponse: func(resp *http.Response) error { resp.Header.Del(egressRefusedHeader); return nil },
+		ModifyResponse: func(resp *http.Response) error {
+			// Only the gateway may tag a refusal.
+			resp.Header.Del(egressRefusedHeader)
+			// An upgrade keeps its body, which must stay an io.ReadWriteCloser.
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				resp.Body = &watchedBody{ReadCloser: resp.Body, gateway: g, session: s}
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
 			g.failed(w, r, s)
 		},
 	}
 	proxy.ServeHTTP(w, r.WithContext(s.ctx))
+}
+
+// watchedBody reports the first failed read of a provider response body.
+type watchedBody struct {
+	io.ReadCloser
+	gateway *Gateway
+	session *session
+	failed  bool
+}
+
+func (b *watchedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && !b.failed {
+		b.failed = true
+		b.gateway.readFailed(b.session, err)
+	}
+	return n, err
 }
 
 // failed answers a request whose upstream exchange failed: the refusal when

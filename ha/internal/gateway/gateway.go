@@ -4,6 +4,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -21,7 +22,25 @@ type Config struct {
 	StandbyAllow       []string
 	RevalidateInterval time.Duration
 	FenceGrace         time.Duration
+	// Logger receives the gateway's diagnostics; nil uses slog.Default().
+	Logger *slog.Logger
 }
+
+// Who closed a session's upstream connection first. A failed read of a
+// provider body reports it, so a cut stream names its closer.
+const (
+	closerNone      = "none"
+	closerFence     = "fence"
+	closerShutdown  = "shutdown"
+	closerFinish    = "finish"
+	closerTransport = "transport"
+)
+
+var closers = [...]string{closerNone, closerFence, closerShutdown, closerFinish, closerTransport}
+
+// readErrorLogGap is the shortest gap between two warnings for failed
+// provider body reads; the next warning reports how many it suppressed.
+const readErrorLogGap = int64(time.Second)
 
 type Gateway struct {
 	cfg   Config
@@ -43,6 +62,9 @@ type Gateway struct {
 	refusedFenced    int64
 	closedOnFence    int64
 	revalidateErrors int64
+	// Provider body reads that failed with an error other than EOF, by closer.
+	readErrors                       map[string]int64
+	readErrorLogAfter, readErrorsHid int64
 }
 
 type session struct {
@@ -53,6 +75,17 @@ type session struct {
 	// committed: bytes went upstream or the tunnel was answered, so the
 	// client can no longer get a refusal. Guarded by Gateway.mu.
 	committed bool
+	// closer is the first closer of the upstream connection and lastWriteErr
+	// the last failed upstream write or commit. Diagnostics only, guarded by
+	// Gateway.mu.
+	closer, lastWriteErr string
+}
+
+// closeBy records the first closer. The caller holds Gateway.mu.
+func (s *session) closeBy(closer string) {
+	if s.closer == "" {
+		s.closer = closer
+	}
 }
 
 func New(cfg Config, auth Authority, nowBoottimeNs func() int64) *Gateway {
@@ -67,8 +100,9 @@ func New(cfg Config, auth Authority, nowBoottimeNs func() int64) *Gateway {
 	}
 	g := &Gateway{
 		cfg: cfg, auth: auth, now: nowBoottimeNs,
-		active: make(map[*session]struct{}),
-		allow:  make(map[string]bool),
+		active:     make(map[*session]struct{}),
+		allow:      make(map[string]bool),
+		readErrors: make(map[string]int64),
 	}
 	for _, entry := range cfg.StandbyAllow {
 		entry = strings.ToLower(strings.TrimSpace(entry))
@@ -83,7 +117,7 @@ func New(cfg Config, auth Authority, nowBoottimeNs func() int64) *Gateway {
 func (g *Gateway) CountersMap() map[string]int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return map[string]int64{
+	m := map[string]int64{
 		"open":              int64(len(g.active)),
 		"accepted":          g.accepted,
 		"refused_standby":   g.refusedStandby,
@@ -91,14 +125,57 @@ func (g *Gateway) CountersMap() map[string]int64 {
 		"closed_on_fence":   g.closedOnFence,
 		"revalidate_errors": g.revalidateErrors,
 	}
+	for _, closer := range closers {
+		m["upstream_read_errors_"+closer] = g.readErrors[closer]
+	}
+	return m
+}
+
+func (g *Gateway) log() *slog.Logger {
+	if g.cfg.Logger != nil {
+		return g.cfg.Logger
+	}
+	return slog.Default()
+}
+
+// readFailed counts a provider body read that failed with an error other than
+// EOF, by the session's closer. It warns at most once per readErrorLogGap; a
+// read cancelled with its request is logged at debug level only.
+func (g *Gateway) readFailed(s *session, err error) {
+	g.mu.Lock()
+	closer := s.closer
+	if closer == "" {
+		closer = closerNone
+	}
+	g.readErrors[closer]++
+	lastWrite, contextErr := s.lastWriteErr, ""
+	if errCtx := s.ctx.Err(); errCtx != nil {
+		contextErr = errCtx.Error()
+	}
+	level, suppressed := slog.LevelDebug, int64(0)
+	if !errors.Is(err, context.Canceled) {
+		now := g.now()
+		if now < g.readErrorLogAfter {
+			g.readErrorsHid++
+			g.mu.Unlock()
+			return
+		}
+		level, suppressed = slog.LevelWarn, g.readErrorsHid
+		g.readErrorLogAfter, g.readErrorsHid = now+readErrorLogGap, 0
+	}
+	g.mu.Unlock()
+	g.log().Log(context.Background(), level, "gateway_upstream_read_error", "incarnation", s.inc,
+		"closer", closer, "context_error", contextErr, "last_write_error", lastWrite, "error", err.Error(),
+		"suppressed", suppressed)
 }
 
 // closeLocked also covers a dial still in progress. dial rejects a
 // late connection if the session disappeared during the dial. A session
 // that has not committed keeps its downstream, so its handler can still
 // send the refusal.
-func (g *Gateway) closeLocked(s *session) {
+func (g *Gateway) closeLocked(s *session, closer string) {
 	delete(g.active, s)
+	s.closeBy(closer)
 	s.cancel()
 	if s.upstream != nil {
 		_ = s.upstream.Close()
@@ -111,7 +188,7 @@ func (g *Gateway) closeLocked(s *session) {
 func (g *Gateway) fenceExceptLocked(validInc int64) {
 	for s := range g.active {
 		if s.inc != 0 && s.inc != validInc {
-			g.closeLocked(s)
+			g.closeLocked(s, closerFence)
 			g.closedOnFence++
 		}
 	}
@@ -171,7 +248,7 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 		g.mu.Lock()
 		g.stopping = true
 		for s := range g.active {
-			g.closeLocked(s)
+			g.closeLocked(s, closerShutdown)
 		}
 		g.mu.Unlock()
 		_ = server.Close()
@@ -260,6 +337,7 @@ func (g *Gateway) finish(s *session) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.active, s)
+	s.closeBy(closerFinish)
 	s.cancel()
 	if s.upstream != nil {
 		_ = s.upstream.Close()
@@ -297,7 +375,22 @@ func (c upstreamConn) Write(p []byte) (int, error) {
 	}
 	// Never hold the gateway lock across a write. Fence must be able to
 	// close this connection even when the upstream is backpressured.
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.gateway.mu.Lock()
+		c.session.lastWriteErr = err.Error()
+		c.gateway.mu.Unlock()
+	}
+	return n, err
+}
+
+// Close records the transport, or the tunnel, as closer unless the gateway
+// closed the raw connection first.
+func (c upstreamConn) Close() error {
+	c.gateway.mu.Lock()
+	c.session.closeBy(closerTransport)
+	c.gateway.mu.Unlock()
+	return c.Conn.Close()
 }
 
 // commit checks current authority and marks s committed unless it ended.
@@ -308,6 +401,7 @@ func (g *Gateway) commit(s *session) bool {
 		g.refreshLocked()
 	}
 	if _, active := g.active[s]; !active || s.ctx.Err() != nil {
+		s.lastWriteErr = "commit refused: session ended"
 		return false
 	}
 	s.committed = true

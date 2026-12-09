@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -558,5 +559,182 @@ func TestProviderFailureStaysBadGateway(t *testing.T) {
 				t.Fatalf("provider failure answered %d %v", rec.Code, rec.Header())
 			}
 		})
+	}
+}
+
+// records keeps the gateway_upstream_read_error records a test logger receives.
+type records struct {
+	mu   sync.Mutex
+	got  []slog.Record
+	seen chan struct{}
+}
+
+func newRecords() *records                                  { return &records{seen: make(chan struct{}, 16)} }
+func (h *records) Enabled(context.Context, slog.Level) bool { return true }
+func (h *records) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *records) WithGroup(string) slog.Handler            { return h }
+func (h *records) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "gateway_upstream_read_error" {
+		return nil
+	}
+	h.mu.Lock()
+	h.got = append(h.got, r)
+	h.mu.Unlock()
+	select {
+	case h.seen <- struct{}{}:
+	default:
+	}
+	return nil
+}
+func (h *records) list() []slog.Record {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]slog.Record(nil), h.got...)
+}
+func attrs(r slog.Record) map[string]string {
+	m := map[string]string{"level": r.Level.String()}
+	r.Attrs(func(a slog.Attr) bool { m[a.Key] = a.Value.String(); return true })
+	return m
+}
+
+// A fence that cuts a streaming provider body names itself as the closer.
+func TestFencedBodyReadNamesCloser(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, "data: first")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer target.Close()
+	logs := newRecords()
+	a := &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}
+	g, addr, _ := startGateway(t, Config{Logger: slog.New(logs)}, a)
+	proxy, _ := url.Parse("http://" + addr)
+	client := http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}, Timeout: 3 * time.Second}
+	resp, err := client.Get(target.URL + "/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if line, errRead := bufio.NewReader(resp.Body).ReadString('\n'); errRead != nil || line != "data: first\n" {
+		t.Fatalf("stream: %q, %v", line, errRead)
+	}
+	g.Fence()
+	select {
+	case <-logs.seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no read error record after the fence")
+	}
+	got := logs.list()
+	if len(got) != 1 {
+		t.Fatalf("records %v", got)
+	}
+	if m := attrs(got[0]); m["closer"] != closerFence || m["incarnation"] != "1" || m["context_error"] != context.Canceled.Error() {
+		t.Fatalf("record %v", m)
+	}
+	m := g.CountersMap()
+	if m["upstream_read_errors_fence"] != 1 || m["upstream_read_errors_none"]+m["upstream_read_errors_transport"]+
+		m["upstream_read_errors_finish"]+m["upstream_read_errors_shutdown"] != 0 {
+		t.Fatalf("counters %v", m)
+	}
+}
+
+func drain(c net.Conn) {
+	if r, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}
+}
+
+// A provider that drops the connection mid-body is counted once, and a
+// complete body counts nothing.
+func TestProviderBodyDropIsCounted(t *testing.T) {
+	drop := tcpTarget(t, func(c net.Conn) {
+		drain(c)
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"+
+			"Transfer-Encoding: chunked\r\n\r\n6\r\nfirst\n\r\n")
+	})
+	whole := tcpTarget(t, func(c net.Conn) {
+		drain(c)
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	})
+	logs := newRecords()
+	g := New(Config{Logger: slog.New(logs)}, &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}},
+		func() int64 { return 1 })
+	if rec := serveDirect(g, http.MethodPost, whole, nil); rec.Code != http.StatusOK || rec.Body.String() != "ok" {
+		t.Fatalf("complete body %d %q", rec.Code, rec.Body.String())
+	}
+	func() {
+		defer func() { _ = recover() }() // ReverseProxy aborts the handler after a body copy error.
+		serveDirect(g, http.MethodPost, drop, nil)
+	}()
+	m := g.CountersMap()
+	total := int64(0)
+	for _, closer := range closers {
+		total += m["upstream_read_errors_"+closer]
+	}
+	if total != 1 || m["upstream_read_errors_fence"] != 0 {
+		t.Fatalf("counters %v", m)
+	}
+	if got := logs.list(); len(got) != 1 || attrs(got[0])["level"] != "WARN" {
+		t.Fatalf("records %v", got)
+	}
+}
+
+// The first closer wins, a refused commit is kept as the last write error,
+// and warnings are rate-limited on the gateway clock while cancelled reads
+// only reach debug level.
+func TestCloserAndReadErrorLog(t *testing.T) {
+	var now atomic.Int64
+	now.Store(1)
+	logs := newRecords()
+	g := New(Config{Logger: slog.New(logs)}, &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}, now.Load)
+	admit := func() *session {
+		s := g.admit(httptest.NewRequest(http.MethodPost, "http://198.51.100.1/v1", nil), "198.51.100.1", "80")
+		if s == nil {
+			t.Fatal("not admitted")
+		}
+		return s
+	}
+	pipe := func(s *session) upstreamConn {
+		c, peer := net.Pipe()
+		t.Cleanup(func() { _ = peer.Close() })
+		g.mu.Lock()
+		s.upstream = c
+		g.mu.Unlock()
+		return upstreamConn{Conn: c, gateway: g, session: s}
+	}
+	fenced, byTransport, finished := admit(), admit(), admit()
+	fencedConn := pipe(fenced)
+	_ = pipe(byTransport).Close()
+	g.finish(finished)
+	g.Fence()
+	g.finish(fenced)
+	g.finish(byTransport)
+	if fenced.closer != closerFence || byTransport.closer != closerTransport || finished.closer != closerFinish {
+		t.Fatalf("closers %q %q %q", fenced.closer, byTransport.closer, finished.closer)
+	}
+	if _, err := fencedConn.Write([]byte("x")); !errors.Is(err, context.Canceled) || fenced.lastWriteErr == "" {
+		t.Fatalf("write after fence: %v, last write error %q", err, fenced.lastWriteErr)
+	}
+
+	closed := errors.New("use of closed network connection")
+	g.readFailed(fenced, closed)           // warns
+	g.readFailed(fenced, closed)           // suppressed
+	g.readFailed(fenced, context.Canceled) // debug, not rate-limited
+	now.Add(readErrorLogGap)
+	g.readFailed(byTransport, closed) // warns and reports one suppressed
+	got := logs.list()
+	if len(got) != 3 {
+		t.Fatalf("records %v", got)
+	}
+	first, debug, last := attrs(got[0]), attrs(got[1]), attrs(got[2])
+	if first["level"] != "WARN" || first["closer"] != closerFence || first["last_write_error"] == "" ||
+		first["suppressed"] != "0" || debug["level"] != "DEBUG" || last["level"] != "WARN" ||
+		last["closer"] != closerTransport || last["suppressed"] != "1" {
+		t.Fatalf("records %v %v %v", first, debug, last)
+	}
+	if m := g.CountersMap(); m["upstream_read_errors_fence"] != 3 || m["upstream_read_errors_transport"] != 1 ||
+		m["open"] != 0 {
+		t.Fatalf("counters %v", m)
 	}
 }

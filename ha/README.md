@@ -29,3 +29,9 @@ for the proxy's preStop hook. See `ops/ha-lab/README.md` for the timing budget.
 
 The agent binds the gateway listener before campaigning. A local fence closes
 writer tunnels before the agent revokes the lease or completes a transfer.
+When a provider response body fails to read with an error other than EOF,
+the gateway counts it as `upstream_read_errors_<closer>` in the status
+counters. The closer is whoever closed the upstream socket first: `fence`,
+`shutdown`, `finish`, `transport` (the HTTP transport or tunnel), or `none`.
+It logs `gateway_upstream_read_error` at most once per second, and at debug
+level when the request itself was cancelled.
