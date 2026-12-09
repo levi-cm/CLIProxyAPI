@@ -377,6 +377,10 @@ type Admission struct {
 	counted bool
 	fenced  bool
 	done    bool
+	// Upstream attempt outcomes; see refusal.go.
+	refused        bool
+	reached        bool
+	refreshRefused bool
 }
 
 // Admit registers a request with Gate H. In enforce mode it refuses with
@@ -402,7 +406,8 @@ func (c *Client) Admit(parent context.Context) (*Admission, error) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	c.nextID++
-	a := &Admission{c: c, id: c.nextID, ctx: ctx, cancel: cancel, counted: true}
+	a := &Admission{c: c, id: c.nextID, cancel: cancel, counted: true}
+	a.ctx = context.WithValue(ctx, admissionKey{}, a)
 	c.requests[a.id] = a
 	c.admitted.Add(1)
 	c.mu.Unlock()
