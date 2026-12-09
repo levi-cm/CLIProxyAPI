@@ -22,6 +22,8 @@ SAFETY = (
     "acquired the expired lease", "Unexpected authority history", "changed etcd authority",
     "No A proxy fence observed", "outside its observed writer window", "without a deletion",
     "not a fresh lease-backed key", "incarnation went backwards", "served incarnation", "double serving",
+    # Heartbeat build: a history that mixes builds, or an entry rewritten in place.
+    "mixes lease-backed", "rewritten in place",
     # Restoration invariant: exactly one writer plus one reachable standby.
     "Restored serving state disagrees", "No authority key at the end", "does not report writer with the current",
     "is not a reachable standby", "etcd names", "Serving proxies",

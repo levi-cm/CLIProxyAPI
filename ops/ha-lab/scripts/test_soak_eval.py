@@ -56,6 +56,8 @@ class ClassifyTests(unittest.TestCase):
             "Site a served incarnation 10 while site b served incarnation 12": "safety",
             "Restored serving state disagrees with etcd or agent status": "safety",
             "Site b is not a reachable standby": "safety",
+            "etcd history mixes lease-backed and heartbeat authority entries": "safety",
+            "Authority entry for a was rewritten in place": "safety",
             "Recovery exceeded 2 s": "target",
             "Pod deletion recovery exceeded 3 s": "target",
             "Handover client loop recorded 2 failed or unattributed requests": "target",
