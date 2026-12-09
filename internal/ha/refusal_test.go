@@ -40,6 +40,8 @@ func TestEgressRefusedRecognisesOnlyGatewayRefusals(t *testing.T) {
 	}{
 		{"connect reason phrase", 0, `Post "https://provider.invalid/v1": ` + ha.EgressRefusedReason, nil, true},
 		{"gateway unreachable", 0, `Post "http://provider.invalid/v1": proxyconnect tcp: dial tcp 127.0.0.1:18080: connect: connection refused`, nil, true},
+		{"gateway unreachable via proxyutil", 0, "dial HTTP proxy failed: dial tcp 127.0.0.1:18080: connect: connection refused", nil, true},
+		{"connect refusal via proxyutil", 0, "proxy CONNECT returned status 503 " + ha.EgressRefusedReason, nil, true},
 		{"tagged 503", http.StatusServiceUnavailable, "", tagged("1"), true},
 		{"other transport error", 0, "read: connection reset by peer", nil, false},
 		{"untagged 503", http.StatusServiceUnavailable, ha.EgressRefusedReason, nil, false},

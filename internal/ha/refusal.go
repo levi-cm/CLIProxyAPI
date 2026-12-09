@@ -41,11 +41,14 @@ func WithAdmissionFrom(ctx, from context.Context) context.Context {
 
 // EgressRefused reports whether a failed upstream attempt is the egress
 // gateway's refusal or a failed dial to the gateway: no provider saw it.
-// status is the attempt's HTTP status, 0 for a transport error.
+// status is the attempt's HTTP status, 0 for a transport error. A failed
+// proxy dial reads "proxyconnect" from net/http and "dial HTTP proxy failed"
+// from sdk/proxyutil.
 func EgressRefused(status int, message string, headers http.Header) bool {
 	switch status {
 	case 0:
-		return strings.Contains(message, EgressRefusedReason) || strings.Contains(message, "proxyconnect")
+		return strings.Contains(message, EgressRefusedReason) || strings.Contains(message, "proxyconnect") ||
+			strings.Contains(message, "dial HTTP proxy failed")
 	case http.StatusServiceUnavailable:
 		return headers.Get(EgressRefusedHeader) == "1"
 	default:
