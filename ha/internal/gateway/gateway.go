@@ -31,7 +31,7 @@ type Gateway struct {
 
 	mu sync.Mutex
 	// Fence requires a new snapshot. A linearizable mismatch retires the
-	// incarnation itself, even if local renewals keep extending its deadline.
+	// incarnation itself, even if local heartbeats keep extending its deadline.
 	fencedInc, fencedUntil int64
 	retiredInc             int64
 	writerInc              int64
@@ -106,9 +106,18 @@ func (g *Gateway) closeLocked(s *session) {
 func (g *Gateway) fenceExceptLocked(validInc int64) {
 	for s := range g.active {
 		if s.inc != 0 && s.inc != validInc {
+			discardUnsent(s.upstream)
 			g.closeLocked(s)
 			g.closedOnFence++
 		}
+	}
+}
+
+// discardUnsent makes Close reset the connection, so the kernel drops bytes
+// still queued for the provider instead of sending them after the fence.
+func discardUnsent(c net.Conn) {
+	if tcp, ok := c.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
 	}
 }
 
