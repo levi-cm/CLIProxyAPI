@@ -579,7 +579,7 @@ func fableTarget(in Input) (*Claim, string) {
 			continue
 		}
 		c := candidate{account: a, grant: g, score: math.Floor(weekly / 10), reset: a.Fable.ResetAt}
-		if until := a.Weekly.ResetAt.Sub(now); until < RefillTime {
+		if until := a.Weekly.ResetAt.Sub(now); !a.Weekly.ResetAt.IsZero() && until < RefillTime {
 			c.tier, c.score = 1, -math.Round(until.Minutes())
 		}
 		cands = append(cands, c)
@@ -645,7 +645,8 @@ func expiryTarget(in Input) *Claim {
 }
 
 // spendEarly reports a grant to spend before its last call: the window it
-// restores is used up now and renews only after the grant ends, so the grant
+// restores is used up now (at least TargetMinUsed on a fresh read; a provider
+// exhaustion flag alone is not enough) and renews only after the grant ends, so the grant
 // cannot help a later window, and spent at its last call its refill would be
 // usable for much less time than now. A grant whose window renews long after
 // it ends is kept: spending it early would only take load from accounts whose
@@ -653,14 +654,14 @@ func expiryTarget(in Input) *Claim {
 // judged on it, else on the Fable window.
 func spendEarly(a Account, g Grant, now time.Time) bool {
 	if g.ClearsWeek {
-		return earlyWindow(a, g, WindowWeekly, a.Weekly, now)
+		return earlyWindow(g, a.Weekly, now)
 	}
 	// Restored Fable allowance also draws the weekly window.
-	return g.ClearsFable && a.Weekly.fresh(now) && a.Weekly.left() >= HeadroomThreshold && earlyWindow(a, g, WindowFable, a.Fable, now)
+	return g.ClearsFable && a.Weekly.fresh(now) && a.Weekly.left() >= HeadroomThreshold && earlyWindow(g, a.Fable, now)
 }
 
-func earlyWindow(a Account, g Grant, name string, w Window, now time.Time) bool {
-	return w.Current(now) && exhausted(a, name, w) && endsWithin(g, w) && gain(g, w, now) >= EarlyGain
+func earlyWindow(g Grant, w Window, now time.Time) bool {
+	return w.Current(now) && w.Used >= TargetMinUsed && endsWithin(g, w) && gain(g, w, now) >= EarlyGain
 }
 
 // LastCallUsable reports whether grant g on account a may be spent by the last

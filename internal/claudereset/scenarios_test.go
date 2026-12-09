@@ -302,6 +302,13 @@ func TestDecember2026MonthlyResetsGoInTheLastCall(t *testing.T) {
 	if plan := Decide(Input{Now: now, Accounts: fleet}); plan.Claim != nil {
 		t.Fatalf("now: claim = %+v, want none", plan.Claim)
 	}
+	// Not even if C were used up right now: kept, its grant still refills C
+	// for 17 hours at the last call (gain 0.61, below EarlyGain).
+	fleet[2].Weekly.Used = 100
+	if plan := Decide(Input{Now: now, Accounts: fleet}); plan.Claim != nil {
+		t.Fatalf("C used up now: claim = %+v, want none", plan.Claim)
+	}
+	fleet[2].Weekly.Used = 73
 	// C runs out early tomorrow, while A still has room.
 	early := at("2026-12-10 06:00")
 	for i := range fleet {

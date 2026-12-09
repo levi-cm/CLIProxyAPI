@@ -326,8 +326,8 @@ cases:
   force-account, usage, backoff); only the provider's own conditions, or an
   unresolved claim on that grant, stop it. Inventory reads speed up 24 hours
   ahead.
-- **Early expiry.** A grant whose window is used up now (≥ 95%, on a fresh
-  verified read) and renews only after the grant ends is spent at once,
+- **Early expiry.** A grant whose window is used up now (≥ 95% on a fresh
+  verified read; a provider exhaustion flag alone is not enough) and renews only after the grant ends is spent at once,
   without fleet need, when kept for its last call its refill would last under
   about 14 hours (it gains at least 0.7 of a refill by going now). An account
   at 75% or more is read every 5 minutes for it. Grants whose last-call
@@ -500,5 +500,5 @@ keep the request path simple:
   that a reset does not move the window's renewal time. When several accounts'
   grants interact, spending one can keep another account from running out
   before its own grant expires; in about 10% of simulated runs this loses up
-  to about half an account's week compared with the replaced rules (they win
-  in about 20%, and on average the new rules serve about 10 points more).
+  to about one account's week compared with the replaced rules (they win in
+  about 22%, and on average the new rules serve about 11 points more).

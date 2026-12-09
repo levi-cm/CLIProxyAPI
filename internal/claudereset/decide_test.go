@@ -458,11 +458,12 @@ func TestLastCallPendingIsPerGrant(t *testing.T) {
 // refill, while the lasting one can restore a whole later week.
 func TestExpiringGrantPrecedesNeed(t *testing.T) {
 	fleet := []Account{
-		account("a", 100, 3*24*time.Hour, 0, weeklyGrant("expiring", testNow.Add(2*24*time.Hour))),
+		// a renews 5 hours after its grant ends, so the grant goes early.
+		account("a", 100, 53*time.Hour, 0, weeklyGrant("expiring", testNow.Add(2*24*time.Hour))),
 		account("b", 99, 5*24*time.Hour, 0, weeklyGrant("long-lived", testNow.Add(30*24*time.Hour))),
 	}
 	plan := Decide(Input{Now: testNow, Accounts: fleet, ClaudeDemandAt: testNow})
-	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.GrantID != "expiring" {
+	if plan.Claim == nil || plan.Claim.AccountID != "a" || plan.Claim.GrantID != "expiring" || plan.Claim.Trigger != TriggerExpiry {
 		t.Fatalf("claim = %+v, want the expiring grant on a before b's lasting one", plan.Claim)
 	}
 }
@@ -520,5 +521,28 @@ func TestManualUsableIgnoresTheWindowNotTheProvider(t *testing.T) {
 	g.ResetsLeft = 1
 	if ManualUsable(a, g, g.EndsAt) {
 		t.Fatal("manual claim allowed at the grant's end")
+	}
+}
+
+// Early expiry needs the window's own reading at the limit: a provider
+// exhaustion flag on a read showing allowance open is not enough.
+func TestEarlyExpiryNeedsAUsedUpReading(t *testing.T) {
+	a := account("a", 60, 53*time.Hour, 0, weeklyGrant("full", testNow.Add(2*24*time.Hour)))
+	a.Exhausted = []string{WindowWeekly}
+	if plan := Decide(Input{Now: testNow, Accounts: []Account{a}}); plan.Claim != nil {
+		t.Fatalf("claim = %+v, want none at 60%% used", plan.Claim)
+	}
+}
+
+// An unknown weekly renewal never counts as renewing soon in Fable need.
+func TestFableNeedIgnoresUnknownWeeklyRenewal(t *testing.T) {
+	fleet := []Account{
+		account("a", 50, 3*24*time.Hour, 100, fableGrant("fable", month())),
+		account("b", 85, 3*24*time.Hour, 100, fableGrant("fable", month())),
+	}
+	fleet[1].Weekly.ResetAt = time.Time{}
+	plan := Decide(Input{Now: testNow, Accounts: fleet, FableDemandAt: testNow})
+	if plan.Claim == nil || plan.Claim.AccountID != "a" {
+		t.Fatalf("claim = %+v, want a (most weekly left; b's weekly renewal is unknown)", plan.Claim)
 	}
 }
