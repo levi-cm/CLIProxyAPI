@@ -347,10 +347,13 @@ def r7(ev, m, undo, post):
         raise RuntimeError("No single running site B pod")
     before = fix1.pod_state(pod)
     entry = lab.authority()["entry"]
+    m["extra"]["B agent restarts before the kill"] = str(before["agent"]["restarts"])
     fault_start(m)
     fix1.signal_agent(pod, "KILL")
+    # Kubelet delays each restart of a container that keeps failing: 10 s, doubling up to 300 s,
+    # and the delay resets only after 10 minutes of running. Repeated runs reach that cap.
     lab.wait_for(lambda: (quiet(lambda: fix1.pod_state(pod)["agent"]["restarts"]) or 0) > before["agent"]["restarts"],
-                 60, "B agent container restart")
+                 330, "B agent container restart")
     m["extra"]["B agent restarted after (s)"] = f"{since(m['fault_ns']):.1f}"
     lab.wait_for(lambda: quiet(back_as_standby, "b", "a"), 90, "B back as an eligible standby")
     m["extra"]["B eligible standby after (s)"] = f"{since(m['fault_ns']):.1f}"
