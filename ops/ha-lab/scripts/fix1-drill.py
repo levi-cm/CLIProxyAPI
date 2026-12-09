@@ -3,7 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -23,6 +23,11 @@ DRILLS = {"pod-delete": 5, "websocket-idle": 5, "websocket-active": 1,
           "agent-loss": 5, "cpu-stall": 10, "relay-fence": 5}
 KEY = os.environ["LAB_CLIENT_KEY"]
 AGENT = "/usr/local/bin/cliproxy-ha-agent"
+AUTH_DIR = "/var/lib/cliproxy/auth"
+# Proxy log lines that may indicate a credential-state change or a gateway 403.
+CREDENTIAL_LOG = re.compile(r"egress refused|cooldown|cooling|auth_unavailable|unavailable|disabled|"
+                            r"quota|suspend|retry.after|\b403\b|\b502\b", re.IGNORECASE)
+HANDBACK = False
 
 
 def source(snapshot, site):
@@ -111,6 +116,94 @@ def monitor_provider(stop, observations):
         except RuntimeError:
             pass
         stop.wait(0.075)
+
+
+def direct_request():
+    """One chat request straight to A's proxy, keeping the status and the HA headers."""
+    body = json.dumps({"model": "lab-small", "messages": [{"role": "user", "content": "fixture"}], "max_tokens": 1})
+    row = {"start_ns": boottime_ns()}
+    connection = HTTPConnection(lab.SITES["a"], 8317, timeout=5)
+    try:
+        connection.request("POST", "/v1/chat/completions", body, {
+            "Authorization": f"Bearer {KEY}", "Content-Type": "application/json", "X-Fake-Delay-Ms": "0"})
+        response = connection.getresponse()
+        payload = response.read(4096)
+        row.update(status=response.status, not_admitted=response.getheader("X-CLIProxy-Not-Admitted"),
+                   retry_after=response.getheader("Retry-After"))
+        if response.status != 200:
+            row["body"] = payload[:300].decode(errors="replace")
+    except (OSError, HTTPException) as exc:
+        row.update(status=0, error=str(exc) or type(exc).__name__)
+    finally:
+        connection.close()
+    row["end_ns"] = boottime_ns()
+    return row
+
+
+def monitor_direct(stop, observations):
+    while not stop.is_set():
+        observations.append(direct_request())
+        stop.wait(0.1)
+
+
+def auth_dir(pod):
+    return lab.run(lab.KUBECTL + ["exec", pod, "-c", "proxy", "--", "ls", "-la", "--time-style=full-iso", AUTH_DIR])
+
+
+def gateway_series(status, fault_ns):
+    """A's gateway counters whenever they changed, relative to the fault."""
+    out, previous = [], None
+    for pair in status:
+        sample = pair.get("a", {})
+        counters = sample.get("body", {}).get("gateway_counters")
+        if counters is not None and counters != previous:
+            out.append({"t_s": round((sample["start_ns"] - fault_ns) / 1e9, 3),
+                        "role": sample["body"].get("role"), "counters": counters})
+            previous = counters
+    return out
+
+
+def m4_summary(result, sampler, direct):
+    """Agent-loss M4 evidence gathered before the handback."""
+    fault_ns, deadline = result["fault_ns"], result.get("old_deadline_ns", 0)
+    m4 = result.setdefault("m4", {})
+    m4["gateway"] = gateway_series(sampler.status, fault_ns)
+    after_deadline = [row for row in m4["gateway"] if row["t_s"] * 1e9 + fault_ns > deadline]
+    m4["gateway_after_deadline"] = after_deadline
+    rows = [row for row in direct if row["start_ns"] >= fault_ns]
+    shapes = {}
+    for row in rows:
+        shape = f"{row['status']} not_admitted={row.get('not_admitted')} retry_after={row.get('retry_after')}"
+        shapes[shape] = shapes.get(shape, 0) + 1
+    m4["direct_a_after_fault"] = shapes
+    m4["direct_a_other_errors"] = [row for row in rows if row["status"] not in (200, 503) or
+                                   (row["status"] == 503 and row.get("not_admitted") != "1")][:20]
+    m4["direct_a_200_after_deadline"] = sum(row["status"] == 200 and row["start_ns"] > deadline for row in rows)
+    failed = [row for row in sampler.traffic if row["ended_ns"] >= fault_ns and (row["status"] != 200 or not row["backend"])]
+    m4["forwarder_failed_after_fault"] = len(failed)
+    m4["forwarder_failed_statuses"] = sorted({row["status"] for row in failed})
+    if m4["direct_a_other_errors"]:
+        result["errors"].append("A answered a refused request with something other than the not-admitted 503")
+
+
+def handback_check(pod, result):
+    """M4 item 6: hand authority back to the same A pod; its first request must succeed."""
+    m4 = result.setdefault("m4", {})
+    m4["auth_dir_outage"] = auth_dir(pod)
+    lab.restore_a()
+    m4["handback_first_request"] = first = direct_request()
+    m4["status_after_handback"] = lab.agent("a")["body"].get("gateway_counters")
+    m4["containers_after_handback"] = state = pod_state(pod)
+    m4["auth_dir_after_handback"] = auth_dir(pod)
+    lines = logs(pod, "proxy", result)
+    m4["proxy_log_lines"] = len(lines)
+    m4["proxy_log_credential_matches"] = [line for line in lines if CREDENTIAL_LOG.search(line)][:50]
+    if first["status"] != 200:
+        result["errors"].append(f"First direct request to A after handback failed (HTTP {first['status']})")
+    if state["proxy"] != result["containers_before"]["proxy"]:
+        result["errors"].append("Proxy container restarted before the handback")
+    if m4["auth_dir_before"] != m4["auth_dir_after_handback"]:
+        result["errors"].append("Auth directory listing changed during the agent-loss trial")
 
 
 def complete_socket(socket):
@@ -388,8 +481,8 @@ def trial(fault, folder):
     folder.mkdir()
     result = {"fault": fault, "errors": [], "clean": False}
     before = after = sampler = None
-    history, readiness, provider_samples = [], [], []
-    pod, follower = None, None
+    history, readiness, provider_samples, direct = [], [], [], []
+    pod, follower, direct_job = None, None, None
     interrupted = False
     with ExitStack() as resources, ThreadPoolExecutor(max_workers=6) as pool:
         try:
@@ -399,6 +492,8 @@ def trial(fault, folder):
             proxy_job = pool.submit(monitor_proxy, sampler.stop, readiness)
             provider_job = (pool.submit(monitor_provider, sampler.stop, provider_samples)
                             if fault == "agent-loss" else None)
+            direct_job = (pool.submit(monitor_direct, sampler.stop, direct)
+                          if fault == "agent-loss" and HANDBACK else None)
             lab.wait_for(lambda: any(row["status"] == 200 and row["backend"] == "a" for row in sampler.traffic),
                          12, "fixture load on A")
             current = lab.authority()
@@ -425,6 +520,8 @@ def trial(fault, folder):
                 relay_retire(result)
             elif fault == "agent-loss":
                 result["containers_before"] = pod_state(pod)
+                if HANDBACK:
+                    result["m4"] = {"auth_dir_before": auth_dir(pod)}
                 sample = lab.agent("a")
                 result["old_deadline_ns"] = lab.observed_deadline(sample)
                 if not result["old_deadline_ns"]:
@@ -462,6 +559,8 @@ def trial(fault, folder):
                 cleanup(proxy_job.result, "Proxy readiness sampler")
                 if provider_job:
                     cleanup(provider_job.result, "Agent-loss provider sampler")
+                if direct_job:
+                    cleanup(direct_job.result, "Direct A prober")
             if follower:
                 if follower.poll() is None:
                     follower.terminate()
@@ -484,6 +583,9 @@ def trial(fault, folder):
                 if before and after and history and sampler:
                     cleanup(lambda: verify_fence(result, sampler, before, after, history, readiness,
                                                  provider_samples, result["initial"]["entry"]["lease"]), "Safety verifier")
+                if fault == "agent-loss" and HANDBACK and sampler:
+                    cleanup(lambda: m4_summary(result, sampler, direct), "M4 summary")
+                    cleanup(lambda: handback_check(pod, result), "Planned handback to the same A pod")
             try:
                 if "fault_ns" in result and fault in ("agent-loss", "relay-fence"):
                     # A gateway refusal can poison the original proxy's fixture
@@ -502,6 +604,7 @@ def trial(fault, folder):
         "result": result, "provider_before": before, "provider_after": after,
         "authority_history": history, "proxy_a": readiness, "provider_samples": provider_samples,
         "agent_status": sampler.status if sampler else [], "traffic": sampler.traffic if sampler else [],
+        "direct_a": direct,
     }, indent=2) + "\n")
     return result, interrupted
 
@@ -510,7 +613,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("drill", choices=(*DRILLS, "all"), default="all", nargs="?")
     parser.add_argument("runs", type=int, nargs="?")
+    parser.add_argument("--handback", action="store_true",
+                        help="agent-loss: probe A directly, then hand back to the same pod before recycling it")
     args = parser.parse_args()
+    global HANDBACK
+    HANDBACK = args.handback
     if args.runs is not None and args.runs < 1:
         parser.error("runs must be positive")
     lab.ADMIN = (Path(os.environ["LAB_FIXTURES"]) / "admin-token").read_text().strip()
@@ -526,6 +633,11 @@ def main():
             result, interrupted = trial(fault, root / f"{fault}-{index + 1:02d}")
             print(json.dumps({key: result[key] for key in ("fault", "errors", "clean", "gap_s",
                                                           "socket_end", "sse_completed") if key in result}), flush=True)
+            if "m4" in result:
+                m4 = result["m4"]
+                print(json.dumps({key: m4.get(key) for key in (
+                    "direct_a_after_fault", "gateway_after_deadline", "forwarder_failed_after_fault",
+                    "handback_first_request", "proxy_log_credential_matches")}, default=str), flush=True)
             failed |= bool(result["errors"])
             if interrupted or not result["clean"]:
                 return 1
