@@ -8,6 +8,7 @@ that invariants.evaluate() checks. Requires the drill.sh environment.
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import subprocess
 import threading
 import time
 
@@ -73,7 +74,7 @@ def settled_topology(maximum=60):
         try:
             state = final_state()
             problems = invariants.final_topology(state["entry"], state["status"], state["readyz"])
-        except RuntimeError as error:
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             state, problems = None, [f"Final state unreadable: {error}"]
         if not problems or time.monotonic() >= end:
             return state, problems
@@ -170,7 +171,7 @@ class Evidence:
             end = lab.authority()
             history = lab.authority_history(self.initial, end)
             exact = True
-        except (RuntimeError, ValueError, KeyError, OSError) as error:
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
             notes.append(f"Exact authority history unavailable ({error}); using sampled history")
             history = [self.initial] + [{"revision": r["revision"], "entry": r["entry"]} for r in self.authority]
             if end:

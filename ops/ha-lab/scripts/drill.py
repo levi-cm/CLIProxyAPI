@@ -105,10 +105,12 @@ def authority(revision=None):
         try:
             raw = json.loads(run(ETCDCTL + args, env=env))
             break
-        except RuntimeError as error:
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            # A host IO stall can also hang etcdctl past run()'s own timeout.
             transient = ("context deadline exceeded", "code = Unavailable", "etcdserver: no leader",
                          "etcdserver: leader changed")
-            if time.monotonic() >= retry_until or not any(s in str(error) for s in transient):
+            timed_out = isinstance(error, subprocess.TimeoutExpired)
+            if time.monotonic() >= retry_until or not (timed_out or any(s in str(error) for s in transient)):
                 raise
             time.sleep(0.1)
     rows = raw.get("kvs", [])
