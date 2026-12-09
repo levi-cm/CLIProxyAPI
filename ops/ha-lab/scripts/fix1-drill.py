@@ -341,6 +341,7 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
             entries = [entry["entry"] for entry in history]
             # A heartbeat build overwrites the silent key. A lease build deletes it first.
             if (not entries or not entries[-1] or entries[-1]["holder"] != "a" or entries[-1]["incarnation"] != replacement or
+                    lab.authority_build(entries) == "mixed" or
                     any(e and (e["holder"] != "a" or e["incarnation"] not in (inc, replacement)) for e in entries)):
                 errors.append("Unexpected authority history during A agent replacement")
             acquired = next((unix_ns(line.split()[0]) for line in result.get("proxy_log", [])

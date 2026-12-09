@@ -94,6 +94,10 @@ def handover(source, target):
     return attempt
 
 
+class HistoryCompacted(RuntimeError):
+    """A historical read hit an etcd compaction, so the evidence cannot be complete."""
+
+
 def etcd_get(key, revision=None):
     args = ["get", key]
     if revision is not None:
@@ -107,6 +111,10 @@ def etcd_get(key, revision=None):
             raw = json.loads(run(ETCDCTL + args, env=env))
             break
         except RuntimeError as error:
+            if "required revision has been compacted" in str(error):
+                raise HistoryCompacted(
+                    f"etcd compacted revision {revision} of {key} before the drill read it, so the "
+                    "authority history is incomplete. Rerun the trial; the lab compacts hourly.") from error
             transient = ("context deadline exceeded", "code = Unavailable", "etcdserver: no leader",
                          "etcdserver: leader changed")
             if time.monotonic() >= retry_until or not any(s in str(error) for s in transient):
@@ -273,6 +281,20 @@ def observed_deadline(sample):
     return None
 
 
+def authority_build(entries):
+    """Name the build that wrote the authority entries: "heartbeat", "lease" or "mixed".
+
+    Heartbeat builds never attach a lease. Lease builds attach one and create the
+    key fresh on every acquisition. Anything else means the sites run different builds.
+    """
+    entries = [entry for entry in entries if entry]
+    if all(entry["lease"] == 0 for entry in entries):
+        return "heartbeat"
+    if all(entry["lease"] != 0 and entry["create_revision"] == entry["mod_revision"] for entry in entries):
+        return "lease"
+    return "mixed"
+
+
 def verify(result, before, after, history, samples, traffic):
     def require(condition, problem):
         if not condition and problem not in result["errors"]:
@@ -285,15 +307,19 @@ def verify(result, before, after, history, samples, traffic):
         if entry != previous:
             transitions.append(entry)
             previous = entry
-    # A heartbeat takeover overwrites A's key (A, B). A handover commit, or the
-    # expiry of a lease-backed key in older builds, deletes it first (A, None, B).
+    build = authority_build(transitions)
+    require(build != "mixed", "etcd history mixes lease-backed and heartbeat authority entries")
+    # A heartbeat build deletes the key only in a committed handover; a takeover
+    # overwrites it (A, B). A lease build deletes it on every change (A, None, B).
+    deleted = build == "lease" or bool(result.get("attempt_id"))
     history_ok = (
-        len(transitions) in (2, 3) and transitions[1:-1] in ([], [None]) and
+        build != "mixed" and len(transitions) >= 2 and transitions[1:-1] == ([None] if deleted else []) and
         transitions[0] and transitions[0]["holder"] == "a" and
         transitions[-1] and transitions[-1]["holder"] == "b" and
         transitions[-1]["incarnation"] > transitions[0]["incarnation"]
     )
-    require(history_ok, "etcd history does not show A, optionally no holder, then a newer B incarnation")
+    require(history_ok, f"etcd history does not show A, {'no holder, ' if deleted else ''}"
+                        f"then a newer B incarnation ({build} build)")
     incarnations = {"a": transitions[0]["incarnation"], "b": transitions[-1]["incarnation"]} if history_ok else {}
     # A and B requests are issued concurrently. Compare only reported writers with valid deadlines.
     saw_writer = set()
