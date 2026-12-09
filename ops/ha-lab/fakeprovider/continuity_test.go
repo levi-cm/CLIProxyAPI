@@ -260,11 +260,11 @@ func TestRequestLogAndReset(t *testing.T) {
 	send(p, keyTwo, "POST", "/v1/chat/completions", `{"model":"fake-small"}`, nil)
 	all := decode(t, send(p, "", "GET", "/_fake/requests", "", nil))
 	entries := all["requests"].([]any)
-	if len(entries) != 2 || all["last_seq"] != float64(2) {
+	if len(entries) != 2 || all["last_index"] != float64(2) {
 		t.Fatalf("unexpected log: %v", all)
 	}
 	first := entries[0].(map[string]any)
-	if first["seq"] != float64(1) || first["key"] != keyOne || first["prompt_cache_key"] != "conv-1" ||
+	if first["index"] != float64(1) || first["seq"] != float64(1) || first["key"] != keyOne || first["prompt_cache_key"] != "conv-1" ||
 		first["session_id"] != "session-1" || first["response_id"] != "resp_fixture_1" || first["status"] != float64(200) {
 		t.Errorf("unexpected first entry: %v", first)
 	}
@@ -291,6 +291,32 @@ func TestRequestLogAndReset(t *testing.T) {
 	}
 	if stats := keyStatsOf(t, p, keyOne); stats.Requests != 1 || stats.Status429 != 1 {
 		t.Errorf("counters not reset: %+v", stats)
+	}
+}
+
+func TestRequestLogPagesByCompletion(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0)
+	p := newTestProvider(&clock)
+	// A long stream that arrived first (seq 1) finishes after seq 2.
+	p.finish(requestInfo{id: "2", key: keyTwo, at: clock, note: &requestNote{}}, "/v1/chat/completions", 200)
+	page := decode(t, send(p, "", "GET", "/_fake/requests?limit=1", "", nil))
+	if page["last_index"] != float64(1) || len(page["requests"].([]any)) != 1 {
+		t.Fatalf("unexpected first page: %v", page)
+	}
+	p.finish(requestInfo{id: "1", key: keyOne, at: clock, note: &requestNote{}}, "/v1/responses", 200)
+	next := decode(t, send(p, "", "GET", "/_fake/requests?after=1", "", nil))
+	entries := next["requests"].([]any)
+	if len(entries) != 1 || next["last_index"] != float64(2) {
+		t.Fatalf("unexpected second page: %v", next)
+	}
+	if entry := entries[0].(map[string]any); entry["seq"] != float64(1) || entry["index"] != float64(2) {
+		t.Errorf("late finisher missing from the page: %v", entry)
+	}
+	// The completion index survives a counter reset.
+	send(p, "", "POST", "/_fake/reset", "", nil)
+	send(p, keyOne, "GET", "/v1/models", "", nil)
+	if after := decode(t, send(p, "", "GET", "/_fake/requests?after=2", "", nil)); after["last_index"] != float64(3) {
+		t.Errorf("index restarted after reset: %v", after)
 	}
 }
 

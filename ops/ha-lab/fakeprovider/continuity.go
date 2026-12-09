@@ -64,8 +64,11 @@ type requestNote struct {
 	ErrorCode          string `json:"error_code,omitempty"`
 }
 
-// requestEntry is one line of the recent-request log.
+// requestEntry is one line of the recent-request log. Entries are appended
+// when a request finishes, so Index (completion order) is the paging cursor;
+// Seq is the arrival order and can be out of order in the log.
 type requestEntry struct {
+	Index    uint64 `json:"index"`
 	Seq      uint64 `json:"seq"`
 	AtUnixNS int64  `json:"at_unix_ns"`
 	DoneNS   int64  `json:"done_unix_ns"`
@@ -138,7 +141,8 @@ func (p *provider) finish(req requestInfo, path string, status int) {
 		stats.Status2xx++
 	}
 	seq, _ := strconv.ParseUint(req.id, 10, 64)
-	entry := requestEntry{Seq: seq, AtUnixNS: req.at.UnixNano(), DoneNS: p.now().UnixNano(),
+	p.logged++
+	entry := requestEntry{Index: p.logged, Seq: seq, AtUnixNS: req.at.UnixNano(), DoneNS: p.now().UnixNano(),
 		Key: req.key, Source: req.source, Path: path, Status: status, requestNote: *req.note}
 	if len(p.log) < maxRequestLog {
 		p.log = append(p.log, entry)
@@ -394,7 +398,8 @@ func tokenMatches(token, key string) bool {
 	return subtle.ConstantTimeCompare(body[25:41], keyTag(key)) == 1
 }
 
-// requests handles GET /_fake/requests?after=SEQ&limit=N.
+// requests handles GET /_fake/requests?after=INDEX&limit=N. The cursor is the
+// completion index; last_index lower than a reader's cursor means a restart.
 func (p *provider) requests(w http.ResponseWriter, r *http.Request) {
 	after, errAfter := parseQueryUint(r, "after", 0)
 	limit, errLimit := parseQueryUint(r, "limit", maxRequestLog)
@@ -405,14 +410,17 @@ func (p *provider) requests(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	out := make([]requestEntry, 0)
 	for _, entry := range p.log {
-		if entry.Seq > after && uint64(len(out)) < limit {
+		if entry.Index > after && uint64(len(out)) < limit {
 			out = append(out, entry)
 		}
 	}
-	last := p.next
+	last := p.logged
+	if n := len(out); n > 0 && uint64(n) == limit {
+		last = out[n-1].Index
+	}
 	epoch := p.data.Epoch
 	p.mu.Unlock()
-	writeJSON(w, http.StatusOK, object{"requests": out, "last_seq": last, "epoch": epoch})
+	writeJSON(w, http.StatusOK, object{"requests": out, "last_index": last, "epoch": epoch})
 }
 
 func parseQueryUint(r *http.Request, name string, fallback uint64) (uint64, error) {

@@ -50,8 +50,10 @@ type provider struct {
 	keys map[string]*keyState
 	log  []requestEntry
 	next uint64
-	now  func() time.Time
-	wait func(context.Context, time.Duration) bool
+	// logged counts appended log entries; it survives resets so readers can page.
+	logged uint64
+	now    func() time.Time
+	wait   func(context.Context, time.Duration) bool
 }
 
 func newProvider() *provider {
