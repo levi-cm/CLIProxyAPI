@@ -27,6 +27,7 @@ const refusalModel = "fixture-model"
 // test controls on a virtual boottime clock.
 type egress struct {
 	gw    *gateway.Gateway
+	addr  string
 	url   string
 	now   atomic.Int64
 	mu    sync.Mutex
@@ -68,8 +69,22 @@ func startEgress(t *testing.T) *egress {
 			t.Error(err)
 		}
 	})
-	e.url = "http://" + ln.Addr().String()
+	e.addr = ln.Addr().String()
+	e.url = "http://" + e.addr
 	return e
+}
+
+// installWriter makes this proxy the writer for an hour, with the egress
+// gateway at gatewayAddr.
+func installWriter(t *testing.T, gatewayAddr string) (*proxy.Client, *hatest.FakeClock) {
+	t.Helper()
+	clock := hatest.NewFakeClock()
+	client := proxy.New(proxy.Options{Clock: clock, EgressGateway: gatewayAddr})
+	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
+	prev := proxy.Default()
+	proxy.SetDefault(client)
+	t.Cleanup(func() { proxy.SetDefault(prev) })
+	return client, clock
 }
 
 type countingStore struct{ saves atomic.Int32 }
@@ -143,12 +158,8 @@ func (c *credential) requireAvailable(t *testing.T) {
 // request must be reported as not admitted so another site can replay it, and
 // the credential must serve again as soon as authority returns.
 func TestLapsedEgressGrantLeavesCredentialAvailable(t *testing.T) {
-	clock := hatest.NewFakeClock()
-	client := proxy.New(proxy.Options{Clock: clock})
-	client.ApplyAuthority(hatest.WriterAuthority(clock, 1, 1, time.Hour))
-	prev := proxy.Default()
-	proxy.SetDefault(client)
-	t.Cleanup(func() { proxy.SetDefault(prev) })
+	egress := startEgress(t)
+	client, _ := installWriter(t, egress.addr)
 
 	var hits atomic.Int32
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -158,7 +169,6 @@ func TestLapsedEgressGrantLeavesCredentialAvailable(t *testing.T) {
 			`","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
 	}))
 	defer provider.Close()
-	egress := startEgress(t)
 	plain := newCredential(t, "ha-plain-fixture", provider.URL+"/v1", egress.url)
 	// The CONNECT refusal happens before any name resolution or TLS.
 	tunnel := newCredential(t, "ha-connect-fixture", "https://provider.invalid/v1", egress.url)
@@ -196,5 +206,43 @@ func TestLapsedEgressGrantLeavesCredentialAvailable(t *testing.T) {
 	}
 	if auth, _ := plain.manager.GetByID(plain.id); auth.Failed != 0 || auth.StatusMessage != "" {
 		t.Fatalf("credential after the grant: failed %d, message %q", auth.Failed, auth.StatusMessage)
+	}
+}
+
+// The grant lapses, on the gateway and on this proxy, while a request is at
+// the provider, which then answers 403. The provider saw the request, so it is
+// not replayable, but the answer of an attempt that outlived the grant never
+// cools or marks the credential.
+func TestGrantLapseMidRequestLeavesCredentialAvailable(t *testing.T) {
+	egress := startEgress(t)
+	client, clock := installWriter(t, egress.addr)
+	var hits atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		egress.lapse()
+		clock.Advance(2 * time.Hour)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"message":"forbidden","type":"permission_error"}}`))
+	}))
+	defer provider.Close()
+	c := newCredential(t, "ha-midrequest-fixture", provider.URL+"/v1", egress.url)
+
+	admission, err := client.Admit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	errExec := c.execute(admission.Context())
+	notAdmitted := admission.NotAdmitted()
+	admission.Done()
+	if errExec == nil {
+		t.Fatal("request answered 403 succeeded")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("provider saw %d requests", hits.Load())
+	}
+	c.requireAvailable(t)
+	if notAdmitted {
+		t.Fatal("request the provider saw reported as not admitted")
 	}
 }
