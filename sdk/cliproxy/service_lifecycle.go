@@ -255,7 +255,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	if haClient != nil {
-		haClient.MarkStarted()
+		s.markHAStarted(haClient)
 	}
 	select {
 	case <-ctx.Done():

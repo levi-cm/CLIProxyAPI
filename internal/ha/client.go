@@ -75,6 +75,9 @@ type Authority struct {
 	Admission            string `json:"admission"`
 	FreezeReads          bool   `json:"freeze_reads"`
 	HandoverAttempt      string `json:"handover_attempt"`
+	// GatewayProto is the agent's egress gateway protocol; see GatewayProto.
+	// Agents before it send none.
+	GatewayProto int `json:"gateway_proto"`
 }
 
 // Options configure a Client.
@@ -127,7 +130,8 @@ type Client struct {
 	version       string
 	pid           int
 	clock         Clock
-	egressGateway string
+	egressGateway string // gatewayKey form; "" when invalid
+	gatewayProto  atomic.Int64
 
 	started    atomic.Bool
 	admitted   atomic.Int64
@@ -178,16 +182,21 @@ func New(opts Options) *Client {
 	if gateway == "" {
 		gateway = DefaultEgressGateway
 	}
-	return &Client{
+	c := &Client{
 		socketPath:    opts.SocketPath,
 		mode:          mode,
 		version:       opts.Version,
 		pid:           pid,
 		clock:         clock,
-		egressGateway: gateway,
+		egressGateway: gatewayKey(gateway),
 		requests:      make(map[uint64]*Admission),
 		conns:         make(map[uint64]*hijackedConn),
 	}
+	if c.egressGateway == "" {
+		log.WithField("component", "ha").Errorf("ha: %s is not a host:port; no egress refusal is recognised and refusals count against credentials", EnvEgressGateway)
+	}
+	c.gatewayProto.Store(-1) // until the first authority frame
+	return c
 }
 
 // Mode returns the configured gate mode.
@@ -668,6 +677,9 @@ func (c *Client) ApplyAuthority(msg Authority) {
 	if msg.Mode != "" && Mode(msg.Mode) != c.mode && !c.modeMismatchLogged {
 		c.modeMismatchLogged = true
 		log.WithFields(log.Fields{"component": "ha", "agent_mode": msg.Mode, "proxy_mode": c.mode}).Warn("ha: agent mode differs from CLIPROXY_HA_MODE; proxy mode applies")
+	}
+	if prev := c.gatewayProto.Swap(int64(msg.GatewayProto)); prev != int64(msg.GatewayProto) && msg.GatewayProto != GatewayProto {
+		log.WithFields(log.Fields{"component": "ha", "agent_gateway_proto": msg.GatewayProto, "proxy_gateway_proto": GatewayProto}).Error("ha: agent egress gateway protocol differs from the proxy's; run both from the same image (plain-HTTP egress refusals count against credentials below protocol 1)")
 	}
 	c.auth = msg
 	if msg.FreezeReads {

@@ -37,3 +37,27 @@ func TestExecutionContextCarriesOnlyAccountingState(t *testing.T) {
 		t.Fatalf("execution context carries %T", v)
 	}
 }
+
+// Round 2, item 2: gateway addresses compare in one form, without name
+// resolution.
+func TestGatewayKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"127.0.0.1:18080":          "127.0.0.1:18080",
+		"localhost:18080":          "127.0.0.1:18080",
+		"LocalHost.:18080":         "127.0.0.1:18080",
+		"gateway.localhost:18080":  "127.0.0.1:18080",
+		"[::1]:18080":              "127.0.0.1:18080",
+		"127.0.0.2:18080":          "127.0.0.1:18080",
+		" http://localhost:18080 ": "127.0.0.1:18080",
+		"http://localhost":         "127.0.0.1:80",
+		"[::ffff:192.0.2.1]:3128":  "192.0.2.1:3128",
+		"Gateway.Example:3128":     "gateway.example:3128",
+		"127.0.0.1":                "",
+		":18080":                   "",
+		"":                         "",
+	} {
+		if got := gatewayKey(in); got != want {
+			t.Errorf("gatewayKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

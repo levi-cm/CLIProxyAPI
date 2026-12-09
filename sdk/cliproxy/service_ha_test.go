@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/ha/hatest"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -378,5 +380,61 @@ func TestHAServiceTeardownAndRestart(t *testing.T) {
 	}
 	if ha.Default() != nil {
 		t.Fatal("HA-off restart installed a client")
+	}
+}
+
+// Round 2, item 2: at HA start every configured provider egress path that
+// bypasses the egress gateway is logged at error level, naming its source and
+// credential ID, never the proxy's credentials. Loopback names match.
+func TestHAStartLogsEgressBypass(t *testing.T) {
+	client := ha.New(ha.Options{Clock: hatest.NewFakeClock(), EgressGateway: "localhost:18080"})
+	manager := coreauth.NewManager(nil, nil, nil)
+	for id, proxyURL := range map[string]string{
+		"ha-egress-gateway": "http://127.0.0.1:18080",
+		"ha-egress-other":   "http://fixture-user:fixture-secret@proxy.example:3128",
+		"ha-egress-socks":   "socks5://127.0.0.1:18080",
+		"ha-egress-direct":  "direct",
+		"ha-egress-global":  "",
+	} {
+		if _, err := manager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "ha-test", ProxyURL: proxyURL}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.Config{}
+	cfg.ProxyURL = "http://LOCALHOST:18080"
+	s := &Service{cfg: cfg, coreManager: manager}
+	env := map[string]string{"HTTPS_PROXY": "http://127.0.0.1:18080", "http_proxy": "http://proxy.example:3128"}
+
+	logs := hatest.CaptureErrors(t)
+	s.checkHAEgress(client, func(key string) string { return env[key] })
+	lines := logs.Lines()
+	bypass := map[string]string{
+		"credential ha-egress-other":  "proxy=\"http://proxy.example:3128\"",
+		"credential ha-egress-socks":  "proxy=\"socks5://127.0.0.1:18080\"",
+		"credential ha-egress-direct": "proxy disabled",
+		"source=HTTP_PROXY":           "proxy=\"http://proxy.example:3128\"",
+	}
+	for source, detail := range bypass {
+		if !logs.Has(source, detail, "set it to http://127.0.0.1:18080") {
+			t.Errorf("no error log for %s with %s in %q", source, detail, lines)
+		}
+	}
+	if len(lines) != len(bypass) {
+		t.Errorf("got %d error logs, want %d: %q", len(lines), len(bypass), lines)
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "fixture-secret") || strings.Contains(line, "fixture-user") {
+			t.Fatalf("proxy credentials logged: %s", line)
+		}
+	}
+}
+
+// Without any proxy setting, provider traffic goes direct: that is logged too.
+func TestHAStartLogsMissingEgressProxy(t *testing.T) {
+	client := ha.New(ha.Options{Clock: hatest.NewFakeClock()})
+	logs := hatest.CaptureErrors(t)
+	(&Service{cfg: &config.Config{}}).checkHAEgress(client, func(string) string { return "" })
+	if lines := logs.Lines(); len(lines) != 1 || !logs.Has("requests.proxy-url", "no proxy") {
+		t.Fatalf("error logs %q", lines)
 	}
 }

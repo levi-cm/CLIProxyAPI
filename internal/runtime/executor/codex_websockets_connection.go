@@ -36,6 +36,7 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
 	dialer := newProxyAwareWebsocketDialer(ctx, e.cfg, auth)
 	dialer.HandshakeTimeout = codexResponsesWebsocketHandshakeTO
 	dialer.EnableCompression = true
+	dialer.Proxy = ha.GuardWebsocketProxy(dialer.Proxy) // Fork (two-site HA): ties refusals to the gateway.
 	if ctx == nil {
 		ctx = context.Background()
 	}
