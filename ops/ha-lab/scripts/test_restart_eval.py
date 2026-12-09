@@ -92,6 +92,12 @@ class ReportTests(unittest.TestCase):
         self.assertIn("- B node restart (s): 21.5", text)
         self.assertIn("- Authority holders in order: a.", text)
 
+    def test_report_labels_repeated_runs(self):
+        results = [{"case": "R7", "run": n, "not_run": "skipped"} for n in (1, 2)]
+        text = re_.report(results)
+        self.assertIn("| R7 #1 | Kill B's standby agent | NOT_RUN |", text)
+        self.assertIn("## R7 #2: Kill B's standby agent", text)
+
 
 if __name__ == "__main__":
     unittest.main()

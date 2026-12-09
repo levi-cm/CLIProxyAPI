@@ -102,6 +102,10 @@ def case_verdict(case_id, m):
     return (FAIL if reasons else PASS), reasons, safety
 
 
+def label(result):
+    return result["case"] + (f" #{result['run']}" if result.get("run") else "")
+
+
 def seconds(value):
     return f"{value:.3f}" if isinstance(value, (int, float)) else "—"
 
@@ -117,7 +121,7 @@ def report(results, title="Restart and reboot drill"):
         takeovers = checks.get("takeovers")
         target = f"≤ {case['target_s']} s" if case["target_s"] is not None else ("0 failed" if case["zero_failures"] else "—")
         rows.append([
-            r["case"], case["title"], verdict + (" (SAFETY)" if safety else ""), seconds(r.get("recovery_s")),
+            label(r), case["title"], verdict + (" (SAFETY)" if safety else ""), seconds(r.get("recovery_s")),
             target, r.get("failed", "—"), f"{r.get('initial_holder') or '—'} → {r.get('final_holder') or '—'}",
             "—" if takeovers is None else f"{takeovers} ({bounces(r['case'], takeovers)} bounce)",
             len(checks.get("violations", [])) if checks else "—",
@@ -128,7 +132,7 @@ def report(results, title="Restart and reboot drill"):
     for r in results:
         case = CASES[r["case"]]
         verdict, reasons, _ = case_verdict(r["case"], r)
-        lines += ["", f"## {r['case']}: {case['title']}", "",
+        lines += ["", f"## {label(r)}: {case['title']}", "",
                   f"- Verdict: **{verdict}**. Measured: {case['measure']}.",
                   f"- Started {r.get('fault_time', '—')}; recovery {seconds(r.get('recovery_s'))} s; "
                   f"failed client requests {r.get('failed', '—')} of {r.get('requests', '—')}."]

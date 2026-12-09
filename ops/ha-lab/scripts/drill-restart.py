@@ -438,12 +438,15 @@ def main():
     parser.add_argument("--power-off-s", type=int, default=OPTIONS["power_off_s"], help="R4 lab power-off time")
     parser.add_argument("--etcd-down-s", type=int, default=OPTIONS["etcd_down_s"], help="R4b nodes-up, etcd-down hold")
     parser.add_argument("--observe-s", type=int, default=OPTIONS["observe_s"], help="hold after recovery per case")
+    parser.add_argument("--runs", type=int, default=1, help="run each case this many times in a row")
     args = parser.parse_args()
     cases = args.cases or list(rv.ORDER)
     if any(c not in rv.CASES for c in cases):
         parser.error(f"cases must be among {', '.join(rv.ORDER)}")
     if min(args.node_down_s, args.power_off_s, args.etcd_down_s, args.observe_s) < 0:
         parser.error("durations must not be negative")
+    if args.runs < 1:
+        parser.error("runs must be positive")
     OPTIONS.update(node_down_s=args.node_down_s, power_off_s=args.power_off_s, etcd_down_s=args.etcd_down_s,
                    observe_s=args.observe_s)
     lab.ADMIN = (Path(os.environ["LAB_FIXTURES"]) / "admin-token").read_text().strip()
@@ -455,11 +458,13 @@ def main():
     report = root.with_suffix(".md")
     results, stop = [], None
     try:
-        for case_id in cases:
+        for case_id, run in ((c, n) for c in cases for n in range(1, args.runs + 1)):
+            label = {"run": run} if args.runs > 1 else {}
             if stop:
-                results.append({"case": case_id, "not_run": stop})
+                results.append({"case": case_id, "not_run": stop, **label})
                 continue
-            result, interrupted = run_case(case_id, root / case_id)
+            result, interrupted = run_case(case_id, root / (f"{case_id}-{run}" if label else case_id))
+            result.update(label)
             results.append(result)
             report.write_text(rv.report(results))
             (root / "results.json").write_text(json.dumps(results, indent=1, default=str) + "\n")
