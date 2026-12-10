@@ -13,7 +13,10 @@
 // still accepts expires unused. It goes earlier only when its account is used
 // up and renews soon after the grant ends, so a refill at the last call would
 // be short; spending sooner otherwise only moves load off accounts whose own
-// expiring grants then clear less.
+// expiring grants then clear less. A weekly grant that ends before its used-up
+// account renews is also spent at once when the whole fleet is out of weekly
+// allowance: it would clear the same window at its last call, so spending it
+// now loses nothing and gives more time to use the refill.
 package claudereset
 
 import (
@@ -47,6 +50,8 @@ const (
 	TriggerFableNeed  = "fable_need"
 	TriggerExpiry     = "expiry"
 	TriggerLastCall   = "last_call"
+	// TriggerExhausted spends a grant lost otherwise while the fleet is out.
+	TriggerExhausted = "exhausted"
 	// TriggerManual is a claim an operator requested for one grant.
 	TriggerManual = "manual"
 )
@@ -61,6 +66,9 @@ const (
 	HeadroomThreshold = 5.0
 	// TargetMinUsed is the usage a target window must reach to be cleared.
 	TargetMinUsed = 95.0
+	// ExhaustedMinUsed is the usage at which a window counts as out of
+	// allowance (0% left after rounding) for the exhausted trigger.
+	ExhaustedMinUsed = 99.5
 	// ImminentReset treats a window that renews this soon as already open, so
 	// the fleet waits for the renewal instead of spending a grant.
 	ImminentReset = 30 * time.Minute
@@ -289,8 +297,70 @@ func Decide(in Input) Plan {
 		// A grant lost otherwise goes before a need claim draws on one that
 		// lasts: restoring the exhausted account may meet the need as well.
 		plan.Claim = expiring
+	} else if out := exhaustedTarget(in); out != nil {
+		plan.Claim = out
+		plan.Weekly.State, plan.Weekly.Reason = StateSpending, "the fleet is out of weekly allowance and this reset ends before its account renews"
 	}
 	return plan
+}
+
+// exhaustedTarget spends a weekly grant now on an account out of weekly
+// allowance while every account that can serve is out too, when the grant ends
+// before that account renews. Such a grant clears this same used-up window at
+// its last call anyway, and at the limit the usage cannot grow, so spending it
+// now clears the same and only adds time to use the refill. Allowance still
+// open anywhere blocks it: that allowance is used first, so it is never pushed
+// aside by the refill and then wiped by its own account's expiring grant or
+// renewal. The account that renews first goes first, as its refill is the
+// most likely to renew unused; a restored account counts as open until a read
+// confirms it, so one claim goes at a time.
+func exhaustedTarget(in Input) *Claim {
+	now := in.Now
+	for _, a := range in.Accounts {
+		if servingLeft(a, now) > 100-ExhaustedMinUsed {
+			return nil
+		}
+	}
+	var best *candidate
+	for _, a := range in.Accounts {
+		if !a.Healthy || sessionFull(a, now) || !a.Weekly.Current(now) || a.Weekly.Used < ExhaustedMinUsed {
+			continue
+		}
+		for _, g := range a.Grants {
+			if g.Class != ClassWeekly || !g.ClearsWeek || !endsWithin(g, a.Weekly) {
+				continue
+			}
+			if ok, _ := Usable(a, g, now); !ok {
+				continue
+			}
+			c := candidate{account: a, grant: g, reset: a.Weekly.ResetAt}
+			if best == nil || c.reset.Before(best.reset) ||
+				c.reset.Equal(best.reset) && (endsBefore(g, best.grant) || !endsBefore(best.grant, g) && a.ID < best.account.ID) {
+				best = &c
+			}
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return &Claim{AccountID: best.account.ID, GrantID: best.grant.ID, Class: ClassWeekly, Trigger: TriggerExhausted,
+		Reason: fmt.Sprintf("fleet is out of weekly allowance; grant expires %s, before this used-up account renews %s, so spending it now loses nothing",
+			best.grant.EndsAt.UTC().Format(time.RFC3339), best.reset.UTC().Format(time.RFC3339))}
+}
+
+// servingLeft is the weekly allowance account a can serve now. Missing,
+// stale or unconfirmed evidence counts as open, so no spend relies on it.
+func servingLeft(a Account, now time.Time) float64 {
+	if !a.Healthy {
+		return 0
+	}
+	if unconfirmed(a) || !a.Weekly.fresh(now) {
+		return 100
+	}
+	if sessionBlocked(a, now) {
+		return 0
+	}
+	return a.Weekly.left()
 }
 
 func needScope(in Input, demandAt time.Time, headroom func(Account, time.Time) float64) ScopeStatus {

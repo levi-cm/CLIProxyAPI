@@ -100,7 +100,7 @@ which means unknown.
     "operations": [                 // newest first, at most 50
       { "id": "…", "credential_id": "<raw>", "grant_id": "launch-2610-fable",
         "grant_label": "…", "class": "fable", "clears_fable": true, // clears_weekly / clears_fable: absent means false
-        "trigger": "fable_need",    // weekly_need | fable_need | expiry | last_call | manual
+        "trigger": "fable_need",    // weekly_need | fable_need | expiry | exhausted | last_call | manual
         "reason": "…", "resets_left_before": 1, "grant_ends_at": "…",
         "state": "done",            // pending | done | failed
         "result": "reset",          // reset | already_used | reconciled_reset | not_limited | cooldown | ineligible |
@@ -139,6 +139,12 @@ which means unknown.
 - **Early expiry:** a grant whose account is used up and renews only shortly
   after the grant ends (its last-call refill would last under about 14 h) is
   spent as soon as the account runs out (trigger `expiry`).
+- **Fleet out:** when every Claude account that can serve is at 0% weekly
+  left (at least 99.5% used on a fresh read) and a weekly grant ends before
+  its used-up account renews, that grant is spent at once, without waiting for
+  a refused request (trigger `exhausted`). It would clear the same window at
+  its last call anyway, so going early loses nothing. The account renewing
+  first goes first, one at a time; any allowance still open waits to be used.
 - **Manual:** an operator can spend one grant from the management UI
   (trigger `manual`).
 - **Safety rules:**
