@@ -43,9 +43,32 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("without a deletion", inv.history_problems(rows, exact=True)[0])
         self.assertEqual(inv.history_problems(rows, exact=False), [])
 
-    def test_key_without_lease_or_modified_key_is_a_violation(self):
-        self.assertTrue(inv.history_problems(history(entry("a", 10, lease=0)), exact=False))
+    def test_modified_key_is_a_violation_on_both_builds(self):
         self.assertTrue(inv.history_problems(history(entry("a", 10, mod=11)), exact=False))
+        self.assertTrue(inv.history_problems(history(entry("a", 10, lease=0, mod=11)), exact=False))
+
+    def test_heartbeat_takeover_overwrites_and_handover_deletes(self):
+        overwrite = history(entry("a", 10, lease=0), entry("b", 14, lease=0))
+        self.assertEqual(inv.history_problems(overwrite, exact=True), [])
+        self.assertEqual([e["holder"] for e in inv.takeovers(overwrite)], ["b"])
+        handover = history(entry("a", 10, lease=0), None, entry("b", 14, lease=0))
+        self.assertEqual(inv.history_problems(handover, exact=True), [])
+
+    def test_mixed_history_is_a_violation(self):
+        for rows in (history(entry("a", 10), None, entry("b", 14, lease=0)),
+                     history(entry("a", 10, lease=0), entry("b", 14))):
+            with self.subTest(rows=rows):
+                self.assertIn("mixes lease-backed and heartbeat", inv.history_problems(rows, exact=False)[0])
+
+    def test_build_names(self):
+        self.assertEqual(inv.authority_build([entry("a", 10, lease=0), None]), "heartbeat")
+        self.assertEqual(inv.authority_build([entry("a", 10), None, entry("b", 14)]), "lease")
+        overwritten = dict(entry("b", 14), create_revision=3)
+        self.assertEqual(inv.authority_build([entry("a", 10), overwritten]), "mixed")
+
+    def test_heartbeat_incarnation_must_not_go_backwards(self):
+        rows = history(entry("a", 14, lease=0), entry("b", 10, lease=0))
+        self.assertIn("went backwards", inv.history_problems(rows, exact=True)[0])
 
     def test_same_holder_new_incarnation_counts_as_takeover(self):
         rows = history(entry("a", 10), None, entry("a", 20))

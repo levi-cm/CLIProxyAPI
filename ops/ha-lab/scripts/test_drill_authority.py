@@ -30,8 +30,9 @@ class AuthorityTimeoutTests(unittest.TestCase):
         with mock.patch.object(drill, "run", side_effect=lambda *a, **k: next(replies)(*a, **k)), \
                 mock.patch.object(drill.time, "sleep"):
             got = drill.authority()
-        self.assertEqual(got, {"revision": 42, "entry": {"holder": "a", "incarnation": 7, "mod_revision": 9,
-                                                          "lease": 5}})
+        # The incarnation is the key's mod revision on both builds; the create revision stays as evidence.
+        self.assertEqual(got, {"revision": 42, "entry": {"holder": "a", "incarnation": 9, "mod_revision": 9,
+                                                          "create_revision": 7, "lease": 5}})
 
     def test_timeout_after_retry_window_raises(self):
         clock = iter([0, 25])

@@ -36,6 +36,10 @@ KEY = os.environ["LAB_CLIENT_KEY"]
 MEMBERS = ("a", "b", "w")
 KINDS = ("chat", "chat-sse", "responses-sse")
 D_NS = 4_000_000_000
+# Writer fences that the writer's own checks cause, as opposed to a planned
+# retire or handover. Lease builds: local_deadline, lease_lost. Heartbeat builds:
+# local_deadline, heartbeat_rejected, authority_changed and any clock_rate_* reason.
+SELF_FENCE_REASONS = ("local_deadline", "lease_lost", "heartbeat_rejected", "authority_changed")
 PAIRS = (("a", "b"), ("a", "w"), ("b", "w"))
 CASES = {
     "e1": {"runs": 1, "hold": 60},
@@ -263,13 +267,15 @@ def lease_start(load, site, deadline, incarnation, after_ns, offset):
 
     A renewal sends at valid_until - D. A renewal right after acquisition can
     replace the first deadline before the status sampler sees it, so the agent's
-    own last lease_confirmed transition after after_ns is the tighter bound: the
-    proxy serves only after the agent publishes that confirmation.
+    own last lease_confirmed (heartbeat_confirmed on a heartbeat build) transition
+    after after_ns is the tighter bound: the proxy serves only after the agent
+    publishes that confirmation.
     """
     send = deadline - D_NS
     confirms = [unix_ns(row["at"]) - offset for pair in load.status
                 for row in pair[site]["body"].get("last_transitions") or []
-                if row.get("reason") == "lease_confirmed" and row.get("incarnation") == incarnation]
+                if row.get("reason") in ("lease_confirmed", "heartbeat_confirmed") and
+                row.get("incarnation") == incarnation]
     return max((at for at in confirms if after_ns < at < send), default=send)
 
 
@@ -356,8 +362,10 @@ def analyze(result, load, before, after, history):
     result["winner"] = transitions[-1]["holder"] if transitions and transitions[-1] else None
     incarnations = [e["incarnation"] for e in transitions if e]
     require(incarnations == sorted(set(incarnations)), "Authority incarnations are not strictly increasing")
-    require(all(e["lease"] and e["mod_revision"] == e["incarnation"] for e in transitions if e),
-            "Authority entry without a lease, or rewritten in place")
+    build = lab.authority_build(transitions)
+    result["build"] = build
+    require(build != "mixed", "Authority history mixes lease-backed and heartbeat entries")
+    require(all(e["mod_revision"] == e["incarnation"] for e in transitions if e), "Authority entry rewritten in place")
     holders = {e["incarnation"]: e["holder"] for e in transitions if e}
 
     # Two-writer checks from agent status and from sampled /readyz rounds.
@@ -448,7 +456,8 @@ def analyze(result, load, before, after, history):
         fences.append({"site": row["site"], "reason": row["reason"], "at": row["at"],
                        "after_fault_s": round((row["at_unix_ns"] - since) / 1e9, 3),
                        "writer_again_s": round((back["at_unix_ns"] - row["at_unix_ns"]) / 1e9, 3) if back else None})
-    result["self_fences"] = [f for f in fences if f["reason"] in ("local_deadline", "lease_lost")]
+    result["self_fences"] = [f for f in fences if f["reason"] in SELF_FENCE_REASONS or
+                             f["reason"].startswith("clock_rate_")]
     result["fences"] = fences
     initial = result["initial_incarnation"]
     result["key_deleted"] = any(e is None or e["incarnation"] != initial for e in transitions)

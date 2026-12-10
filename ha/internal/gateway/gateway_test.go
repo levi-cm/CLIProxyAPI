@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -134,6 +135,31 @@ func TestFenceAndFreshSnapshot(t *testing.T) {
 	m := g.CountersMap()
 	if m["closed_on_fence"] != 1 || m["refused_fenced"] != 1 || m["accepted"] != 2 || m["open"] != 1 {
 		t.Fatal(m)
+	}
+}
+func TestFenceResetsUpstream(t *testing.T) {
+	a := &fakeAuthority{value: snapshot{"writer", 1, int64(time.Hour)}}
+	g, addr, _ := startGateway(t, Config{}, a)
+	ended := make(chan error, 1)
+	target := tcpTarget(t, func(c net.Conn) {
+		_, _ = c.Write([]byte("ok\n"))
+		_, err := io.Copy(io.Discard, c)
+		ended <- err
+	})
+	_, br := connect(t, addr, target, "", 200)
+	if line, err := br.ReadString('\n'); err != nil || line != "ok\n" {
+		t.Fatalf("reply %q, %v", line, err)
+	}
+	g.Fence()
+	select {
+	case err := <-ended:
+		// A plain close would end the stream with FIN after sending what is
+		// still queued; a reset drops the queue.
+		if !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("upstream ended with %v, want a reset", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream still open after the fence")
 	}
 }
 func TestConnectHalfClose(t *testing.T) {

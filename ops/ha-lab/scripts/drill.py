@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 
+from invariants import authority_build
 from traffic import boottime_ns, csv_writer, http, timestamp
 
 LAB = Path(os.environ["LAB"])
@@ -23,6 +24,7 @@ SCRIPTS = Path(__file__).resolve().parent
 SITES = {site: os.environ[f"NODE_{site.upper()}_IP"] for site in ("a", "b")}
 FAULTS = {"proxy-crash": 2, "proxy-hang": 7, "node-pause": 10, "node-isolate": 10, "handover": None}
 AUTHORITY = "/cliproxy-ha/v1/authority"
+ACQUIRED = "/cliproxy-ha/v1/s2/acquired"
 LEADER_PAUSE = "etcd-leader-pause"
 
 KUBECTL = [str(LAB / ".tools/bin/kubectl"), "--kubeconfig", os.environ["LAB_KUBECONFIG"],
@@ -93,8 +95,12 @@ def handover(source, target):
     return attempt
 
 
-def authority(revision=None):
-    args = ["get", AUTHORITY]
+class HistoryCompacted(RuntimeError):
+    """A historical read hit an etcd compaction, so the evidence cannot be complete."""
+
+
+def etcd_get(key, revision=None):
+    args = ["get", key]
     if revision is not None:
         args.append(f"--rev={revision}")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ETCDCTL_")}
@@ -106,6 +112,10 @@ def authority(revision=None):
             raw = json.loads(run(ETCDCTL + args, env=env))
             break
         except (RuntimeError, subprocess.TimeoutExpired) as error:
+            if "required revision has been compacted" in str(error):
+                raise HistoryCompacted(
+                    f"etcd compacted revision {revision} of {key} before the drill read it, so the "
+                    "authority history is incomplete. Rerun the trial; the lab compacts hourly.") from error
             # A host IO stall can also hang etcdctl past run()'s own timeout.
             transient = ("context deadline exceeded", "code = Unavailable", "etcdserver: no leader",
                          "etcdserver: leader changed")
@@ -115,20 +125,60 @@ def authority(revision=None):
             time.sleep(0.1)
     rows = raw.get("kvs", [])
     if len(rows) > 1:
-        raise RuntimeError("Authority read returned more than one key")
+        raise RuntimeError(f"Read of {key} returned more than one key")
+    return int(raw["header"]["revision"] if revision is None else revision), rows[0] if rows else None
+
+
+def authority(revision=None):
+    revision, kv = etcd_get(AUTHORITY, revision)
     entry = None
-    if rows:
-        kv = rows[0]
+    if kv:
         value = json.loads(base64.b64decode(kv["value"]))
-        entry = {"holder": value["holder"], "incarnation": int(kv["create_revision"]),
-                 "mod_revision": int(kv["mod_revision"]), "lease": int(kv.get("lease", 0))}
-    return {"revision": int(raw["header"]["revision"] if revision is None else revision), "entry": entry}
+        # The agent's incarnation is the authority key's ModRevision. Lease builds
+        # created the key fresh on every acquisition, so both revisions were equal
+        # there. The create revision and lease stay as evidence of the build.
+        entry = {"holder": value["holder"], "incarnation": int(kv["mod_revision"]),
+                 "mod_revision": int(kv["mod_revision"]), "create_revision": int(kv["create_revision"]),
+                 "lease": int(kv.get("lease", 0))}
+    return {"revision": revision, "entry": entry}
 
 
 def authority_history(initial, end):
-    if end["revision"] - initial["revision"] > 256:
-        raise RuntimeError("Authority history window spans more than 256 etcd revisions")
-    return [initial] + [authority(rev) for rev in range(initial["revision"] + 1, end["revision"] + 1)]
+    """Return the initial row, the first revision of every later authority state, and the end row.
+
+    Heartbeats add several etcd revisions per second, so the window is bisected
+    instead of read revision by revision. Every acquisition rewrites the acquired
+    marker, which is never deleted, and only an acquisition can recreate a deleted
+    authority key. Equal (authority, marker) pairs at both ends of a range therefore
+    prove that the authority did not change inside it.
+    """
+    def probe(revision):
+        row = authority(revision)
+        marker = etcd_get(ACQUIRED, revision)[1]
+        row["acquired_mod_revision"] = int(marker["mod_revision"]) if marker else 0
+        return row
+
+    def same(lo, hi):
+        return lo["entry"] == hi["entry"] and lo["acquired_mod_revision"] == hi["acquired_mod_revision"]
+
+    def split(lo, hi):
+        if same(lo, hi):
+            return
+        if hi["revision"] - lo["revision"] == 1:
+            rows.append(hi)
+            return
+        middle = probe((lo["revision"] + hi["revision"]) // 2)
+        split(lo, middle)
+        split(middle, hi)
+
+    first, last = probe(initial["revision"]), probe(end["revision"])
+    if first["entry"] != initial["entry"]:
+        raise RuntimeError("Authority history disagrees with the initial read")
+    rows = [first]
+    split(first, last)
+    if rows[-1]["revision"] != last["revision"]:
+        rows.append(last)
+    return rows
 
 
 def etcd_leader():
@@ -246,14 +296,21 @@ def verify(result, before, after, history, samples, traffic):
         if entry != previous:
             transitions.append(entry)
             previous = entry
+    build = authority_build(transitions)
+    require(build != "mixed", "etcd history mixes lease-backed and heartbeat authority entries")
+    # A heartbeat build deletes the key only in a committed handover, including the
+    # one a pod's retire runs first; a takeover overwrites it (A, B). A lease build
+    # deletes it on every change (A, None, B).
+    deleted = build == "lease" or bool(result.get("attempt_id")) or result.get("retire_handover") == "committed"
     history_ok = (
-        len(transitions) == 3 and transitions[0] and transitions[0]["holder"] == "a" and
-        transitions[1] is None and transitions[2] and transitions[2]["holder"] == "b" and
-        transitions[2]["incarnation"] > transitions[0]["incarnation"] and
-        all(e["lease"] != 0 and e["mod_revision"] == e["incarnation"] for e in (transitions[0], transitions[2]))
+        build != "mixed" and len(transitions) >= 2 and transitions[1:-1] == ([None] if deleted else []) and
+        transitions[0] and transitions[0]["holder"] == "a" and
+        transitions[-1] and transitions[-1]["holder"] == "b" and
+        transitions[-1]["incarnation"] > transitions[0]["incarnation"]
     )
-    require(history_ok, "etcd history does not show lease-backed A, deletion, then a fresh lease-backed B")
-    incarnations = {"a": transitions[0]["incarnation"], "b": transitions[2]["incarnation"]} if history_ok else {}
+    require(history_ok, f"etcd history does not show A, {'no holder, ' if deleted else ''}"
+                        f"then a newer B incarnation ({build} build)")
+    incarnations = {"a": transitions[0]["incarnation"], "b": transitions[-1]["incarnation"]} if history_ok else {}
     # A and B requests are issued concurrently. Compare only reported writers with valid deadlines.
     saw_writer = set()
     deadlines_a = []
@@ -283,7 +340,7 @@ def verify(result, before, after, history, samples, traffic):
     require(before["epoch"] == after["epoch"], "Provider counters were reset during the drill")
     require(b_after.get("requests", 0) > b_before.get("requests", 0), "Missing provider traffic from B")
     if deadlines_a:
-        # An unseen renewal may extend the actual deadline. The observed bound is stricter.
+        # An unseen heartbeat may extend the actual deadline. The observed bound is stricter.
         cutoff = min(max(deadlines_a), result.get("first_success_ns", max(deadlines_a)))
         latest = a_after.get("last", {})
         offset = result["boottime_offset_ns"]

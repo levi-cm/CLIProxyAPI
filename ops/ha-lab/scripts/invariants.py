@@ -38,21 +38,43 @@ def transitions(history):
 
 
 def takeovers(history):
-    """Return the lease-backed entries created after the first one, in order."""
+    """Return the authority entries acquired after the first one, in order."""
     seen = [entry for entry in transitions(history) if entry]
     return [entry for previous, entry in zip(seen, seen[1:]) if entry["incarnation"] != previous["incarnation"]]
 
 
+def authority_build(entries):
+    """Name the build that wrote the authority entries: "heartbeat", "lease" or "mixed".
+
+    Heartbeat builds never attach a lease. Lease builds attach one and create the
+    key fresh on every acquisition. Anything else means the sites run different builds.
+    """
+    entries = [entry for entry in entries if entry]
+    if all(entry["lease"] == 0 for entry in entries):
+        return "heartbeat"
+    if all(entry["lease"] != 0 and entry.get("create_revision", entry["mod_revision"]) == entry["mod_revision"]
+           for entry in entries):
+        return "lease"
+    return "mixed"
+
+
 def history_problems(history, exact):
-    """Check the authority key history. Only exact history proves the delete step."""
+    """Check the authority key history. Only exact history proves the delete step.
+
+    A lease build deletes the key between holders. A heartbeat build overwrites it
+    on a takeover and deletes it only in a committed handover, so both are allowed.
+    """
     problems = []
     states = transitions(history)
+    build = authority_build(states)
+    if build == "mixed":
+        problems.append("Authority history mixes lease-backed and heartbeat entries")
     for entry in states:
-        if entry and (entry["lease"] == 0 or entry["mod_revision"] != entry["incarnation"]):
-            problems.append(f"Authority entry for {entry['holder']} is not a fresh lease-backed key")
+        if entry and entry["mod_revision"] != entry["incarnation"]:
+            problems.append(f"Authority entry for {entry['holder']} was rewritten in place")
     if exact:
         for previous, entry in zip(states, states[1:]):
-            if previous and entry and previous["incarnation"] != entry["incarnation"]:
+            if build == "lease" and previous and entry and previous["incarnation"] != entry["incarnation"]:
                 problems.append("Authority moved between holders without a deletion in between")
         incarnations = [entry["incarnation"] for entry in states if entry]
         if any(b < a for a, b in zip(incarnations, incarnations[1:])):

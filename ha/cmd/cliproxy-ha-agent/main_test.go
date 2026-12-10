@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,5 +74,30 @@ func TestShutdownContextSurvivesServiceCancellation(t *testing.T) {
 	}
 	if err := shutdownAgent(services, time.Second, withdraw, closeHTTP, stopServices); err != nil {
 		t.Fatalf("routine shutdown returned %v", err)
+	}
+}
+
+func TestStartupRefusesUnsafeTakeoverWait(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "agent.yaml")
+	fixture := "node: a\nconfig_hash: fixture\netcd:\n  endpoints: [http://127.0.0.1:1]\n"
+	if errWrite := os.WriteFile(configPath, []byte(fixture), 0600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	base := []string{"--config", configPath, "--socket", filepath.Join(dir, "agent.sock"),
+		"--status.token-file", filepath.Join(dir, "token"),
+		"--proxy.livez-url", "http://127.0.0.1:1/livez", "--proxy.startupz-url", "http://127.0.0.1:1/startupz"}
+	for _, unsafe := range [][]string{
+		{"--takeover-wait=4s"},
+		{"--takeover-wait=4509ms"},
+		{"--self-fence=5s", "--proxy.hang-threshold=5s"},
+	} {
+		err := run(t.Context(), append(slices.Clone(base), unsafe...))
+		if err == nil || !strings.Contains(err.Error(), "takeover_wait must be at least") {
+			t.Fatalf("%v: agent did not refuse to start: %v", unsafe, err)
+		}
+		if _, errStat := os.Stat(filepath.Join(dir, "agent.sock")); !os.IsNotExist(errStat) {
+			t.Fatalf("%v: agent opened its socket before refusing: %v", unsafe, errStat)
+		}
 	}
 }

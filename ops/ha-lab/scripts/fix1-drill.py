@@ -420,7 +420,7 @@ def first_success(sampler, result):
             inc = result["initial"]["entry"]["incarnation"]
             if probe.get("state") == "serving" and probe.get("incarnation", 0) > inc:
                 result["replacement_a_incarnation"] = probe["incarnation"]
-                raise RuntimeError("Replacement A agent acquired the expired lease before B")
+                raise RuntimeError("Replacement A agent took over the silent authority before B")
 
     success = lab.wait_for(recovered, 22, f"a completed request through {target.upper()}")
     result.update(first_success_ns=success["ended_ns"], first_success=success["timestamp"],
@@ -429,7 +429,7 @@ def first_success(sampler, result):
         result["errors"].append("Pod deletion recovery exceeded 3 s")
 
 
-def verify_fence(result, sampler, before, after, history, readiness, provider_samples, old_lease):
+def verify_fence(result, sampler, before, after, history, readiness, provider_samples, old_entry):
     errors = result["errors"]
     if result["fault"] == "cpu-stall":
         if any(row["entry"] != result["initial"]["entry"] for row in history):
@@ -460,9 +460,10 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
         if replacement := result.get("replacement_a_incarnation"):
             inc = result["initial"]["entry"]["incarnation"]
             entries = [entry["entry"] for entry in history]
+            # A heartbeat build overwrites the silent key. A lease build deletes it first.
             if (not entries or not entries[-1] or entries[-1]["holder"] != "a" or entries[-1]["incarnation"] != replacement or
-                    None not in entries or any(e and (e["holder"] != "a" or e["incarnation"] not in (inc, replacement))
-                                              for e in entries)):
+                    lab.authority_build(entries) == "mixed" or
+                    any(e and (e["holder"] != "a" or e["incarnation"] not in (inc, replacement)) for e in entries)):
                 errors.append("Unexpected authority history during A agent replacement")
             acquired = next((unix_ns(line.split()[0]) for line in result.get("proxy_log", [])
                              if "writer authority acquired" in line), 0)
@@ -478,18 +479,37 @@ def verify_fence(result, sampler, before, after, history, readiness, provider_sa
                 errors.append("B reported writer while authority history only shows A")
             return
         keep_last_a(sampler, result, after)
-    lab.verify(result, before, after, history, sampler.status, sampler.traffic)
+    events = []
     if result["fault"] in ("pod-delete", "relay-fence"):
         events = structured_agent(result.get("agent_log", []))
+        # The preStop retire hands authority to the peer first and reports how that ended.
+        received = next((event for event in events if event.get("msg") == "retire_received"), {})
+        result["retire_handover"] = received.get("handover")
+    lab.verify(result, before, after, history, sampler.status, sampler.traffic)
+    if result["fault"] in ("pod-delete", "relay-fence"):
         retired_at = next((i for i, event in enumerate(events) if
                            event.get("msg") == "authority_transition" and event.get("reason") == "retire"), None)
-        revoked_at = next((i for i, event in enumerate(events) if event.get("msg") == "authority_revoked"
-                           and str(event.get("lease")) == str(old_lease)), None)
-        if retired_at is None or revoked_at is None or retired_at >= revoked_at:
-            errors.append("Missing ordered retire and original lease revoke from the old agent")
+        # A committed handover ends the original incarnation before the retire, so a
+        # heartbeat build has nothing left to release. Otherwise heartbeat builds
+        # release the original incarnation and lease builds revoke the original lease.
+        handed_at = next((i for i, event in enumerate(events) if
+                          event.get("msg") == "authority_transition" and event.get("reason") == "handover_committed" and
+                          event.get("previous_incarnation") == old_entry["incarnation"]), None)
+        released_at = next((i for i, event in enumerate(events) if
+                            (event.get("msg") == "authority_released" and event.get("applied") is True and
+                             event.get("incarnation") == old_entry["incarnation"]) or
+                            (event.get("msg") == "authority_revoked" and old_entry["lease"] and
+                             str(event.get("lease")) == str(old_entry["lease"]))), None)
+        handed_over = (retired_at is not None and handed_at is not None and handed_at < retired_at and
+                       result["retire_handover"] == "committed")
+        released = retired_at is not None and released_at is not None and retired_at < released_at
+        if not handed_over and not released:
+            errors.append("Missing ordered retire and either a committed handover or an applied release of the "
+                          "original authority from the old agent")
         else:
             result["retire_logged"] = True
-            result["revoke_logged"] = True
+            result["release_logged"] = released
+            result["handover_logged"] = handed_over
             if any(event.get("role") == "writer" for event in events[retired_at + 1:]):
                 errors.append("Old agent reacquired after retirement")
     if result["fault"].startswith("websocket-") and result.get("attempt_id"):
@@ -621,7 +641,7 @@ def trial(fault, folder):
                 history = cleanup(lambda: lab.authority_history(result["initial"], lab.authority()), "Authority history") or []
                 if before and after and history and sampler:
                     cleanup(lambda: verify_fence(result, sampler, before, after, history, readiness,
-                                                 provider_samples, result["initial"]["entry"]["lease"]), "Safety verifier")
+                                                 provider_samples, result["initial"]["entry"]), "Safety verifier")
                 if fault == "agent-loss" and HANDBACK and sampler:
                     cleanup(lambda: m4_summary(result, sampler, direct), "M4 summary")
                     cleanup(lambda: handback_check(pod, result), "Planned handback to the same A pod")

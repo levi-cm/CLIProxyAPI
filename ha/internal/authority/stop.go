@@ -8,22 +8,22 @@ import (
 	"strconv"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
 )
 
 type withdrawal struct {
-	lease    clientv3.LeaseID
-	pid      int
-	deadline int64
+	incarnation int64
+	pending     *proposal
+	pid         int
+	deadline    int64
 }
 
-// ShutdownBudget allows for the last local grant to expire and leaves time
-// for the revoke and the HTTP server shutdown.
+// ShutdownBudget allows for the last local grant to expire and the proxy's
+// gates to close, and leaves time for settling a pending acquisition, the
+// release and the HTTP server shutdown.
 func ShutdownBudget(cfg config.Config) time.Duration {
-	return cfg.SelfFence + 2*cfg.CallTimeout + time.Second
+	return cfg.SelfFence + config.FenceSlack + 3*cfg.CallTimeout + time.Second
 }
 
 // Retire permanently excludes this process from campaigning. Complete the
@@ -51,8 +51,15 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 	}
 	if first {
 		a.stopped = true
-		a.withdrawal = withdrawal{lease: a.lease, pid: a.publishedPID, deadline: a.publishedUntil}
-		a.lease, a.pending = 0, nil
+		a.withdrawal = withdrawal{
+			incarnation: a.incarnation, pending: a.pending, pid: a.publishedPID, deadline: a.publishedUntil,
+		}
+		if a.incarnation == 0 && a.owed.incarnation != 0 {
+			// A proxy failure cleared the epoch and its release is still owed.
+			a.withdrawal.incarnation, a.withdrawal.pid, a.withdrawal.deadline = a.owed.incarnation, a.owed.pid, a.owed.deadline
+		}
+		a.pending = nil
+		a.stopTakeoverTimerLocked()
 		a.attempt, a.frozen = "", false
 		reason := "shutdown"
 		if retire {
@@ -64,7 +71,7 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 	a.mu.Unlock()
 
 	w := &a.withdrawal
-	if w.lease == 0 {
+	if w.incarnation == 0 && w.pending == nil {
 		return nil
 	}
 	if first && w.deadline > 0 {
@@ -79,10 +86,24 @@ func (a *Agent) withdraw(ctx context.Context, retire bool) error {
 		return err
 	}
 	w.deadline = 0
-	if err := a.store.revoke(ctx, w.lease); err != nil {
-		return err
+	if w.pending != nil {
+		// An acquisition that commits now would block the standby until
+		// TakeoverWait, so settle it and release what it won.
+		rev, err := a.store.settle(ctx, *w.pending)
+		if err != nil {
+			return err
+		}
+		w.pending = nil
+		if rev != 0 {
+			w.incarnation = rev
+		}
 	}
-	w.lease = 0
+	if w.incarnation != 0 {
+		if err := a.releaseFenced(ctx, w.incarnation); err != nil {
+			return err
+		}
+		w.incarnation = 0
+	}
 	return nil
 }
 
@@ -91,6 +112,10 @@ func proxyPIDGone(pid int) bool {
 	return pid > 0 && errors.Is(err, os.ErrNotExist)
 }
 
+// waitForProxy returns once the proxy that received deadline w.deadline has
+// closed its gates: FenceSlack after that deadline, as the standby's wait
+// assumes, or once its process is gone. A release written earlier would let
+// the standby take over while the proxy may still admit requests.
 func (a *Agent) waitForProxy(ctx context.Context, w withdrawal) error {
 	if w.deadline == 0 {
 		return nil
@@ -102,7 +127,8 @@ func (a *Agent) waitForProxy(ctx context.Context, w withdrawal) error {
 	defer tick.Stop()
 	for {
 		now := a.clock.Now()
-		if now >= w.deadline || proxyPIDGone(w.pid) || time.Since(start) >= a.cfg.SelfFence {
+		if now >= w.deadline+int64(config.FenceSlack) || proxyPIDGone(w.pid) ||
+			time.Since(start) >= a.cfg.SelfFence+config.FenceSlack {
 			return nil
 		}
 		select {

@@ -30,7 +30,7 @@ func (s *Store) Transfer(ctx context.Context) (TransferView, error) {
 	}
 	view := TransferView{Attempt: attempt, Acquired: acquired}
 	if kvs[2] != nil {
-		view.Incarnation = kvs[2].CreateRevision
+		view.Incarnation = kvs[2].ModRevision
 	}
 	return view, nil
 }
@@ -60,9 +60,13 @@ func (s *Store) Commit(ctx context.Context, prepared Key[Attempt]) (Key[Attempt]
 	}
 	attempt := prepared.Value
 	attempt.State = "committed"
+	// The source commits only after its proxy confirmed the fence, so the
+	// commit also releases the incarnation. If the target never acquires
+	// and the attempt is cancelled, either node may then acquire at once.
 	return s.changeAttempt(ctx, attempt, []clientv3.Cmp{
 		s.cmpIncarnation(attempt.FromIncarnation), s.cmpMod(handoverKey, prepared.Mod),
-	}, clientv3.OpDelete(s.key(authorityKey)))
+	}, clientv3.OpDelete(s.key(authorityKey)),
+		clientv3.OpPut(s.key(releasedKey), jsonValue(Release{Node: s.cfg.Node, Released: attempt.FromIncarnation})))
 }
 
 func (s *Store) CancelPrepared(ctx context.Context, prepared Key[Attempt]) (Key[Attempt], error) {

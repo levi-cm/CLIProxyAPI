@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/clock"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/gateway"
 	"github.com/router-for-me/CLIProxyAPI/v8/ha/internal/ipc"
@@ -65,9 +65,9 @@ func testConfig(t *testing.T, node string, endpoints ...string) config.Config {
 	t.Helper()
 	return config.Config{
 		Node: node, Prefix: "/wp1-test/" + t.Name() + "/", Etcd: config.Etcd{Endpoints: endpoints},
-		ConfigHash: "fixture", LeaseTTL: 5, CallTimeout: 2 * time.Second,
-		Renew: 500 * time.Millisecond, SelfFence: 4 * time.Second, Mode: "enforce",
-		Proxy: config.Proxy{HangThreshold: 5 * time.Second},
+		ConfigHash: "fixture", CallTimeout: 2 * time.Second, Heartbeat: 250 * time.Millisecond,
+		Retry: 100 * time.Millisecond, TakeoverWait: 5 * time.Second, SelfFence: 4 * time.Second, Mode: "enforce",
+		MaxClockRatePPM: config.DefaultClockRatePPM, Proxy: config.Proxy{HangThreshold: 5 * time.Second},
 	}
 }
 
@@ -81,15 +81,6 @@ func testStore(t *testing.T, cfg config.Config) *Store {
 	return store
 }
 
-func testGrant(t *testing.T, store *Store) clientv3.LeaseID {
-	t.Helper()
-	lease, err := store.grant(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return lease
-}
-
 func testCampaign(t *testing.T, store *Store) campaignState {
 	t.Helper()
 	state, err := store.campaign(t.Context())
@@ -99,14 +90,15 @@ func testCampaign(t *testing.T, store *Store) campaignState {
 	return state
 }
 
-func testAcquire(t *testing.T, store *Store) (clientv3.LeaseID, int64) {
+// testAcquire acquires an absent authority key.
+func testAcquire(t *testing.T, store *Store) int64 {
 	t.Helper()
-	lease, state := testGrant(t, store), testCampaign(t, store)
-	inc, err := store.acquire(t.Context(), state, store.propose(lease, state))
+	state := testCampaign(t, store)
+	inc, err := store.acquire(t.Context(), state, store.propose(state, 0, 0))
 	if err != nil || inc == 0 {
 		t.Fatalf("acquire: incarnation=%d err=%v", inc, err)
 	}
-	return lease, inc
+	return inc
 }
 
 func TestAuthority(t *testing.T) {
@@ -121,10 +113,10 @@ func TestAuthority(t *testing.T) {
 		start := make(chan struct{})
 		finished := make(chan result, len(agents))
 		for _, agent := range agents {
-			state, lease := testCampaign(t, agent), testGrant(t, agent)
+			state := testCampaign(t, agent)
 			go func() {
 				<-start
-				rev, err := agent.acquire(t.Context(), state, agent.propose(lease, state))
+				rev, err := agent.acquire(t.Context(), state, agent.propose(state, 0, 0))
 				finished <- result{rev, err}
 			}()
 		}
@@ -143,7 +135,7 @@ func TestAuthority(t *testing.T) {
 	})
 	t.Run("FencingComparesAndLateTransfer", func(t *testing.T) {
 		a, b := testStore(t, testConfig(t, "a", endpoint)), testStore(t, testConfig(t, "b", endpoint))
-		lease, inc := testAcquire(t, a)
+		inc := testAcquire(t, a)
 		prepared, err := a.Prepare(t.Context(), Attempt{ID: "first", From: "a", FromIncarnation: inc, To: "b"})
 		if err != nil {
 			t.Fatal(err)
@@ -153,16 +145,15 @@ func TestAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 		pending := testCampaign(t, b)
-		targetLease := testGrant(t, b)
 		if _, errCancel := a.CancelCommitted(t.Context(), committed); errCancel != nil {
 			t.Fatal(errCancel)
 		}
-		rev, err := b.acquire(t.Context(), pending, b.propose(targetLease, pending))
+		rev, err := b.acquire(t.Context(), pending, b.propose(pending, 0, 0))
 		if err != nil || rev != 0 {
 			t.Fatalf("late directed transfer: incarnation=%d err=%v", rev, err)
 		}
 		state := testCampaign(t, a)
-		newInc, err := a.acquire(t.Context(), state, a.propose(lease, state))
+		newInc, err := a.acquire(t.Context(), state, a.propose(state, 0, 0))
 		if err != nil || newInc <= inc {
 			t.Fatalf("reacquire: incarnation=%d err=%v", newInc, err)
 		}
@@ -183,13 +174,13 @@ func TestAuthority(t *testing.T) {
 		if _, errCancel := a.CancelPrepared(t.Context(), prepared); errCancel != nil {
 			t.Fatalf("could not cancel the exact preparation after a change of authority: %v", errCancel)
 		}
-		if current, errRead := a.authority(t.Context()); errRead != nil || current == nil || current.CreateRevision != newInc {
+		if current, errRead := a.authority(t.Context()); errRead != nil || current == nil || current.ModRevision != newInc {
 			t.Fatalf("new holder was touched: %v %v", current, errRead)
 		}
 	})
 	t.Run("DirectedAcquire", func(t *testing.T) {
 		a, b := testStore(t, testConfig(t, "a", endpoint)), testStore(t, testConfig(t, "b", endpoint))
-		lease, inc := testAcquire(t, a)
+		inc := testAcquire(t, a)
 		prepared, err := a.Prepare(t.Context(), Attempt{ID: "directed", From: "a", FromIncarnation: inc, To: "b"})
 		if err != nil {
 			t.Fatal(err)
@@ -199,10 +190,10 @@ func TestAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 		state := testCampaign(t, a)
-		if _, errAcquire := a.acquire(t.Context(), state, a.propose(lease, state)); errAcquire == nil {
+		if _, errAcquire := a.acquire(t.Context(), state, a.propose(state, 0, 0)); errAcquire == nil {
 			t.Fatal("source campaigned during a committed transfer")
 		}
-		_, target := testAcquire(t, b)
+		target := testAcquire(t, b)
 		view, err := b.Transfer(t.Context())
 		if err != nil || view.Incarnation != target || view.Attempt.Mod != 0 ||
 			view.Acquired.Mod != target || view.Acquired.Value.AttemptID != "directed" {
@@ -212,35 +203,50 @@ func TestAuthority(t *testing.T) {
 			t.Fatalf("source cancelled an acquired transfer: %v", errCancel)
 		}
 	})
-	t.Run("RenewWithDeadEndpoint", func(t *testing.T) {
+	t.Run("HeartbeatWithDeadEndpoint", func(t *testing.T) {
 		dead, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer dead.Close()
+		// The second endpoint accepts TCP but never answers gRPC.
 		store := testStore(t, testConfig(t, "a", endpoint, "http://"+dead.Addr().String()))
-		lease := testGrant(t, store)
-		c := &fakeClock{}
-		c.advance(time.Second)
-		if result := store.renew(t.Context(), lease, c); result.err != nil || result.sent != c.Now() {
-			t.Fatalf("healthy endpoint could not renew lease: %+v", result)
+		inc := testAcquire(t, store)
+		for range 4 {
+			if ok, errBeat := store.heartbeat(t.Context(), inc); !ok || errBeat != nil {
+				t.Fatalf("healthy endpoint could not carry a heartbeat: %v %v", ok, errBeat)
+			}
 		}
-		// The second endpoint never sends gRPC responses, but it must still
-		// receive a connection while the successful one is free to win.
-		tcp := dead.(*net.TCPListener)
-		_ = tcp.SetDeadline(time.Now().Add(time.Second))
-		conn, err := tcp.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = conn.Close()
 	})
-	t.Run("ServerTTLVerification", func(t *testing.T) {
-		cfg := testConfig(t, "a", endpoint)
-		cfg.LeaseTTL = 1 // etcd's default minimum TTL exceeds one second
-		store := testStore(t, cfg)
-		if _, err := store.grant(t.Context()); err == nil {
-			t.Fatal("accepted a TTL different from the request")
+	t.Run("RevokingEveryLeaseKeepsAuthority", func(t *testing.T) {
+		// E-1: a resumed leader can apply a stale LeaseRevoke. Revoking every
+		// lease must leave the authority and heartbeat keys in place.
+		f := newProxyAgent(t, endpoint, os.Getpid())
+		f.arm(t)
+		_, inc, _ := f.agent.Snapshot()
+		client := f.agent.store.client
+		if _, errGrant := client.Grant(t.Context(), 60); errGrant != nil {
+			t.Fatal(errGrant)
+		}
+		leases, err := client.Leases(t.Context())
+		if err != nil || len(leases.Leases) == 0 {
+			t.Fatalf("list leases: %v %v", leases, err)
+		}
+		for _, lease := range leases.Leases {
+			if _, errRevoke := client.Revoke(t.Context(), lease.ID); errRevoke != nil {
+				t.Fatal(errRevoke)
+			}
+		}
+		sample := f.read(t)
+		if sample.owner == nil || sample.owner.ModRevision != inc || sample.owner.Lease != 0 ||
+			sample.beat == nil || sample.beat.Lease != 0 {
+			t.Fatalf("authority keys changed or carry a lease: %+v", sample)
+		}
+		f.agent.reconcile(t.Context(), sample)
+		f.clock.advance(f.agent.cfg.Heartbeat)
+		f.agent.beat(t.Context())
+		if role, current, _ := f.agent.Snapshot(); role != "writer" || current != inc || f.fences.Load() != 0 {
+			t.Fatalf("writer lost authority after lease revocations: %s %d fences=%d", role, current, f.fences.Load())
 		}
 	})
 	t.Run("SelfFence", func(t *testing.T) {
@@ -260,7 +266,10 @@ func TestAuthority(t *testing.T) {
 		if role, _, until := f.agent.Snapshot(); role != "fenced" || until != 0 || f.fences.Load() != 1 {
 			t.Fatalf("did not fence at the exact deadline: %s %d %d", role, until, f.fences.Load())
 		}
-		f.assertOwner(t, inc) // self-fence by itself does not revoke a lease
+		f.assertOwner(t, inc) // self-fence by itself does not release authority
+		if got := f.releasedIncarnation(t); got != 0 {
+			t.Fatalf("self-fence released incarnation %d", got)
+		}
 	})
 	t.Run("SelfFenceClosesGatewayTunnel", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())
@@ -317,7 +326,7 @@ func TestAuthority(t *testing.T) {
 	})
 	t.Run("PollBeforeAcquire", func(t *testing.T) {
 		f := newProxyAgent(t, endpoint, os.Getpid())
-		earlier := f.agent.store.readAuthority(t.Context())
+		earlier := f.read(t)
 		f.arm(t)
 		_, inc, _ := f.agent.Snapshot()
 		f.agent.reconcile(t.Context(), earlier)
@@ -349,13 +358,15 @@ func TestAuthority(t *testing.T) {
 		shutdown()
 		f.http.Close()
 		waitDisconnected(t, f.agent.proxy)
+		_, inc, _ := f.agent.Snapshot()
 		f.agent.sampleProxy(t.Context())
-		f.assertOwner(t, 0)
+		f.agent.releases.Wait()
+		f.assertReleased(t, inc)
 		if f.fences.Load() != 1 {
 			t.Fatal("proxy death did not fence")
 		}
 	})
-	t.Run("ShutdownRevokesImmediatelyWhenProxyPIDIsGone", func(t *testing.T) {
+	t.Run("ShutdownReleasesImmediatelyWhenProxyPIDIsGone", func(t *testing.T) {
 		process := exec.Command("sh", "-c", "exec sleep 60")
 		if err := process.Start(); err != nil {
 			t.Fatal(err)
@@ -367,6 +378,7 @@ func TestAuthority(t *testing.T) {
 		t.Cleanup(shutdown)
 		f := newProxyAgent(t, endpoint, process.Process.Pid)
 		f.arm(t)
+		_, inc, _ := f.agent.Snapshot()
 		_ = f.conn.Close()
 		shutdown()
 		waitDisconnected(t, f.agent.proxy)
@@ -376,7 +388,7 @@ func TestAuthority(t *testing.T) {
 		if err := f.agent.Shutdown(ctx); err != nil {
 			t.Fatal(err)
 		}
-		f.assertOwner(t, 0)
+		f.assertReleased(t, inc)
 	})
 
 	t.Run("ShutdownWaitsForLastPublishedDeadline", func(t *testing.T) {
@@ -400,14 +412,18 @@ func TestAuthority(t *testing.T) {
 			}
 		}
 		f.assertOwner(t, inc)
-		f.clock.now.Store(until)
+		if got := f.releasedIncarnation(t); got != 0 {
+			t.Fatalf("released incarnation %d before the last published deadline", got)
+		}
+		// The proxy's gates close within FenceSlack after its deadline.
+		f.clock.now.Store(until + int64(config.FenceSlack))
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		f.assertOwner(t, 0)
+		f.assertReleased(t, inc)
 	})
 
-	t.Run("AuthorityTransitionsAndRevokeErrorsAreLogged", func(t *testing.T) {
+	t.Run("AuthorityTransitionsAndReleaseErrorsAreLogged", func(t *testing.T) {
 		var output bytes.Buffer
 		previous := slog.Default()
 		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
@@ -417,15 +433,16 @@ func TestAuthority(t *testing.T) {
 		f.arm(t)
 		_, _, deadline := f.agent.Snapshot()
 		f.clock.now.Store(0)
-		f.agent.renewLease(t.Context())
-		f.agent.renewLease(t.Context())
+		f.agent.beat(t.Context())
+		f.agent.beat(t.Context())
 
 		f.clock.now.Store(deadline)
 		f.agent.publish()
+		f.clock.advance(config.FenceSlack)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		if err := f.agent.Shutdown(ctx); err == nil {
-			t.Fatal("expected canceled revoke")
+			t.Fatal("expected canceled release")
 		}
 		if err := f.agent.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
@@ -446,7 +463,7 @@ func TestAuthority(t *testing.T) {
 				counts[entry.Msg]++
 			}
 		}
-		for _, event := range []string{"authority_acquired", "local_deadline", "authority_renew_lost", "authority_revoke_failed", "authority_revoked"} {
+		for _, event := range []string{"authority_acquired", "local_deadline", "authority_heartbeat_failed", "authority_release_failed", "authority_released"} {
 			if counts[event] != 1 {
 				t.Fatalf("want one %s event, got %d", event, counts[event])
 			}
@@ -517,7 +534,8 @@ func TestAuthority(t *testing.T) {
 
 		f.clock.advance(time.Nanosecond)
 		f.agent.sampleProxy(t.Context())
-		f.assertOwner(t, 0)
+		f.agent.releases.Wait()
+		f.assertReleased(t, inc)
 		if got := f.agent.Status(); !slices.Contains(got.EligibilityReasons, "proxy_hang_cooldown") {
 			t.Fatalf("disconnected holder missed cooldown: %+v", got)
 		}
@@ -531,7 +549,7 @@ func TestAuthority(t *testing.T) {
 		lastPublished := f.agent.lastPublished
 		f.clock.advance(500 * time.Millisecond)
 		f.agent.sampleProxy(t.Context())
-		f.agent.renewLease(t.Context())
+		f.agent.beat(t.Context())
 		f.agent.publish()
 		if f.agent.lastPublished != lastPublished {
 			t.Fatal("a failed liveness probe emitted another writer frame")
@@ -548,19 +566,21 @@ func TestAuthority(t *testing.T) {
 		}
 		f.clock.advance(1500 * time.Millisecond)
 		f.agent.sampleProxy(t.Context())
-		f.assertOwner(t, 0)
+		f.agent.releases.Wait()
+		f.assertReleased(t, inc)
 		f.unhealthy.Store(false)
 		f.clock.advance(time.Second)
 		f.agent.sampleProxy(t.Context())
-		f.agent.renewLease(t.Context())
+		f.agent.beat(t.Context())
 		f.clock.advance(30*time.Second - 1)
 		f.agent.sampleProxy(t.Context())
-		f.agent.reconcile(t.Context(), f.agent.store.readAuthority(t.Context()))
-		f.assertOwner(t, 0)
+		f.poll(t)
+		f.assertReleased(t, inc)
 		f.clock.advance(1)
 		f.agent.sampleProxy(t.Context())
-		f.agent.reconcile(t.Context(), f.agent.store.readAuthority(t.Context()))
-		f.agent.renewLease(t.Context())
+		// The released incarnation is free at once; no takeover wait applies.
+		f.poll(t)
+		f.agent.beat(t.Context())
 		if role, newInc, _ := f.agent.Snapshot(); role != "writer" || newInc <= inc {
 			t.Fatalf("recovered proxy not eligible: %s %d", role, newInc)
 		}
@@ -578,6 +598,13 @@ type proxyAgent struct {
 
 func newProxyAgent(t *testing.T, endpoint string, pid int) *proxyAgent {
 	t.Helper()
+	return newNodeAgent(t, testConfig(t, "a", endpoint), pid)
+}
+
+// newNodeAgent starts an agent for cfg.Node with a virtual clock and a
+// connected fake proxy. Nodes created in one test share one etcd prefix.
+func newNodeAgent(t *testing.T, cfg config.Config, pid int) *proxyAgent {
+	t.Helper()
 	f := &proxyAgent{clock: &fakeClock{}}
 	f.clock.advance(time.Second)
 	f.http = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -588,7 +615,6 @@ func newProxyAgent(t *testing.T, endpoint string, pid int) *proxyAgent {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(f.http.Close)
-	cfg := testConfig(t, "a", endpoint)
 	cfg.Proxy.LivezURL = f.http.URL + "/livez"
 	cfg.Proxy.StartupzURL = f.http.URL + "/startupz"
 	store := testStore(t, cfg)
@@ -627,17 +653,56 @@ func newProxyAgent(t *testing.T, endpoint string, pid int) *proxyAgent {
 	}
 	_ = f.conn.SetReadDeadline(time.Time{})
 	f.agent = NewAgent(cfg, store, f.clock, server, func() { f.fences.Add(1) })
+	f.agent.discipline = func() (clock.Discipline, error) { return clock.Discipline{Tick: 10000}, nil }
+	t.Cleanup(f.agent.stopTakeoverTimer)
 	return f
 }
 
+// arm acquires the absent authority key and confirms one heartbeat.
 func (f *proxyAgent) arm(t *testing.T) {
 	t.Helper()
 	f.agent.sampleProxy(t.Context())
-	f.agent.renewLease(t.Context())
-	f.agent.reconcile(t.Context(), f.agent.store.readAuthority(t.Context()))
-	f.agent.renewLease(t.Context())
+	f.poll(t)
+	f.agent.beat(t.Context())
 	if role, _, _ := f.agent.Snapshot(); role != "writer" {
 		t.Fatalf("did not become writer: %+v", f.agent.Status())
+	}
+}
+
+// read samples authority the way the poll loop does.
+func (f *proxyAgent) read(t *testing.T) authorityRead {
+	t.Helper()
+	sample := f.agent.store.readAuthority(t.Context())
+	sample.at = f.agent.clock.Now()
+	return sample
+}
+
+func (f *proxyAgent) poll(t *testing.T) {
+	t.Helper()
+	sample := f.read(t)
+	if sample.err != nil {
+		t.Fatalf("authority read: %v", sample.err)
+	}
+	f.agent.reconcile(t.Context(), sample)
+}
+
+// releasedIncarnation returns the incarnation the heartbeat key releases, or 0.
+func (f *proxyAgent) releasedIncarnation(t *testing.T) int64 {
+	t.Helper()
+	sample := f.agent.store.readAuthority(t.Context())
+	if sample.err != nil {
+		t.Fatal(sample.err)
+	}
+	return sample.releasedIncarnation()
+}
+
+// assertReleased checks that incarnation still names the authority key and
+// that its holder has released it.
+func (f *proxyAgent) assertReleased(t *testing.T, incarnation int64) {
+	t.Helper()
+	f.assertOwner(t, incarnation)
+	if got := f.releasedIncarnation(t); got != incarnation {
+		t.Fatalf("want incarnation %d released, got %d", incarnation, got)
 	}
 }
 
