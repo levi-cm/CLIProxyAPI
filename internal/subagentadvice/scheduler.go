@@ -421,15 +421,16 @@ func (f *forecaster) buildOffer(c ModelCapability, id string, contextTokens int,
 	}
 	info, known := discovered[discoveredKey(o.provider, id)]
 	o.capabilitySource = "configured"
-	supported := func(Step) bool { return true }
+	supportedEffort := func(string) bool { return true }
 	if known && len(info.Levels) > 0 {
 		levels := map[string]bool{}
 		for _, l := range info.Levels {
 			levels[normalizeEffort(l)] = true
 		}
-		supported = func(step Step) bool { return levels[step.Effort] }
+		supportedEffort = func(effort string) bool { return levels[effort] }
 		o.capabilitySource = "registry+configured"
 	}
+	supported := func(step Step) bool { return supportedEffort(step.Effort) }
 	if !supported(c.Normal) {
 		o.reason = "no_supported_effort"
 		return o
@@ -440,6 +441,10 @@ func (f *forecaster) buildOffer(c ModelCapability, id string, contextTokens int,
 			// An unsupported step falls back to the normal one.
 			step = c.Normal
 		}
+		o.steps[level] = step
+	}
+	for level, step := range o.steps {
+		step.MinEffort = effortFloor(f.cfg.MinEffort, step.Effort, supportedEffort)
 		o.steps[level] = step
 	}
 	var efforts []string

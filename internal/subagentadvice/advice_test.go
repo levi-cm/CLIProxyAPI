@@ -878,6 +878,8 @@ func TestConfigValidation(t *testing.T) {
 		{Prices: map[string]Price{"x*": {}}},
 		{Models: []ModelCapability{{Name: "x", Match: []string{"x"}, Price: &Price{Input: -1, Output: 2}}}},
 		{ReuseSeconds: 10},
+		{MinEffort: "ultra"},
+		{MinEffort: "max"},
 		{TrendDays: 0.5},
 		{TrendDays: 40},
 		{TrendDays: math.NaN()},

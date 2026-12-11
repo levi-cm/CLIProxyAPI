@@ -62,6 +62,10 @@ type Config struct {
 	InFlightRequestPercent float64 `yaml:"in-flight-request-percent,omitempty" json:"in-flight-request-percent,omitempty"`
 	// FastMode is "auto" (default) or "off".
 	FastMode string `yaml:"fast-mode,omitempty" json:"fast-mode,omitempty"`
+	// MinEffort turns each advised effort into a range: from MinEffort up to
+	// the step's effort, and agents pick within it per task. Empty advises the
+	// step's effort alone.
+	MinEffort string `yaml:"min-effort,omitempty" json:"min-effort,omitempty"`
 	// ReuseSeconds is how long orchestrators reuse advice before asking again
 	// (default 300), within the refresh bounds and never past a known change.
 	ReuseSeconds int `yaml:"reuse-seconds,omitempty" json:"reuse-seconds,omitempty"`
@@ -164,6 +168,10 @@ type ModelCapability struct {
 // Step is one reasoning effort and execution mode.
 type Step struct {
 	Effort string `yaml:"effort" json:"effort"`
+	// MinEffort is the lowest effort of the advised range, set from the
+	// config's min-effort and the model's supported efforts; empty means
+	// Effort alone.
+	MinEffort string `yaml:"-" json:"-"`
 	// Mode is standard (default), fast or priority.
 	Mode string `yaml:"mode,omitempty" json:"mode,omitempty"`
 }
@@ -284,6 +292,9 @@ func (cfg Config) Resolve() Config {
 	if v := strings.TrimSpace(cfg.FastMode); v != "" {
 		out.FastMode = strings.ToLower(v)
 	}
+	if v := strings.TrimSpace(cfg.MinEffort); v != "" {
+		out.MinEffort = normalizeEffort(v)
+	}
 	setInt(&out.ReuseSeconds, cfg.ReuseSeconds)
 	setFloat(&out.TrendDays, cfg.TrendDays)
 	setFloat(&out.CreditSpendDays, cfg.CreditSpendDays)
@@ -386,6 +397,9 @@ func (cfg Config) Validate() error {
 	}
 	if r.XHighBelowRatio <= 0 || r.XHighBelowRatio > r.ConserveAboveRatio {
 		return fmt.Errorf("ratios must satisfy 0 < xhigh-below-ratio <= conserve-above-ratio")
+	}
+	if r.MinEffort != "" && (effortRank(r.MinEffort) < 0 || r.MinEffort == "max") {
+		return fmt.Errorf("min-effort %q is not an effort that may be advised", r.MinEffort)
 	}
 	if r.FastHorizonHours <= 0 {
 		return fmt.Errorf("fast-horizon-hours must be positive")
@@ -551,6 +565,21 @@ func effortRank(e string) int {
 		}
 	}
 	return -1
+}
+
+// effortFloor is the lowest supported effort from floor up to (not including)
+// top, or "" when floor is unset or not below top: then top alone is advised.
+func effortFloor(floor, top string, supported func(string) bool) string {
+	lo, hi := effortRank(floor), effortRank(top)
+	if floor == "" || lo < 0 || lo >= hi {
+		return ""
+	}
+	for _, e := range effortOrder[lo:hi] {
+		if supported(e) {
+			return e
+		}
+	}
+	return ""
 }
 
 func sortEfforts(efforts []string) []string {

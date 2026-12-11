@@ -106,15 +106,18 @@ type Trend struct {
 
 // ModelAdvice is how subagents should use one model, in preference order.
 type ModelAdvice struct {
-	Capability       string            `json:"capability"`
-	Provider         string            `json:"provider"`
-	Model            string            `json:"model"`
-	ReasoningEffort  string            `json:"reasoning_effort"`
-	Mode             string            `json:"mode"`
-	Posture          string            `json:"posture"`
-	Harnesses        map[string]string `json:"harnesses"`
-	CapabilitySource string            `json:"capability_source"`
-	Reason           string            `json:"reason"`
+	Capability string `json:"capability"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	// ReasoningEffort is the highest effort advised. ReasoningEffortMin, when
+	// set, is the lowest: agents pick within that range for each task.
+	ReasoningEffort    string            `json:"reasoning_effort"`
+	ReasoningEffortMin string            `json:"reasoning_effort_min,omitempty"`
+	Mode               string            `json:"mode"`
+	Posture            string            `json:"posture"`
+	Harnesses          map[string]string `json:"harnesses"`
+	CapabilitySource   string            `json:"capability_source"`
+	Reason             string            `json:"reason"`
 }
 
 // Freshness describes the age of the quota evidence behind a response.

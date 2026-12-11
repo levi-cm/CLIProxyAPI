@@ -55,6 +55,52 @@ func TestTrendRatioPicksPosture(t *testing.T) {
 	}
 }
 
+// min-effort turns each advised effort into a range the agent picks from per
+// task: from the floor up to the posture's effort. A floor at or above that
+// effort, or one the model does not support, leaves the effort alone.
+func TestMinEffortAdvisesARange(t *testing.T) {
+	cases := []struct {
+		name, floor                        string
+		ratio                              float64
+		claudeMin, claude, codexMin, codex string
+	}{
+		{"use more", "medium", 0.3, "medium", "xhigh", "medium", "xhigh"},
+		{"normal", "medium", 0.8, "medium", "high", "medium", "high"},
+		{"conserve", "medium", 1.2, "medium", "high", "", "medium"},
+		{"unset", "", 0.3, "", "xhigh", "", "xhigh"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _ := newTestService(t, Config{MinEffort: tc.floor}, trendFleet(eachFor(tc.ratio), eachFor(tc.ratio), 72))
+			a := mustAdvise(t, svc, Request{})
+			o, s := by(a, opus), by(a, sol)
+			if o == nil || s == nil || o.ReasoningEffortMin != tc.claudeMin || o.ReasoningEffort != tc.claude || s.ReasoningEffortMin != tc.codexMin || s.ReasoningEffort != tc.codex {
+				t.Fatalf("opus %+v\nsol %+v", o, s)
+			}
+			text := a.Text()
+			if tc.claudeMin != "" {
+				line := opus + " effort=" + tc.claudeMin + ".." + tc.claude + " mode=standard | "
+				if !strings.Contains(text, line) || !strings.Contains(text, " to "+effortName(tc.claude)+", pick per task | ") {
+					t.Fatalf("text has no range:\n%s", text)
+				}
+			} else if !strings.Contains(text, opus+" effort="+tc.claude+" mode=standard | ") || strings.Contains(text, "pick per task") {
+				t.Fatalf("text without a floor:\n%s", text)
+			}
+		})
+	}
+
+	// The floor rises to the lowest supported effort below the top, or drops
+	// when the model supports none.
+	inv := trendFleet(eachFor(0.8), eachFor(0.8), 72)
+	inv.Models[0].Levels = []string{"low", "high", "xhigh"}
+	inv.Models[2].Levels = []string{"high", "xhigh"}
+	svc, _, _ := newTestService(t, Config{MinEffort: "low"}, inv)
+	a := mustAdvise(t, svc, Request{})
+	if o, s := by(a, opus), by(a, sol); o == nil || s == nil || o.ReasoningEffortMin != "low" || s.ReasoningEffortMin != "" || s.ReasoningEffort != "high" {
+		t.Fatalf("opus %+v\nsol %+v", o, s)
+	}
+}
+
 // Fast (Claude) and priority (Codex) are added only when, at the trend,
 // at least half an account of allowance expires unused within a day.
 func TestFastOnlyWhenAllowanceExpiresSoon(t *testing.T) {

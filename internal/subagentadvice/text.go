@@ -42,7 +42,11 @@ func (a Advice) Text() string {
 		for _, name := range names {
 			hints = append(hints, name+": "+m.Harnesses[name])
 		}
-		fmt.Fprintf(&b, "%s effort=%s mode=%s | %s | %s\n", m.Model, m.ReasoningEffort, m.Mode, stepText(m), strings.Join(hints, ", "))
+		step := stepText(m)
+		if m.ReasoningEffortMin != "" {
+			step += ", pick per task"
+		}
+		fmt.Fprintf(&b, "%s effort=%s mode=%s | %s | %s\n", m.Model, effortValue(m), m.Mode, step, strings.Join(hints, ", "))
 	}
 	for _, w := range a.Warnings {
 		fmt.Fprintf(&b, "warning: %s\n", w)
@@ -60,8 +64,8 @@ func (a Advice) models(provider string) *ModelAdvice {
 	return nil
 }
 
-// effortName is the human name of an effort; the machine value stays in
-// effort= because harnesses take it as is.
+// effortName is the human name of an effort; the machine values stay in
+// effort= because harnesses take them as is.
 func effortName(effort string) string {
 	if effort == "xhigh" {
 		return "extra high"
@@ -69,14 +73,27 @@ func effortName(effort string) string {
 	return effort
 }
 
+// effortValue is the effort= value: one effort, or a range such as
+// "medium..xhigh" to pick from per task.
+func effortValue(m ModelAdvice) string {
+	if m.ReasoningEffortMin == "" {
+		return m.ReasoningEffort
+	}
+	return m.ReasoningEffortMin + ".." + m.ReasoningEffort
+}
+
 // stepText is the posture and step, for example "use more, extra high + fast".
 func stepText(m ModelAdvice) string {
 	return postureName(m.Posture) + ", " + effortText(m)
 }
 
-// effortText is the effort and mode, for example "extra high + fast".
+// effortText is the effort and mode, for example "extra high + fast" or
+// "medium to extra high".
 func effortText(m ModelAdvice) string {
 	text := effortName(m.ReasoningEffort)
+	if m.ReasoningEffortMin != "" {
+		text = effortName(m.ReasoningEffortMin) + " to " + text
+	}
 	if m.Mode != ModeStandard {
 		text += " + " + m.Mode
 	}

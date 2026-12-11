@@ -232,15 +232,16 @@ func modelAdvice(c modelChoice) ModelAdvice {
 		harnesses[name] = model
 	}
 	m := ModelAdvice{
-		Capability:       c.offer.cap.Name,
-		Provider:         c.offer.provider,
-		Model:            c.offer.model,
-		ReasoningEffort:  c.step.Effort,
-		Mode:             c.step.Mode,
-		Posture:          c.posture,
-		Harnesses:        harnesses,
-		CapabilitySource: c.offer.capabilitySource,
-		Reason:           c.reason,
+		Capability:         c.offer.cap.Name,
+		Provider:           c.offer.provider,
+		Model:              c.offer.model,
+		ReasoningEffort:    c.step.Effort,
+		ReasoningEffortMin: c.step.MinEffort,
+		Mode:               c.step.Mode,
+		Posture:            c.posture,
+		Harnesses:          harnesses,
+		CapabilitySource:   c.offer.capabilitySource,
+		Reason:             c.reason,
 	}
 	return m
 }
