@@ -137,3 +137,14 @@ func TestLastCallPrecedesExhausted(t *testing.T) {
 		t.Fatalf("claim = %+v, want last call on one first", plan.Claim)
 	}
 }
+
+func TestExhaustedTreatsARenewedWindowAsOpen(t *testing.T) {
+	fleet := screenshotFleet()
+	fleet[0].Weekly.Used = 100
+	// Account two's fresh read still shows it used up, but its window renewed
+	// a minute ago: it has a full week open, so no reset is spent.
+	fleet[1].Weekly.ResetAt = testNow.Add(-time.Minute)
+	if plan := Decide(Input{Now: testNow, Accounts: fleet}); plan.Claim != nil {
+		t.Fatalf("claim = %+v, want none while account two has renewed", plan.Claim)
+	}
+}

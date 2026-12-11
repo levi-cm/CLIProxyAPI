@@ -32,9 +32,13 @@ func (a *Archive) ImportLegacy(dir string) error {
 	if a.enabled == nil || !a.enabled() || a.importing {
 		return nil
 	}
+	files, err := openLegacy(dir)
+	if err != nil {
+		return err
+	}
 	a.importing = true
 	defer func() { a.importing = false }()
-	return a.importLegacy(dir, true)
+	return a.importLegacy(files, true)
 }
 
 // StartLegacyImport imports the legacy files in the background, releasing the
@@ -44,6 +48,23 @@ func (a *Archive) ImportLegacy(dir string) error {
 func (a *Archive) StartLegacyImport(dir string, done func(error)) {
 	if a == nil {
 		return
+	}
+	finish := func(err error) {
+		a.mu.Lock()
+		a.importing = false
+		if err != nil && !errors.Is(err, errHistoryClosed) {
+			// A failed import is retried at the next start, never inline under
+			// the lock, which would block serving and readiness again.
+			a.importComplete = true
+		}
+		a.mu.Unlock()
+		if errors.Is(err, errHistoryClosed) {
+			// Shutdown interrupted it; the next start resumes from the markers.
+			err = nil
+		}
+		if done != nil {
+			done(err)
+		}
 	}
 	a.mu.Lock()
 	a.legacyDir = dir
@@ -58,19 +79,14 @@ func (a *Archive) StartLegacyImport(dir string, done func(error)) {
 		}
 		return
 	}
-	go func() {
-		err := a.importLegacy(dir, false)
-		if errors.Is(err, errHistoryClosed) {
-			// Shutdown interrupted it; the next start resumes from the markers.
-			err = nil
-		}
-		a.mu.Lock()
-		a.importing = false
-		a.mu.Unlock()
-		if done != nil {
-			done(err)
-		}
-	}()
+	// The files are opened now: a rotation while they are imported then
+	// cannot move an unread file under a name already imported.
+	files, err := openLegacy(dir)
+	if err != nil {
+		finish(err)
+		return
+	}
+	go func() { finish(a.importLegacy(files, false)) }()
 }
 
 func (a *Archive) prepare() error {
@@ -80,28 +96,74 @@ func (a *Archive) prepare() error {
 	// A background import is never repeated inline: records it has not
 	// reached yet only show up a little later.
 	if a.legacyDir != "" && !a.importComplete && !a.importing && a.enabled != nil && a.enabled() {
+		files, err := openLegacy(a.legacyDir)
+		if err != nil {
+			return err
+		}
 		a.importing = true
 		defer func() { a.importing = false }()
-		return a.importLegacy(a.legacyDir, true)
+		return a.importLegacy(files, true)
 	}
 	return nil
 }
 
-// importLegacy imports the legacy files. With held, the caller holds the
-// archive lock throughout; otherwise it is taken for each batch only.
-func (a *Archive) importLegacy(dir string, held bool) (err error) {
+type legacyFile struct {
+	name string
+	f    *os.File
+}
+
+// openLegacy opens every legacy file at once, oldest first. Open handles keep
+// their content across a later rename or deletion by the rotating writer.
+func openLegacy(dir string) (files []legacyFile, err error) {
+	if err = checkDirectory(dir); err != nil {
+		return nil, err
+	}
+	source, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	defer func() {
+		if err != nil {
+			closeLegacy(files)
+			files = nil
+		}
+	}()
+	for _, name := range []string{"usage.2.jsonl", "usage.1.jsonl", "usage.jsonl"} {
+		info, e := source.Lstat(name)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil || !info.Mode().IsRegular() {
+			return files, errors.New("unsafe legacy segment")
+		}
+		f, e := source.Open(name)
+		if e != nil {
+			return files, e
+		}
+		files = append(files, legacyFile{name: name, f: f})
+		if st, e := f.Stat(); e != nil || !st.Mode().IsRegular() {
+			return files, errors.New("unsafe legacy segment")
+		}
+	}
+	return files, nil
+}
+
+func closeLegacy(files []legacyFile) {
+	for _, l := range files {
+		_ = l.f.Close()
+	}
+}
+
+// importLegacy imports and closes the opened legacy files. With held, the
+// caller holds the archive lock throughout; otherwise it is taken for each
+// batch only.
+func (a *Archive) importLegacy(files []legacyFile, held bool) (err error) {
+	defer closeLegacy(files)
 	lock, unlock := a.mu.Lock, a.mu.Unlock
 	if held {
 		lock, unlock = func() {}, func() {}
 	}
-	if err = checkDirectory(dir); err != nil {
-		return err
-	}
-	source, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer source.Close()
 	lock()
 	if a.closed {
 		unlock()
@@ -125,22 +187,11 @@ func (a *Archive) importLegacy(dir string, held bool) (err error) {
 			unlock()
 		}()
 	}
-	for _, name := range []string{"usage.2.jsonl", "usage.1.jsonl", "usage.jsonl"} {
-		info, e := source.Lstat(name)
-		if os.IsNotExist(e) {
-			continue
-		}
-		if e != nil || !info.Mode().IsRegular() {
-			return errors.New("unsafe legacy segment")
-		}
-		f, e := source.Open(name)
-		if e != nil {
-			return e
-		}
+	for _, l := range files {
+		name, f := l.name, l.f
 		h := sha256.New()
-		_, e = io.Copy(h, f)
+		_, e := io.Copy(h, f)
 		if e != nil {
-			_ = f.Close()
 			return e
 		}
 		digest := hex.EncodeToString(h.Sum(nil))
@@ -148,25 +199,17 @@ func (a *Archive) importLegacy(dir string, held bool) (err error) {
 		lock()
 		if a.closed {
 			unlock()
-			_ = f.Close()
 			return errHistoryClosed
 		}
 		_, e = a.root.Lstat(marker)
 		unlock()
 		if e == nil {
-			_ = f.Close()
 			continue
 		}
 		if _, e = f.Seek(0, io.SeekStart); e != nil {
-			_ = f.Close()
 			return e
 		}
-		reader := bufio.NewReader(f)
-		if e = a.importLines(reader, name, lock, unlock); e != nil {
-			_ = f.Close()
-			return e
-		}
-		if e = f.Close(); e != nil {
+		if e = a.importLines(bufio.NewReader(f), name, lock, unlock); e != nil {
 			return e
 		}
 		lock()

@@ -161,3 +161,66 @@ func TestBackgroundLegacyImportResumesAfterClose(t *testing.T) {
 		t.Fatalf("archived %d records, want %d", got, len(ids))
 	}
 }
+
+// Files are opened before the import runs, so a rotation during it never
+// moves an unread file under a name already imported.
+func TestLegacyImportSurvivesRotationDuringImport(t *testing.T) {
+	dir := t.TempDir()
+	var all []string
+	for _, name := range []string{"usage.2.jsonl", "usage.1.jsonl", "usage.jsonl"} {
+		raw, ids := legacyUUIDLines(importBatch + 3)
+		all = append(all, ids...)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := New(dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := openLegacy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate: drop usage.2, shift the others and start a new usage.jsonl.
+	for _, step := range [][2]string{{"usage.1.jsonl", "usage.2.jsonl"}, {"usage.jsonl", "usage.1.jsonl"}} {
+		if err := os.Rename(filepath.Join(dir, step[0]), filepath.Join(dir, step[1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "usage.jsonl"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.importLegacy(files, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countArchivedRequests(t, dir); got != len(all) {
+		t.Fatalf("archived %d records, want all %d", got, len(all))
+	}
+}
+
+// A failed background import waits for the next start; appends never retry
+// it inline under the lock.
+func TestFailedBackgroundImportIsNotRetriedInline(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "usage.jsonl"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	done := make(chan error, 1)
+	a.StartLegacyImport(dir, func(err error) { done <- err })
+	if err := <-done; err == nil {
+		t.Fatal("import of an unsafe segment succeeded")
+	}
+	a.HandleUsage(context.Background(), usage.Record{RequestID: uuid.NewString(), Provider: "codex", AuthID: "fixture", Model: "m", RequestedAt: time.Now()})
+	if s := a.Status(); s.WriteErrors != 0 || !s.Healthy {
+		t.Fatalf("append retried the failed import inline: %+v", s)
+	}
+}

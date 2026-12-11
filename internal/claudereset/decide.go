@@ -349,12 +349,13 @@ func exhaustedTarget(in Input) *Claim {
 }
 
 // servingLeft is the weekly allowance account a can serve now. Missing,
-// stale or unconfirmed evidence counts as open, so no spend relies on it.
+// stale or unconfirmed evidence counts as open, so no spend relies on it, and
+// so does a window that renewed since it was read.
 func servingLeft(a Account, now time.Time) float64 {
 	if !a.Healthy {
 		return 0
 	}
-	if unconfirmed(a) || !a.Weekly.fresh(now) {
+	if unconfirmed(a) || !a.Weekly.Current(now) {
 		return 100
 	}
 	if sessionBlocked(a, now) {
