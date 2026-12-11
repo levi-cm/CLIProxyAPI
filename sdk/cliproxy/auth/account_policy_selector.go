@@ -442,41 +442,57 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 		s.decision(selected, provider, model, reason, e, false)
 		return selected, nil
 	}
-	// Automatic assessment may observe newer hard blocks or deadlines. Refresh
-	// fallback evidence instead of selecting from the superseded evaluation.
-	eligible, evaluations, _ = s.evaluate(provider, model, eligible)
-	if len(eligible) == 0 {
-		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
-			return nil, floor
+	// The second pass ranks without equal-renewal balancing, after balancing
+	// found newer or inconsistent evidence for an account it compared. Both
+	// passes start from the same candidates, before tier filtering.
+	pool := eligible
+	for balance := true; ; balance = false {
+		// Automatic assessment may observe newer hard blocks or deadlines. Refresh
+		// fallback evidence instead of selecting from the superseded evaluation.
+		eligible, evaluations, _ = s.evaluate(provider, model, pool)
+		if len(eligible) == 0 {
+			if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
+				return nil, floor
+			}
+			return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
 		}
-		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
-	}
-	eligible = policyRankingCandidates(eligible, evaluations)
-	ranked := make([]*Auth, 0, len(eligible))
-	claudeIncomplete := false
-	for _, a := range eligible {
-		if !evaluations[a.ID].Deadline.IsZero() {
-			ranked = append(ranked, a)
-		} else if isClaudeAuth(a) {
-			claudeIncomplete = true
+		eligible = policyRankingCandidates(eligible, evaluations)
+		ranked := make([]*Auth, 0, len(eligible))
+		claudeIncomplete := false
+		for _, a := range eligible {
+			if !evaluations[a.ID].Deadline.IsZero() {
+				ranked = append(ranked, a)
+			} else if isClaudeAuth(a) {
+				claudeIncomplete = true
+			}
 		}
-	}
-	// A Claude account is observed only after it serves a request, so ranking
-	// before every account has been observed would starve the unobserved ones.
-	if len(ranked) == 0 || claudeIncomplete {
-		a, err := s.effectiveFallback().Pick(ctx, provider, model, opts, eligible)
-		s.decision(a, provider, model, "missing_or_stale_evidence", accountpolicy.Evaluation{}, true)
-		return a, err
-	}
-	best := ranked[0]
-	for _, candidate := range ranked[1:] {
-		if earlierPolicyAuth(candidate, best, evaluations) {
-			best = candidate
+		// A Claude account is observed only after it serves a request, so ranking
+		// before every account has been observed would starve the unobserved ones.
+		if len(ranked) == 0 || claudeIncomplete {
+			a, err := s.effectiveFallback().Pick(ctx, provider, model, opts, eligible)
+			s.decision(a, provider, model, "missing_or_stale_evidence", accountpolicy.Evaluation{}, true)
+			return a, err
 		}
+		best := ranked[0]
+		for _, candidate := range ranked[1:] {
+			if earlierPolicyAuth(candidate, best, evaluations) {
+				best = candidate
+			}
+		}
+		reason := evaluations[best.ID].Reason
+		if balance {
+			balanced, recheckFailed := s.balanceEqualRenewals(model, opts, best, ranked, evaluations)
+			if recheckFailed {
+				continue
+			}
+			if balanced != best {
+				best, reason = balanced, "equal_renewal_balance"
+			}
+		}
+		e := evaluations[best.ID]
+		s.decision(best, provider, model, reason, e, !e.Known)
+		return best, nil
 	}
-	e := evaluations[best.ID]
-	s.decision(best, provider, model, e.Reason, e, !e.Known)
-	return best, nil
 }
 
 func (r *deadlineRankingSelector) PickUnavailable(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, id string) error {

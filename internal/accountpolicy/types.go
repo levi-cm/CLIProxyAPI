@@ -8,7 +8,10 @@ import (
 )
 
 type Settings struct {
-	// Nil retains the historical conservative spreading gates. False enforces strict deadline order.
+	// Nil retains the historical conservative spreading gates. False disables
+	// forecast-based automatic spreading and keeps deadline order, in which
+	// plain weekly renewals within an hour count as one deadline (owner
+	// decision, 2026-12-11; see sdk/cliproxy/auth/account_policy_equal_renewal.go).
 	AutomaticSpreadingEnabled *bool                     `json:"automatic_spreading_enabled,omitempty" yaml:"automatic-spreading-enabled,omitempty"`
 	AutomationRequired        bool                      `json:"automation_required" yaml:"automation-required"`
 	UsageHistoryEnabled       bool                      `json:"usage_history_enabled" yaml:"usage-history-enabled"`

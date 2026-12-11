@@ -54,9 +54,14 @@ unknown business event may retry. Streams already handed to the downstream
 consumer never replay. SSE/bootstrap and WebSocket paths preserve retry hints.
 The outer API stream bootstrap cannot add retries to a capacity rejection.
 
-`account-policy.automatic-spreading-enabled: false` disables automatic spreading
-and retains earliest eligible renewal priority, including mandatory expiring
+`account-policy.automatic-spreading-enabled: false` disables forecast-based
+automatic spreading and retains earliest eligible renewal priority, including mandatory expiring
 credit safeguards. Omission preserves the existing conservative spreading gates.
+Equal-renewal sharing (owner decision, 2026-12-11; not affected by that flag):
+accounts whose plain weekly allowance renews within one hour count as one
+deadline: new sessions are spread across them by
+remaining allowance and session ID, except in the last two hours before the
+first renewal. Bound sessions keep their owner under the affinity setting.
 
 The authenticated v8 account-policy dashboard includes `capacity_recovery` with
 aggregate `pending` and `pending_bytes`. Capacity logs contain hashed account and

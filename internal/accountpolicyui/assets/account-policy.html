@@ -333,7 +333,9 @@
             <p class="muted">
               Applies across all callers. Account-bound conversations retain
               their owner. Cancelling, expiry or verified exhaustion restores
-              earliest-deadline routing. Automatic spreading requires distant,
+              earliest-deadline routing, in which accounts renewing within an hour
+              share new sessions (equal-renewal sharing). Forecast-based
+              automatic spreading requires distant,
               close renewals, fresh allowance history, a conservative consumption
               forecast and concurrent pressure. The forecast is a heuristic.
               Manual spreading follows active attempts, preferring the earlier renewal
