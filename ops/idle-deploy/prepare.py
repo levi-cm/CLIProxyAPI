@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
 import uuid
@@ -17,6 +18,57 @@ from core import INTERRUPT_MAX_BUDGET,INTERRUPT_ROLLBACK_RESERVE,validate_interr
 
 
 SOURCES={'config.yaml':'config.yaml','account-policy-state':'account-policy-state','auths':'auths','plugins':'plugins','static':'static'}
+
+# Fixture sources copy within the fixed COPY_FLOOR_SECONDS, except the policy
+# state, which grows: its copy and flush each get the floor, or its bytes at a
+# slow disk's pace plus a base, capped so a stuck copy still fails.
+STATE_SOURCE='account-policy-state'
+COPY_FLOOR_SECONDS=120
+COPY_BASE_SECONDS=60
+COPY_MIN_BYTES_PER_SECOND=4*1024*1024
+COPY_MAX_SECONDS=1200
+# The size walk itself gives up after this long and the cap applies. It is
+# checked between directory reads and file stats, so one slow call can overrun it.
+SIZE_WALK_SECONDS=30
+
+
+def tree_bytes(path,limit=None,deadline=None):
+    """Apparent size of the regular files under path; entries that vanish while
+    it is walked are skipped. Stops early once limit bytes are counted, and
+    returns None when the monotonic deadline passes first."""
+    total=0
+    expired=lambda:deadline is not None and time.monotonic()>deadline
+    for root,_,files in os.walk(path):
+        if expired():return None
+        for name in files:
+            if expired():return None
+            try:st=os.lstat(os.path.join(root,name))
+            except OSError:continue
+            if stat.S_ISREG(st.st_mode):total+=st.st_size
+            if limit is not None and total>=limit:return total
+    return None if expired() else total
+
+
+def copy_timeout(path):
+    """Seconds allowed to copy, and then to flush, the state tree at path."""
+    cap_bytes=(COPY_MAX_SECONDS-COPY_BASE_SECONDS)*COPY_MIN_BYTES_PER_SECOND
+    size=tree_bytes(path,limit=cap_bytes,deadline=time.monotonic()+SIZE_WALK_SECONDS)
+    if size is None:return COPY_MAX_SECONDS
+    return int(min(COPY_MAX_SECONDS,max(COPY_FLOOR_SECONDS,COPY_BASE_SECONDS+size/COPY_MIN_BYTES_PER_SECOND)))
+
+
+def copy_sources(fixture):
+    """Copy the fixture sources from production and flush the policy state."""
+    for source in SOURCES:
+        target=fixture/source
+        if source=='config.yaml':shutil.copy2(ROOT/source,target);continue
+        limit=copy_timeout(ROOT/source) if source==STATE_SOURCE else COPY_FLOOR_SECONDS
+        if source==STATE_SOURCE:state_limit=limit
+        target.mkdir(mode=0o700);run(['rsync','-a','--numeric-ids',str(ROOT/source)+'/',str(target)+'/'],timeout=limit)
+    (fixture/'logs').mkdir(mode=0o700)
+    # Flush the fixture copy now: otherwise its writeback stalls Docker's
+    # metadata fsync and the bounded container create below times out.
+    run(['sync','-f',str(fixture/STATE_SOURCE)],timeout=state_limit)
 
 
 def fixture_container(fixture,name,image,command=None):
@@ -131,15 +183,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     if label!=commit:raise RuntimeError('candidate image/source identity mismatch')
     token=uuid.uuid4().hex[:10];directory=STATE_DIR/token;directory.mkdir(parents=True,mode=0o700)
     fixture=directory/'fixture';fixture.mkdir(mode=0o700)
-    for source in SOURCES:
-        target=fixture/source
-        if source=='config.yaml':shutil.copy2(ROOT/source,target)
-        else:
-            target.mkdir(mode=0o700);run(['rsync','-a','--numeric-ids',str(ROOT/source)+'/',str(target)+'/'],timeout=120)
-    (fixture/'logs').mkdir(mode=0o700)
-    # Flush the fixture copy now: otherwise its writeback stalls Docker's
-    # metadata fsync and the bounded container create below times out.
-    run(['sync','-f',str(fixture/'account-policy-state')],timeout=120)
+    copy_sources(fixture)
     shutil.copy2(ROOT/'.env',directory/'env.before')
     (directory/'config.before').write_bytes(original_config)
     if staged is not None:(directory/'config.after').write_bytes(staged)
