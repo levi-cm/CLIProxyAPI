@@ -39,10 +39,12 @@ type Archive struct {
 	active         map[string]string
 	legacyDir      string
 	importComplete bool
-	inFlight       string
-	recovery       map[string]bool
-	owner          *os.File
-	cache          map[string]segmentIndex
+	// importing marks a legacy import in progress, possibly in the background.
+	importing bool
+	inFlight  string
+	recovery  map[string]bool
+	owner     *os.File
+	cache     map[string]segmentIndex
 	// lookupMemo caches parsed lookup leaves and split markers during startup
 	// repair and bulk legacy imports; nil otherwise. Any lookup write clears it.
 	lookupMemo      *lookupMemo

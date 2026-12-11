@@ -55,9 +55,14 @@ func (s *Service) startAccountPolicyHistory() {
 	}
 	s.accountPolicy.SetHistoryCollectionObserver(checkpointCollection)
 	checkpointCollection(s.accountPolicy.Settings().UsageHistoryEnabled)
-	if err = a.ImportLegacy(settings.StateDir); err != nil {
-		log.WithField("component", "account-policy-history").Error("legacy history import incomplete; inference continues")
-	}
+	// The legacy import can take tens of seconds after a long uptime; it runs
+	// in the background so it never delays serving. Deduplication by request
+	// ID keeps it safe alongside live appends.
+	a.StartLegacyImport(settings.StateDir, func(err error) {
+		if err != nil {
+			log.WithField("component", "account-policy-history").Error("legacy history import incomplete; inference continues")
+		}
+	})
 	usage.RegisterNamedPlugin("account-policy-history", a)
 	s.accountPolicy.SetObservationObserver(func(old, next accountpolicy.Snapshot, ops []accountpolicy.Operation) {
 		_ = archiveConfirmedOperations(a, ops)
