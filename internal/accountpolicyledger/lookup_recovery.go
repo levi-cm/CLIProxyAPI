@@ -3,7 +3,10 @@ package accountpolicyledger
 import (
 	"crypto/sha256"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // A commutative checksum lets startup compare complete indexes while retaining
@@ -26,6 +29,109 @@ func (s *lookupSignature) combine(other lookupSignature) {
 	for i := range s.Hash {
 		s.Hash[i] ^= other.Hash[i]
 	}
+}
+
+// forEachParallel calls fn(0..n-1) on up to GOMAXPROCS goroutines and returns
+// when all calls are done. fn must not modify shared Archive state.
+func forEachParallel(n int, fn func(int)) {
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for w := 0; w < min(runtime.GOMAXPROCS(0), n); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				fn(i)
+			}
+		}()
+	}
+	for i := 0; i < n; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// lookupLeaves appends the prefix of every leaf under kind/prefix.
+func (a *Archive) lookupLeaves(kind, prefix string, leaves *[]string) error {
+	split, err := a.lookupSplit(lookupBase(kind, prefix))
+	if err != nil {
+		return err
+	}
+	if !split {
+		*leaves = append(*leaves, prefix)
+		return nil
+	}
+	if len(prefix) >= sha256.Size*2-1 {
+		return errors.New("invalid lookup depth")
+	}
+	for _, digit := range "0123456789abcdef" {
+		if err := a.lookupLeaves(kind, prefix+string(digit), leaves); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lookupTreeSignature is lookupSignature(kind, "") with the leaves read and
+// hashed in parallel, which dominates startup on a large history. Without a
+// memo it keeps no leaf after hashing it, like the recursive walk. With one,
+// workers only read the memo and the buckets they read from disk are added to
+// it afterwards. After the first bad leaf, the remaining leaves are skipped.
+func (a *Archive) lookupTreeSignature(kind string) (lookupSignature, error) {
+	var result lookupSignature
+	var prefixes []string
+	if err := a.lookupLeaves(kind, "", &prefixes); err != nil {
+		return result, err
+	}
+	type leaf struct {
+		// read is a bucket read from disk, kept only to fill the memo.
+		read map[string]string
+		sig  lookupSignature
+		err  error
+	}
+	memo := a.lookupMemo
+	leaves := make([]leaf, len(prefixes))
+	var failed atomic.Bool
+	forEachParallel(len(prefixes), func(i int) {
+		if failed.Load() {
+			return
+		}
+		base := lookupBase(kind, prefixes[i])
+		l := &leaves[i]
+		var bucket map[string]string
+		if memo != nil {
+			bucket = memo.buckets[base]
+		}
+		if bucket == nil {
+			bucket, l.err = a.readLookupBucket(base)
+			if memo != nil {
+				l.read = bucket
+			}
+		}
+		for digest, segment := range bucket {
+			if l.err != nil {
+				break
+			}
+			if !strings.HasPrefix(digest, prefixes[i]) {
+				l.err = errors.New("misplaced lookup entry")
+			}
+			l.sig.add(digest, segment)
+		}
+		if l.err != nil {
+			failed.Store(true)
+		}
+	})
+	for i, l := range leaves {
+		if l.err != nil {
+			return lookupSignature{}, l.err
+		}
+		if l.read != nil {
+			memo.buckets[lookupBase(kind, prefixes[i])] = l.read
+		}
+		result.combine(l.sig)
+	}
+	return result, nil
 }
 
 func (a *Archive) lookupSignature(kind, prefix string) (lookupSignature, error) {
@@ -206,6 +312,8 @@ func (a *Archive) mergeRecoveredLookup(kind, prefix string, entries map[string]s
 		if err != nil {
 			return err
 		}
+		// The map is modified below; an overflowing leaf is never written back.
+		a.forgetLookup(base)
 		for digest, segment := range entries {
 			if _, exists := bucket[digest]; !exists {
 				bucket[digest] = segment

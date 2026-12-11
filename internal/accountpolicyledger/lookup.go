@@ -45,24 +45,55 @@ func lookupBase(kind, prefix string) string {
 	return "lookup/" + kind + "/" + prefix
 }
 
-// lookupMemo avoids re-reading the same few thousand lookup files for every
-// record of a bulk import, where nearly every record is a duplicate. It holds
-// only parsed derived metadata and is dropped on every lookup write or removal.
+// lookupMemo avoids re-reading the same lookup files for every record of a bulk
+// import, where nearly every record is a duplicate, and across the startup
+// repair and its re-check. It holds only parsed derived metadata. A lookup
+// write drops memo entries before writing, and a failed write or a removal
+// drops everything, so the memo never serves a leaf that differs from disk.
 type lookupMemo struct {
 	splits  map[string]bool
 	buckets map[string]map[string]string
+	// pathOnly makes a write drop only the path it writes. The startup repair
+	// sets it, so its re-check reuses every leaf the repair did not rewrite.
+	// Otherwise (bulk import) a write drops everything, which keeps the memo
+	// small while new records are written.
+	pathOnly bool
 }
 
 func (a *Archive) startLookupMemo() {
 	a.lookupMemo = &lookupMemo{splits: map[string]bool{}, buckets: map[string]map[string]string{}}
 }
 
+// startRepairMemo starts a memo whose writes drop only the written path.
+func (a *Archive) startRepairMemo() {
+	a.startLookupMemo()
+	a.lookupMemo.pathOnly = true
+}
+
 func (a *Archive) stopLookupMemo() { a.lookupMemo = nil }
 
 func (a *Archive) resetLookupMemo() {
 	if a.lookupMemo != nil {
+		pathOnly := a.lookupMemo.pathOnly
 		a.startLookupMemo()
+		a.lookupMemo.pathOnly = pathOnly
 	}
+}
+
+// forgetLookup drops the memo entries of one lookup path (a leaf bucket or a
+// split marker, with or without its extension), or the whole memo unless it is
+// a repair memo.
+func (a *Archive) forgetLookup(name string) {
+	if a.lookupMemo == nil {
+		return
+	}
+	if !a.lookupMemo.pathOnly {
+		a.resetLookupMemo()
+		return
+	}
+	base := strings.TrimSuffix(strings.TrimSuffix(name, ".json"), ".split")
+	delete(a.lookupMemo.buckets, base)
+	delete(a.lookupMemo.splits, base)
 }
 
 func (a *Archive) lookupSplit(base string) (bool, error) {
@@ -135,8 +166,14 @@ func (a *Archive) saveLookup(name string, v any) error {
 	return a.writeLookup(name, v, true)
 }
 
-func (a *Archive) writeLookup(name string, v any, durable bool) error {
-	a.resetLookupMemo()
+func (a *Archive) writeLookup(name string, v any, durable bool) (err error) {
+	// Drop the path before writing: callers may have modified the memo's map.
+	a.forgetLookup(name)
+	defer func() {
+		if err != nil {
+			a.resetLookupMemo()
+		}
+	}()
 	for _, n := range []string{name, name + ".tmp"} {
 		info, err := a.root.Lstat(n)
 		if err == nil && !info.Mode().IsRegular() {

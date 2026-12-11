@@ -162,32 +162,8 @@ func (a *Archive) initialize() error {
 		_ = f.Close()
 	}
 	for _, kind := range []string{"requests", "quota"} {
-		names, e := a.names(kind)
-		if e != nil {
-			return e
-		}
-		if len(names) > 0 {
-			a.active[kind] = names[len(names)-1]
-		}
-		var expected lookupSignature
-		for _, name := range names {
-			idx, e := a.index(name)
-			if e != nil {
-				return e
-			}
-			a.noteIndex(name, idx)
-			for id := range idx.IDs {
-				expected.add(lookupDigest(id), name)
-			}
-		}
-		actual, lookupErr := a.lookupSignature(kind, "")
-		if lookupErr == nil && actual != expected && a.repairLookup(kind, names) == nil {
-			actual, lookupErr = a.lookupSignature(kind, "")
-		}
-		if lookupErr != nil || actual != expected {
-			if err := a.restoreLookup(kind, names); err != nil {
-				return err
-			}
+		if err := a.verifyLookup(kind); err != nil {
+			return err
 		}
 	}
 	a.lookupReady = true
@@ -195,6 +171,44 @@ func (a *Archive) initialize() error {
 	a.status.ProcessStartedAt = time.Now().UTC()
 	a.noteCollectionEnabled(a.enabled != nil && a.enabled())
 	return a.saveJSON("collection-status.json", a.status)
+}
+
+// verifyLookup checks the lookup of one kind against its segment indexes, then
+// repairs or rebuilds it if they differ. The check keeps no leaf, so a clean
+// start holds only the leaves being hashed. A repair and its re-check share
+// one memo, so the re-check parses only the leaves the repair rewrote; the
+// memo is dropped before a full rebuild.
+func (a *Archive) verifyLookup(kind string) error {
+	names, err := a.names(kind)
+	if err != nil {
+		return err
+	}
+	if len(names) > 0 {
+		a.active[kind] = names[len(names)-1]
+	}
+	var expected lookupSignature
+	for _, name := range names {
+		idx, err := a.index(name)
+		if err != nil {
+			return err
+		}
+		a.noteIndex(name, idx)
+		for id := range idx.IDs {
+			expected.add(lookupDigest(id), name)
+		}
+	}
+	actual, lookupErr := a.lookupTreeSignature(kind)
+	if lookupErr == nil && actual != expected {
+		a.startRepairMemo()
+		if a.repairLookup(kind, names) == nil {
+			actual, lookupErr = a.lookupTreeSignature(kind)
+		}
+		a.stopLookupMemo()
+	}
+	if lookupErr != nil || actual != expected {
+		return a.restoreLookup(kind, names)
+	}
+	return nil
 }
 
 // SetCollectionEnabled checkpoints changes independently of traffic, including
