@@ -50,31 +50,17 @@ func (a *Archive) ImportLegacy(dir string) error {
 
 // StartLegacyImport imports the legacy files in the background, releasing the
 // archive lock between batches, so a long import after an upgrade never delays
-// startup or readiness. done, when set, receives the result. If collection is
-// disabled now, the import runs once it is enabled, as with ImportLegacy.
+// startup or readiness. The files are captured (linked) before it returns, so
+// call it before the rotating writer starts. done, when set, receives the
+// first attempt's result. If collection is disabled now, the import starts
+// once it is enabled; a failed attempt is retried in the background.
 func (a *Archive) StartLegacyImport(dir string, done func(error)) {
 	if a == nil {
 		return
 	}
-	finish := func(err error) {
-		a.mu.Lock()
-		a.importing = false
-		if err != nil && !errors.Is(err, errHistoryClosed) {
-			// A failed import is retried at the next start, never inline under
-			// the lock, which would block serving and readiness again.
-			a.importComplete = true
-		}
-		a.mu.Unlock()
-		if errors.Is(err, errHistoryClosed) {
-			// Shutdown interrupted it; the next start resumes from the markers.
-			err = nil
-		}
-		if done != nil {
-			done(err)
-		}
-	}
 	a.mu.Lock()
 	a.legacyDir = dir
+	a.importBackground = true
 	start := a.enabled != nil && a.enabled() && !a.importing && !a.importComplete
 	if start {
 		a.importing = true
@@ -86,23 +72,61 @@ func (a *Archive) StartLegacyImport(dir string, done func(error)) {
 		}
 		return
 	}
-	// The files are opened now: a rotation while they are imported then
-	// cannot move an unread file under a name already imported.
 	files, err := openLegacy(dir)
 	if err != nil {
-		finish(err)
+		a.finishImport(err, done)
 		return
 	}
-	go func() { finish(a.importLegacy(files, false)) }()
+	go func() { a.finishImport(a.importLegacy(files, false), done) }()
+}
+
+// importRetry spaces background attempts after a failed one.
+const importRetry = 5 * time.Minute
+
+// startImportLocked starts a background attempt; the caller holds the lock.
+func (a *Archive) startImportLocked() {
+	a.importing = true
+	dir := a.legacyDir
+	go func() {
+		files, err := openLegacy(dir)
+		if err == nil {
+			err = a.importLegacy(files, false)
+		}
+		a.finishImport(err, nil)
+	}()
+}
+
+func (a *Archive) finishImport(err error, done func(error)) {
+	a.mu.Lock()
+	a.importing = false
+	if err != nil && !errors.Is(err, errHistoryClosed) {
+		// Retried later in the background, never inline under the lock,
+		// which would block serving and readiness.
+		a.importRetryAt = time.Now().Add(importRetry)
+	}
+	a.mu.Unlock()
+	if errors.Is(err, errHistoryClosed) {
+		// Shutdown interrupted it; the next start resumes from the links.
+		err = nil
+	}
+	if done != nil {
+		done(err)
+	}
 }
 
 func (a *Archive) prepare() error {
 	if err := a.initialize(); err != nil {
 		return err
 	}
-	// A background import is never repeated inline: records it has not
-	// reached yet only show up a little later.
 	if a.legacyDir != "" && !a.importComplete && !a.importing && a.enabled != nil && a.enabled() {
+		if a.importBackground {
+			// Never inline: records the import has not reached yet only show
+			// up a little later.
+			if !time.Now().Before(a.importRetryAt) {
+				a.startImportLocked()
+			}
+			return nil
+		}
 		files, err := openLegacy(a.legacyDir)
 		if err != nil {
 			return err
@@ -141,49 +165,28 @@ func openLegacy(dir string) (files []legacyFile, err error) {
 	}
 	defer source.Close()
 	pendingDir := "history/" + legacyPending
-	if err = source.MkdirAll(pendingDir, 0700); err != nil {
+	if _, e := source.Lstat(pendingDir); os.IsNotExist(e) {
+		if err = source.MkdirAll(pendingDir, 0700); err != nil {
+			return nil, err
+		}
+		if err = syncDir(source, "history"); err != nil {
+			return nil, err
+		}
+	}
+	// A rotation between finding a file and linking it moves or removes it:
+	// capture again, so the file is linked under whichever name it now has.
+	for attempt := 0; ; attempt++ {
+		err = linkLegacy(source, pendingDir)
+		if err == nil || !os.IsNotExist(err) || attempt >= 3 {
+			break
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	pending, err := pendingNames(source, pendingDir)
 	if err != nil {
 		return nil, err
-	}
-	now := time.Now().UnixNano()
-	linked := false
-	for i, name := range legacyNames {
-		info, e := source.Lstat(name)
-		if os.IsNotExist(e) {
-			continue
-		}
-		if e != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("unsafe legacy segment")
-		}
-		known := false
-		for _, p := range pending {
-			if other, e := source.Lstat(pendingDir + "/" + p); e == nil && os.SameFile(info, other) {
-				known = true
-				break
-			}
-		}
-		if known {
-			continue
-		}
-		if e = source.Link(name, fmt.Sprintf("%s/%020d-%d-%s", pendingDir, now, i, name)); e != nil {
-			return nil, e
-		}
-		linked = true
-	}
-	if linked {
-		d, e := source.Open(pendingDir)
-		if e != nil {
-			return nil, e
-		}
-		if e = errors.Join(d.Sync(), d.Close()); e != nil {
-			return nil, e
-		}
-		if pending, err = pendingNames(source, pendingDir); err != nil {
-			return nil, err
-		}
 	}
 	defer func() {
 		if err != nil {
@@ -202,6 +205,55 @@ func openLegacy(dir string) (files []legacyFile, err error) {
 		}
 	}
 	return files, nil
+}
+
+// linkLegacy links each legacy file not linked yet into pendingDir.
+func linkLegacy(source *os.Root, pendingDir string) error {
+	pending, err := pendingNames(source, pendingDir)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	linked := false
+	for i, name := range legacyNames {
+		info, e := source.Lstat(name)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil || !info.Mode().IsRegular() {
+			return errors.New("unsafe legacy segment")
+		}
+		known := false
+		for _, p := range pending {
+			if other, e := source.Lstat(pendingDir + "/" + p); e == nil && os.SameFile(info, other) {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		if e = source.Link(name, fmt.Sprintf("%s/%020d-%d-%s", pendingDir, now, i, name)); e != nil {
+			if linked {
+				// Keep what is linked durable before the caller retries.
+				_ = syncDir(source, pendingDir)
+			}
+			return e
+		}
+		linked = true
+	}
+	if !linked {
+		return nil
+	}
+	return syncDir(source, pendingDir)
+}
+
+func syncDir(source *os.Root, name string) error {
+	d, err := source.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // pendingNames lists the pending links in import order: by link time, then

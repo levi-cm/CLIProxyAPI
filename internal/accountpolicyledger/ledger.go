@@ -41,10 +41,14 @@ type Archive struct {
 	importComplete bool
 	// importing marks a legacy import in progress, possibly in the background.
 	importing bool
-	inFlight  string
-	recovery  map[string]bool
-	owner     *os.File
-	cache     map[string]segmentIndex
+	// importBackground keeps every import attempt off the request path;
+	// importRetryAt spaces attempts after a failure.
+	importBackground bool
+	importRetryAt    time.Time
+	inFlight         string
+	recovery         map[string]bool
+	owner            *os.File
+	cache            map[string]segmentIndex
 	// lookupMemo caches parsed lookup leaves and split markers during startup
 	// repair and bulk legacy imports; nil otherwise. Any lookup write clears it.
 	lookupMemo      *lookupMemo

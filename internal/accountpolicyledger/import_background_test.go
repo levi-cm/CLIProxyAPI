@@ -293,3 +293,52 @@ func TestLegacyImportLinksEachFileOnce(t *testing.T) {
 		t.Fatalf("links = %v, want one", links)
 	}
 }
+
+// After a failed attempt, the import is retried in the background once the
+// retry time has passed, without blocking the append that triggers it.
+func TestFailedBackgroundImportRetriesLater(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "usage.jsonl")
+	if err := os.Mkdir(bad, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	a.StartLegacyImport(dir, func(err error) { done <- err })
+	if err := <-done; err == nil {
+		t.Fatal("import of an unsafe segment succeeded")
+	}
+	raw, ids := legacyUUIDLines(5)
+	if err := os.Remove(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	a.importRetryAt = time.Now().Add(-time.Second)
+	a.mu.Unlock()
+	a.HandleUsage(context.Background(), usage.Record{RequestID: uuid.NewString(), Provider: "codex", AuthID: "fixture", Model: "m", RequestedAt: time.Now()})
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		a.mu.Lock()
+		complete := a.importComplete
+		a.mu.Unlock()
+		if complete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("retry did not complete")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countArchivedRequests(t, dir); got != len(ids)+1 {
+		t.Fatalf("archived %d records, want %d", got, len(ids)+1)
+	}
+}
