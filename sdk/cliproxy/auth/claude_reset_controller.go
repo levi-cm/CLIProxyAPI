@@ -1353,6 +1353,17 @@ func (c *claudeResetController) poolChanged(t claimTarget, op claudereset.Operat
 	return need && (t.pool == "" || c.routePool(c.claudeAuths(), t.poolModel).view() != t.pool)
 }
 
+// exhaustedChanged reports an exhausted claim the decision no longer makes,
+// taken again just before sending: allowance may have opened on another
+// account (a hold lifted, a window renewed) since it was planned.
+func (c *claudeResetController) exhaustedChanged(op claudereset.Operation) bool {
+	if op.Trigger != claudereset.TriggerExhausted {
+		return false
+	}
+	plan := c.evaluate(c.claudeAuths(), op.ID)
+	return !sameClaim(plan.Claim, claudereset.Claim{AccountID: op.CredentialID, GrantID: op.GrantID, Trigger: op.Trigger})
+}
+
 // unchanged reports whether the credential is still exactly as it was read;
 // eligible also requires that it may receive a claim (healthy, not held, not
 // excluded by force-account).
@@ -1475,7 +1486,7 @@ func (c *claudeResetController) submitAs(ctx context.Context, t claimTarget, op 
 	// A claim whose grant has reached its last call is sent on last-call terms,
 	// whatever first triggered it.
 	lastCall := operator || op.OperatorRequested || op.Trigger == claudereset.TriggerLastCall || op.Trigger == claudereset.TriggerManual || c.lastCallDue(op.CredentialID, op.GrantID, op.ID)
-	if !c.gateOpen() || !c.unchanged(t, !lastCall) || (!lastCall && c.poolChanged(t, op)) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge || !sendable(op, t.obs, c.now()) {
+	if !c.gateOpen() || !c.unchanged(t, !lastCall) || (!lastCall && (c.poolChanged(t, op) || c.exhaustedChanged(op))) || !c.now().Before(deadline) || c.now().Sub(t.obs.ObservedAt) > claudeResetClaimAge || !sendable(op, t.obs, c.now()) {
 		if op.Attempts == 1 {
 			op.State, op.Result, op.UpdatedAt = claudereset.OpFailed, claudereset.ResultNotSent, c.now()
 			_ = c.saveOp(op)

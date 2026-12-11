@@ -6,16 +6,23 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"fmt"
 	"io"
 	"os"
+	"sort"
+	"strings"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
-// importBatch is how many legacy lines one hold of the archive lock imports
-// during a background import, so appends, observations and status reads (the
-// deployment readiness probe among them) wait at most one batch.
-const importBatch = 256
+// A background import holds the archive lock for at most importBatch lines or
+// importHold (plus the record in progress), so appends, observations and
+// status reads (the deployment readiness probe among them) barely wait.
+const (
+	importBatch = 256
+	importHold  = 100 * time.Millisecond
+)
 
 // errHistoryClosed stops a background import when the archive closes.
 var errHistoryClosed = errors.New("history closed")
@@ -109,11 +116,21 @@ func (a *Archive) prepare() error {
 
 type legacyFile struct {
 	name string
-	f    *os.File
+	// pending is the file's link under the history directory, removed once
+	// the file is imported.
+	pending string
+	f       *os.File
 }
 
-// openLegacy opens every legacy file at once, oldest first. Open handles keep
-// their content across a later rename or deletion by the rotating writer.
+// legacyPending holds links to legacy files whose import has not finished.
+const legacyPending = "legacy-pending"
+
+var legacyNames = [...]string{"usage.2.jsonl", "usage.1.jsonl", "usage.jsonl"}
+
+// openLegacy links every legacy file into the history directory, then opens
+// the links, oldest first. The rotating writer may rename or delete a file
+// while it is imported, and the process may stop before the import ends; the
+// link keeps its content until the file is imported, at this or a later start.
 func openLegacy(dir string) (files []legacyFile, err error) {
 	if err = checkDirectory(dir); err != nil {
 		return nil, err
@@ -123,30 +140,92 @@ func openLegacy(dir string) (files []legacyFile, err error) {
 		return nil, err
 	}
 	defer source.Close()
+	pendingDir := "history/" + legacyPending
+	if err = source.MkdirAll(pendingDir, 0700); err != nil {
+		return nil, err
+	}
+	pending, err := pendingNames(source, pendingDir)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixNano()
+	linked := false
+	for i, name := range legacyNames {
+		info, e := source.Lstat(name)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("unsafe legacy segment")
+		}
+		known := false
+		for _, p := range pending {
+			if other, e := source.Lstat(pendingDir + "/" + p); e == nil && os.SameFile(info, other) {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		if e = source.Link(name, fmt.Sprintf("%s/%020d-%d-%s", pendingDir, now, i, name)); e != nil {
+			return nil, e
+		}
+		linked = true
+	}
+	if linked {
+		d, e := source.Open(pendingDir)
+		if e != nil {
+			return nil, e
+		}
+		if e = errors.Join(d.Sync(), d.Close()); e != nil {
+			return nil, e
+		}
+		if pending, err = pendingNames(source, pendingDir); err != nil {
+			return nil, err
+		}
+	}
 	defer func() {
 		if err != nil {
 			closeLegacy(files)
 			files = nil
 		}
 	}()
-	for _, name := range []string{"usage.2.jsonl", "usage.1.jsonl", "usage.jsonl"} {
-		info, e := source.Lstat(name)
-		if os.IsNotExist(e) {
-			continue
-		}
-		if e != nil || !info.Mode().IsRegular() {
-			return files, errors.New("unsafe legacy segment")
-		}
-		f, e := source.Open(name)
+	for _, p := range pending {
+		f, e := source.Open(pendingDir + "/" + p)
 		if e != nil {
 			return files, e
 		}
-		files = append(files, legacyFile{name: name, f: f})
+		files = append(files, legacyFile{name: p[strings.LastIndex(p, "-")+1:], pending: legacyPending + "/" + p, f: f})
 		if st, e := f.Stat(); e != nil || !st.Mode().IsRegular() {
 			return files, errors.New("unsafe legacy segment")
 		}
 	}
 	return files, nil
+}
+
+// pendingNames lists the pending links in import order: by link time, then
+// oldest legacy file first.
+func pendingNames(source *os.Root, dir string) ([]string, error) {
+	d, err := source.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := d.ReadDir(-1)
+	if err = errors.Join(err, d.Close()); err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".jsonl") {
+			if !e.Type().IsRegular() {
+				return nil, errors.New("unsafe legacy segment")
+			}
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func closeLegacy(files []legacyFile) {
@@ -202,10 +281,15 @@ func (a *Archive) importLegacy(files []legacyFile, held bool) (err error) {
 			return errHistoryClosed
 		}
 		_, e = a.root.Lstat(marker)
-		unlock()
 		if e == nil {
+			e = a.root.Remove(l.pending)
+			unlock()
+			if e != nil {
+				return e
+			}
 			continue
 		}
+		unlock()
 		if _, e = f.Seek(0, io.SeekStart); e != nil {
 			return e
 		}
@@ -218,6 +302,9 @@ func (a *Archive) importLegacy(files []legacyFile, held bool) (err error) {
 			return errHistoryClosed
 		}
 		e = a.saveJSON(marker, map[string]any{"schema_version": 1, "source": name, "digest": digest})
+		if e == nil {
+			e = a.root.Remove(l.pending)
+		}
 		unlock()
 		if e != nil {
 			return e
@@ -229,86 +316,83 @@ func (a *Archive) importLegacy(files []legacyFile, held bool) (err error) {
 	return nil
 }
 
-// importLines appends the legacy records read from reader, importBatch lines
-// per hold of the lock.
+// importLines appends the legacy records read from reader. Each hold of the
+// lock imports at most importBatch lines and stops after importHold.
 func (a *Archive) importLines(reader *bufio.Reader, name string, lock, unlock func()) error {
 	for {
-		var lines [][]byte
-		tail, eof := false, false
-		for len(lines) < importBatch {
+		lock()
+		if a.closed {
+			unlock()
+			return errHistoryClosed
+		}
+		deadline := time.Now().Add(importHold)
+		for n := 0; n < importBatch && time.Now().Before(deadline); n++ {
 			line, e := reader.ReadBytes('\n')
 			if e == io.EOF {
-				tail, eof = len(line) > 0, true
-				break
+				if len(line) > 0 {
+					a.status.UncertainCoverage = append(a.status.UncertainCoverage, CoverageGap{Reason: "incomplete_legacy_tail"})
+				}
+				unlock()
+				return nil
+			}
+			if e == nil {
+				e = a.importLineLocked(line, name)
 			}
 			if e != nil {
+				unlock()
 				return e
 			}
-			lines = append(lines, line)
 		}
-		lock()
-		e := a.importBatchLocked(lines, name, tail)
 		unlock()
-		if e != nil || eof {
-			return e
-		}
 	}
 }
 
-func (a *Archive) importBatchLocked(lines [][]byte, name string, tail bool) error {
-	if a.closed {
-		return errHistoryClosed
+func (a *Archive) importLineLocked(line []byte, name string) error {
+	var old struct {
+		RequestID, Provider, CredentialID, Model                string
+		RequestedAt                                             time.Time
+		LatencyMS                                               float64
+		Failed                                                  bool
+		StatusCode                                              int
+		InputTokens, OutputTokens, ReasoningTokens, TotalTokens int64
+		CacheReadTokens, CacheWriteTokens                       *int64
 	}
-	for _, line := range lines {
-		var old struct {
-			RequestID, Provider, CredentialID, Model                string
-			RequestedAt                                             time.Time
-			LatencyMS                                               float64
-			Failed                                                  bool
-			StatusCode                                              int
-			InputTokens, OutputTokens, ReasoningTokens, TotalTokens int64
-			CacheReadTokens, CacheWriteTokens                       *int64
-		}
-		// Legacy names are snake_case; use a raw allowlist to avoid ever carrying
-		// unrecognized fields (including credential material) into the archive.
-		var v map[string]json.RawMessage
-		if json.Unmarshal(line, &v) != nil {
-			a.status.Healthy = false
-			a.status.UnhealthySegments = append(a.status.UnhealthySegments, "legacy:"+name)
-			continue
-		}
-		fields := map[string]any{"request_id": &old.RequestID, "provider": &old.Provider, "credential_id": &old.CredentialID, "model": &old.Model, "requested_at": &old.RequestedAt, "latency_ms": &old.LatencyMS, "failed": &old.Failed, "status_code": &old.StatusCode, "input_tokens": &old.InputTokens, "output_tokens": &old.OutputTokens, "reasoning_tokens": &old.ReasoningTokens, "cache_read_tokens": &old.CacheReadTokens, "cache_write_tokens": &old.CacheWriteTokens, "total_tokens": &old.TotalTokens}
-		for key, dst := range fields {
-			if raw, ok := v[key]; ok {
-				_ = json.Unmarshal(raw, dst)
-			}
-		}
-		if old.RequestID == "" {
-			a.status.Healthy = false
-			continue
-		}
-		outcome := "success"
-		if old.Failed {
-			outcome = "failed"
-		}
-		detail := usage.Detail{InputTokens: old.InputTokens, OutputTokens: old.OutputTokens, ReasoningTokens: old.ReasoningTokens, TotalTokens: old.TotalTokens}
-		if old.CacheReadTokens != nil {
-			detail.CacheReadTokens = *old.CacheReadTokens
-			detail.Measurements.CacheRead = true
-		}
-		if old.CacheWriteTokens != nil {
-			detail.CacheCreationTokens = *old.CacheWriteTokens
-			detail.Measurements.CacheWrite = true
-		}
-		detail = usage.EnsureTokenBreakdownForProvider(detail, old.Provider, "")
-		item := Request{SchemaVersion: 1, RequestID: old.RequestID, Provider: old.Provider, CredentialID: old.CredentialID, RequestedModel: old.Model, RequestedAt: old.RequestedAt.UTC(), DurationMS: old.LatencyMS, Outcome: outcome, StatusCode: old.StatusCode, Tokens: detail.TokenBreakdown, Measurements: detail.Measurements, MeasurementQuality: "incomplete", Legacy: true}
-		if e := a.append("requests", item.RequestID, item); e != nil {
-			a.writeError()
-			return e
+	// Legacy names are snake_case; use a raw allowlist to avoid ever carrying
+	// unrecognized fields (including credential material) into the archive.
+	var v map[string]json.RawMessage
+	if json.Unmarshal(line, &v) != nil {
+		a.status.Healthy = false
+		a.status.UnhealthySegments = append(a.status.UnhealthySegments, "legacy:"+name)
+		return nil
+	}
+	fields := map[string]any{"request_id": &old.RequestID, "provider": &old.Provider, "credential_id": &old.CredentialID, "model": &old.Model, "requested_at": &old.RequestedAt, "latency_ms": &old.LatencyMS, "failed": &old.Failed, "status_code": &old.StatusCode, "input_tokens": &old.InputTokens, "output_tokens": &old.OutputTokens, "reasoning_tokens": &old.ReasoningTokens, "cache_read_tokens": &old.CacheReadTokens, "cache_write_tokens": &old.CacheWriteTokens, "total_tokens": &old.TotalTokens}
+	for key, dst := range fields {
+		if raw, ok := v[key]; ok {
+			_ = json.Unmarshal(raw, dst)
 		}
 	}
-	if tail {
-		a.status.UncertainCoverage = append(a.status.UncertainCoverage, CoverageGap{Reason: "incomplete_legacy_tail"})
+	if old.RequestID == "" {
+		a.status.Healthy = false
+		return nil
+	}
+	outcome := "success"
+	if old.Failed {
+		outcome = "failed"
+	}
+	detail := usage.Detail{InputTokens: old.InputTokens, OutputTokens: old.OutputTokens, ReasoningTokens: old.ReasoningTokens, TotalTokens: old.TotalTokens}
+	if old.CacheReadTokens != nil {
+		detail.CacheReadTokens = *old.CacheReadTokens
+		detail.Measurements.CacheRead = true
+	}
+	if old.CacheWriteTokens != nil {
+		detail.CacheCreationTokens = *old.CacheWriteTokens
+		detail.Measurements.CacheWrite = true
+	}
+	detail = usage.EnsureTokenBreakdownForProvider(detail, old.Provider, "")
+	item := Request{SchemaVersion: 1, RequestID: old.RequestID, Provider: old.Provider, CredentialID: old.CredentialID, RequestedModel: old.Model, RequestedAt: old.RequestedAt.UTC(), DurationMS: old.LatencyMS, Outcome: outcome, StatusCode: old.StatusCode, Tokens: detail.TokenBreakdown, Measurements: detail.Measurements, MeasurementQuality: "incomplete", Legacy: true}
+	if e := a.append("requests", item.RequestID, item); e != nil {
+		a.writeError()
+		return e
 	}
 	return nil
 }

@@ -86,8 +86,8 @@ func TestBackgroundLegacyImportReleasesTheLockBetweenBatches(t *testing.T) {
 	if err := a.importLines(bufio.NewReader(strings.NewReader(raw)), "usage.jsonl", lock, unlock); err != nil {
 		t.Fatal(err)
 	}
-	if locks != 4 {
-		t.Fatalf("lock taken %d times, want 4 (one per batch)", locks)
+	if locks < 4 {
+		t.Fatalf("lock taken %d times, want at least 4 (one per batch)", locks)
 	}
 }
 
@@ -222,5 +222,74 @@ func TestFailedBackgroundImportIsNotRetriedInline(t *testing.T) {
 	a.HandleUsage(context.Background(), usage.Record{RequestID: uuid.NewString(), Provider: "codex", AuthID: "fixture", Model: "m", RequestedAt: time.Now()})
 	if s := a.Status(); s.WriteErrors != 0 || !s.Healthy {
 		t.Fatalf("append retried the failed import inline: %+v", s)
+	}
+}
+
+func pendingLinks(t *testing.T, dir string) []string {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join(dir, "history", legacyPending, "*.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// A file the rotating writer deletes while its import is interrupted is still
+// imported at the next start, from its pending link; finished links go.
+func TestLegacyImportResumesFromLinkAfterRotationAndShutdown(t *testing.T) {
+	dir := t.TempDir()
+	raw, ids := legacyUUIDLines(importBatch + 5)
+	if err := os.WriteFile(filepath.Join(dir, "usage.2.jsonl"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := openLegacy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeLegacy(files)
+	// Rotation drops usage.2 and the process stops before importing it.
+	if err := os.Remove(filepath.Join(dir, "usage.2.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(dir, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitImport(t, b, dir)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countArchivedRequests(t, dir); got != len(ids) {
+		t.Fatalf("archived %d records, want %d", got, len(ids))
+	}
+	if links := pendingLinks(t, dir); len(links) != 0 {
+		t.Fatalf("pending links left after import: %v", links)
+	}
+}
+
+// Linking the same file twice, as two starts before it is imported do, keeps
+// one link.
+func TestLegacyImportLinksEachFileOnce(t *testing.T) {
+	dir := t.TempDir()
+	raw, _ := legacyUUIDLines(3)
+	if err := os.WriteFile(filepath.Join(dir, "usage.jsonl"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		files, err := openLegacy(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closeLegacy(files)
+	}
+	if links := pendingLinks(t, dir); len(links) != 1 {
+		t.Fatalf("links = %v, want one", links)
 	}
 }

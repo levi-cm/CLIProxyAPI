@@ -3162,3 +3162,56 @@ func TestClaudeResetManualTakeoverIsJournaledWhenTheReadFails(t *testing.T) {
 		t.Fatalf("op = %+v, claims = %v; want the open claim taken over in the journal", got, f.client.claims)
 	}
 }
+
+// exhaustedFixture is a fleet with no allowance left anywhere and no refused
+// request, where only a's grant ends before its account renews.
+func exhaustedFixture(t *testing.T) *claudeResetFixture {
+	t.Helper()
+	f := newClaudeResetFixture(t)
+	f.clearRefusals()
+	c := f.client.statuses["c"]
+	c.Weekly.Used = 100
+	f.client.statuses["c"] = c
+	a := f.client.statuses["a"]
+	a.Grants = append([]claudereset.Grant(nil), a.Grants...)
+	a.Grants[0].EndsAt = f.now.Add(2 * time.Hour)
+	f.client.statuses["a"] = a
+	return f
+}
+
+func TestClaudeResetExhaustedSpendsExpiringGrantWithoutDemand(t *testing.T) {
+	f := exhaustedFixture(t)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "a/full-reset-2611/") {
+		t.Fatalf("claims = %v, want one claim on a", f.client.claims)
+	}
+	if op := f.op(t, "a"); op.Trigger != claudereset.TriggerExhausted || op.State != claudereset.OpDone {
+		t.Fatalf("op = %+v", op)
+	}
+}
+
+// Allowance that opens between planning and sending stops the claim.
+func TestClaudeResetExhaustedRecheckedBeforeSending(t *testing.T) {
+	f := exhaustedFixture(t)
+	c := f.client.statuses["c"]
+	c.Weekly.Used = 50
+	f.client.statuses["c"] = c
+	f.hold("c", true)
+	f.c.opts.Gate = func() (bool, string) {
+		if len(f.ops(t)) > 0 && f.held["c"] {
+			// The hold on c, which has half its week left, lifts once the
+			// claim is journaled.
+			f.hold("c", false)
+		}
+		return true, ""
+	}
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claim sent although c opened: %v", f.client.claims)
+	}
+	if op := f.op(t, "a"); op.Trigger != claudereset.TriggerExhausted || op.Result != claudereset.ResultNotSent {
+		t.Fatalf("op = %+v, want an unsent exhausted claim", op)
+	}
+}
