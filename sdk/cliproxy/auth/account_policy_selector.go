@@ -216,7 +216,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 			return nil, floor
 		}
-		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+		return nil, s.noEligibleAccountError(provider, model, opts, available)
 	}
 	opts.EnsureMetadata()
 	// Missing client identity cannot safely share persistent conversation state.
@@ -254,7 +254,10 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 	return selected, nil
 }
 
-func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Auth) ([]*Auth, map[string]accountpolicy.Evaluation, bool) {
+// policyCandidates is how evaluate sees the accounts: the weighted fallback
+// drops zero-weight accounts, and the preferred account and spreading members
+// are evaluated without their reserve.
+func (s *EarliestDeadlineSelector) policyCandidates(provider string, auths []*Auth) ([]*Auth, func(*Auth) accountpolicy.Settings) {
 	settings := s.policy.Settings()
 	preferred := s.preferredAccount(provider)
 	_, splitShares := s.routingSplit(provider)
@@ -264,15 +267,32 @@ func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Aut
 	for _, share := range splitShares {
 		splitMembers[share.CredentialID] = true
 	}
+	if _, weighted := s.effectiveFallback().(*WeightedRoundRobinSelector); weighted {
+		auths = positiveWeightAuths(auths)
+	}
+	return auths, func(a *Auth) accountpolicy.Settings {
+		accountSettings := settings
+		if a.ID == preferred || splitMembers[a.ID] {
+			accountSettings.Accounts = make(map[string]accountpolicy.AccountControl, len(settings.Accounts))
+			for id, c := range settings.Accounts {
+				accountSettings.Accounts[id] = c
+			}
+			c := accountSettings.Accounts[a.ID]
+			c.ReservePercent = 0
+			accountSettings.Accounts[a.ID] = c
+		}
+		return accountSettings
+	}
+}
+
+func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Auth) ([]*Auth, map[string]accountpolicy.Evaluation, bool) {
+	auths, settingsFor := s.policyCandidates(provider, auths)
 	s.mu.Lock()
 	resolve := s.modelResolver
 	s.mu.Unlock()
 	now := s.now()
 	unknown := false
 	eligible := make([]*Auth, 0, len(auths))
-	if _, weighted := s.effectiveFallback().(*WeightedRoundRobinSelector); weighted {
-		auths = positiveWeightAuths(auths)
-	}
 	evaluations := make(map[string]accountpolicy.Evaluation, len(auths))
 	var limited []*Auth
 	limitedEvaluations := make(map[string]accountpolicy.Evaluation)
@@ -291,17 +311,7 @@ func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Aut
 		if resolve != nil {
 			quotaModel = resolve(a, model)
 		}
-		accountSettings := settings
-		if a.ID == preferred || splitMembers[a.ID] {
-			accountSettings.Accounts = make(map[string]accountpolicy.AccountControl, len(settings.Accounts))
-			for id, c := range settings.Accounts {
-				accountSettings.Accounts[id] = c
-			}
-			c := accountSettings.Accounts[a.ID]
-			c.ReservePercent = 0
-			accountSettings.Accounts[a.ID] = c
-		}
-		evaluation := accountpolicy.Evaluate(snapshot, quotaModel, accountSettings, now)
+		evaluation := accountpolicy.Evaluate(snapshot, quotaModel, settingsFor(a), now)
 		if !evaluation.Eligible {
 			continue
 		}
@@ -372,7 +382,7 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 			return nil, floor
 		}
-		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+		return nil, s.noEligibleAccountError(provider, model, opts, auths)
 	}
 	localState := policyRequestHasLocalState(opts)
 	pinned := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -454,7 +464,7 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 			if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 				return nil, floor
 			}
-			return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+			return nil, s.noEligibleAccountError(provider, model, opts, pool)
 		}
 		eligible = policyRankingCandidates(eligible, evaluations)
 		ranked := make([]*Auth, 0, len(eligible))

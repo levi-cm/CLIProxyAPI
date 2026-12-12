@@ -63,6 +63,9 @@ type Bucket struct {
 	ResetAt         time.Time `json:"reset_at"`
 	ObservedAt      time.Time `json:"observed_at"`
 	Source          string    `json:"source"`
+	// Limit names the provider limit the window belongs to; one limit can have
+	// several windows, and distinct limits can share scope and model.
+	Limit string `json:"limit,omitempty"`
 }
 type Credit struct {
 	ID           string     `json:"id"`

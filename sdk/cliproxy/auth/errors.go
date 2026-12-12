@@ -223,6 +223,17 @@ type authUnavailableError struct {
 	cause      error
 	base       *Error
 	retryAfter time.Duration
+	// allowanceExhausted marks a policy refusal because every candidate account
+	// is out of allowance until a known time (see noEligibleAccountError).
+	allowanceExhausted bool
+}
+
+// IsAllowanceExhaustedError reports a policy refusal because every candidate
+// account is out of allowance until a known time; it carries that time as its
+// Retry-After and must reach the client instead of a silent reconnect.
+func IsAllowanceExhaustedError(err error) bool {
+	var unavailable *authUnavailableError
+	return errors.As(err, &unavailable) && unavailable != nil && unavailable.allowanceExhausted
 }
 
 func newAuthUnavailableError(next, now time.Time) error {
@@ -329,9 +340,10 @@ func (e *authUnavailableError) WithAuthError(cause *Error) error {
 		return cause
 	}
 	return &authUnavailableError{
-		cause:      e.cause,
-		base:       cause,
-		retryAfter: e.retryAfter,
+		cause:              e.cause,
+		base:               cause,
+		retryAfter:         e.retryAfter,
+		allowanceExhausted: e.allowanceExhausted,
 	}
 }
 

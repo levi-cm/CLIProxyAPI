@@ -71,6 +71,10 @@ func TestCodexDiscoverPinnedProtocol(t *testing.T) {
 			if len(s.Buckets) != 3 || s.Buckets[0].DurationSeconds != 18000 || s.Buckets[1].DurationSeconds != 604800 || s.Buckets[2].Scope != "codex_model_fixture" || s.Buckets[2].Model != "fixture-model" || s.Buckets[2].Allowed == nil || *s.Buckets[2].Allowed {
 				t.Fatalf("bad buckets %#v", s.Buckets)
 			}
+			// Each window records the provider limit it belongs to.
+			if s.Buckets[0].Limit != "rate_limit" || s.Buckets[1].Limit != "rate_limit" || !strings.HasPrefix(s.Buckets[2].Limit, "additional:0:") {
+				t.Fatalf("bad limit names %#v", s.Buckets)
+			}
 			if len(s.Credits) != 3 || s.Credits[0].Type != "codex_rate_limits" || !s.Credits[0].DetailsKnown || s.Credits[0].Scopes[0] != "ordinary" || s.Credits[2].ExpiresAt.Format(time.RFC3339) != "2026-10-29T18:48:00Z" {
 				t.Fatalf("bad credits %#v", s.Credits)
 			}
@@ -455,5 +459,44 @@ func TestCodexPermanentFailureCanBeClassifiedWithoutResponseDetails(t *testing.T
 	var classified interface{ FailureCode() string }
 	if !errors.As(err, &classified) || classified.FailureCode() != "consume_schema_changed" {
 		t.Fatal("schema failure cannot disable future reset submissions")
+	}
+}
+
+// Same-named additional limits stay distinct limits: each entry's windows share
+// a group ID that no other entry has.
+func TestCodexSameNamedLimitsStayDistinct(t *testing.T) {
+	window := func(used int, reset int64) string {
+		return fmt.Sprintf(`{"used_percent":%d,"limit_window_seconds":604800,"reset_at":%d}`, used, reset)
+	}
+	usage := `{"plan_type":"pro","account_id":"fixture-account-a","rate_limit":{"allowed":true,"limit_reached":false},"additional_rate_limits":[` +
+		`{"limit_name":"Model allowance","metered_feature":"model","normal_model_slug":"fixture-model","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":` + window(100, 2000000000) + `}},` +
+		`{"limit_name":"Model allowance","metered_feature":"model","normal_model_slug":"fixture-model","rate_limit":{"allowed":false,"limit_reached":false,"primary_window":` + window(50, 2000000100) + `,"secondary_window":` + window(10, 2000000200) + `}}]}`
+	var parsed codexUsage
+	if err := json.Unmarshal([]byte(usage), &parsed); err != nil || len(parsed.Additional) != 2 {
+		t.Fatalf("fixture does not parse: %v %+v", err, parsed)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/usage") {
+			fmt.Fprint(w, usage)
+		} else {
+			fmt.Fprint(w, codexFixture(t, "credits"))
+		}
+	}))
+	defer server.Close()
+	s, err := codexTestClient(server).Discover(context.Background(), codexIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, second []string
+	for _, b := range s.Buckets {
+		switch {
+		case b.Scope != "ordinary" && b.UsedPercent == 100:
+			first = append(first, b.Limit)
+		case b.Scope != "ordinary":
+			second = append(second, b.Limit)
+		}
+	}
+	if len(first) != 1 || len(second) != 2 || second[0] != second[1] || first[0] == second[0] {
+		t.Fatalf("limit groups %v %v from %#v", first, second, s.Buckets)
 	}
 }
