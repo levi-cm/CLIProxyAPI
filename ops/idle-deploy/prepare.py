@@ -9,6 +9,8 @@ import subprocess
 import time
 import uuid
 import socket
+import sys
+from gates import Gates
 from backend import Backend
 from core import Cutover,IdleWindow
 
@@ -312,12 +314,94 @@ def fixture_observation(capture,now=time.monotonic):
     return idle,evidence
 
 
+# systemctl is-active states of a unit that no longer runs (an absent or
+# collected unit reports inactive).
+UNIT_SETTLED=('inactive','failed')
+
+
+def stop_fixture_units(label):
+    """Stop one fixture cycle's worker first, so it cannot arm a watchdog during
+    teardown, then its independent watchdog timer and rescue service, and verify
+    each one, also after a stop that timed out. A watchdog left behind
+    crash-loops against removed fixture containers and makes every later launch
+    refuse while it is active. Returns (settled, problems); never raises."""
+    problems=[];settled=True
+    watchdog='cliproxy-idle-watchdog-'+label
+    for units in (['cliproxy-idle-fixture-worker-'+label],[watchdog+'.timer',watchdog+'.service']):
+        try:run(['systemctl','stop',*units],timeout=30,check=False)
+        except (OSError,subprocess.TimeoutExpired) as error:problems.append('stopping '+' '.join(units)+' failed: '+type(error).__name__)
+        try:states=run(['systemctl','is-active',*units],timeout=10,check=False).decode().split()
+        except (OSError,subprocess.TimeoutExpired) as error:
+            problems.append('could not verify '+' '.join(units)+': '+type(error).__name__);settled=False;continue
+        for unit,state in zip(units,states+['unknown']*len(units)):
+            if state not in UNIT_SETTLED:problems.append(unit+' is still '+state);settled=False
+    return settled,problems
+
+
+def container_state(container):
+    """The container's Docker state, or '' when it does not exist."""
+    return run(['docker','ps','-a','--no-trunc','--filter','id='+container,'--format','{{.State}}'],timeout=10).decode().strip()
+
+
+def clear_fixture_rules(label,old,host_port):
+    """Remove and verify one cycle's admission rules; returns problems, never
+    raises. Host rules are always cleaned. The namespace rules are reached only
+    through the still-running original container's current pid; when it is gone
+    its namespace went with it, and when that cannot be determined the failure
+    is reported and the host rules are still cleaned."""
+    problems=[];pid=None
+    try:
+        if container_state(old)=='running':
+            pid=int(run(['docker','inspect','--format','{{.State.Pid}}',old],timeout=10).decode().strip())
+    except (RuntimeError,OSError,ValueError,subprocess.TimeoutExpired) as error:
+        problems.append(label+' namespace admission rules not checked: '+type(error).__name__)
+    try:
+        if pid:Gates(label,[8317],pid,[host_port]).disable()
+        else:Gates(label,[8317],0,[host_port]).disable(namespace=False)
+    except (RuntimeError,OSError,subprocess.TimeoutExpired) as error:problems.append(label+' admission rules: '+str(error))
+    return problems
+
+
+def teardown_fixture_cycles(cycles,host_port,created,clients,fixture,original):
+    """Undo full_cycles. Per started cycle: stop and verify its units, then clear
+    its admission rules. A cycle whose units are not verified stopped keeps its
+    containers and its rules, and the shared fixture config is not rewritten,
+    since those units may still act on them. Then end idle-client probes and
+    remove the other containers, verifying each is gone. Returns the problems
+    found; never raises."""
+    problems=[];keep=set();units_settled=True
+    for label,(old,containers) in cycles.items():
+        settled,found=stop_fixture_units(label);problems+=found
+        if not settled:
+            units_settled=False;keep.update(containers)
+            problems.append(label+' admission rules left in place: its units may still run');continue
+        problems+=clear_fixture_rules(label,old,host_port)
+    if original is not None:
+        if not units_settled:problems.append('fixture config not restored: fixture units may still run')
+        else:
+            try:write_in_place(fixture/'config.yaml',original)
+            except (OSError,RuntimeError) as error:problems.append('fixture config not restored: '+type(error).__name__)
+    for child in clients:
+        try:
+            if child.poll() is None:child.kill();child.wait(timeout=5)
+        except (OSError,subprocess.TimeoutExpired):problems.append('idle-client probe did not exit')
+    for c in created:
+        if c in keep:problems.append('kept fixture container '+c+' (its watchdog may still run)');continue
+        try:run(['docker','rm','-f',c],timeout=30,check=False)
+        except (OSError,subprocess.TimeoutExpired):pass  # Docker may still finish: the state below decides.
+        try:
+            if container_state(c):problems.append('fixture container '+c+' was not removed')
+        except (RuntimeError,OSError,subprocess.TimeoutExpired):problems.append('removal of fixture container '+c+' could not be verified')
+    return problems
+
+
 def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None):
-    created=[];reports=[];clients=[]
+    created=[];reports=[];clients=[];cycles={}
     # Reserve an otherwise unused host port. Host gate code is exercised exactly,
     # but no production listener port is ever included in the host fixture rules.
     reservation=socket.socket();reservation.bind(('127.0.0.1',0));host_port=reservation.getsockname()[1]
     assert host_port not in (1455,8085,8317,11451,51121,54545)
+    failure=None
     try:
         for forced in (False,True):
             label=token+('f' if forced else 's');cycle=directory/('forced-cycle' if forced else 'success-cycle');cycle.mkdir(mode=0o700)
@@ -335,6 +419,7 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
             manifest={'token':label,'retire_idle_clients':retire_idle_clients,'fixture_repo':str(fixture),'service_name':service,'watcher_unit':unit,'old_id':old,'candidate_id':next_id,'old_pid':info['State']['Pid'],'old_commit':old_commit,'candidate_commit':commit,'candidate_image_id':image,'ports':[8317],'host_ports':[host_port],'fixture_candidate_budget':5 if forced else 15,'force_watchdog':forced,'timing':{'rollback':8},'config.yaml_sha256':digest(fixture/'config.yaml'),'.env_sha256':digest(fixture/'.env')}
             if staged is not None:manifest['config_after_sha256']=hashlib.sha256(staged).hexdigest()
             atomic(cycle/'release.json',manifest)
+            cycles[label]=(old,[old,next_id])
             run(['systemd-run','--quiet','--collect','--unit',unit,'/usr/bin/python3',Path(__file__).parent/'main.py','fixture-worker','--release',cycle/'release.json'],timeout=4)
             deadline=time.monotonic()+35
             while time.monotonic()<deadline:
@@ -348,7 +433,6 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
             if data['interruption_seconds']>=30:raise RuntimeError('fixture cycle left insufficient 40-second margin')
             # A committed cycle serves the staged config; a rollback restored the original bytes.
             if staged is not None and (fixture/'config.yaml').read_bytes()!=(original if forced else staged):raise RuntimeError('fixture cycle did not stage or restore configuration exactly')
-            from gates import Gates
             gate=Gates(label,[8317],info['State']['Pid'],[host_port])
             # Verify cleanup in both host families, rather than merely trusting
             # a successful return from the removal routine.
@@ -361,12 +445,18 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
             reports.append({'forced_watchdog':forced,'interruption_seconds':data['interruption_seconds'],'recovery_seconds':round(recovery,3),'phase':data['phase'],'idle_clients_retired':retire_idle_clients})
             active=old if forced else next_id;stop(active,fixture/'account-policy-state')
             run(['systemctl','stop',unit],check=False)
+    except BaseException as error:
+        failure=error
+        raise
     finally:
         reservation.close()
-        if original is not None:write_in_place(fixture/'config.yaml',original)
-        for child in clients:
-            if child.poll() is None:child.kill();child.wait()
-        for c in created:run(['docker','rm','-f',c],check=False)
+        problems=teardown_fixture_cycles(cycles,host_port,created,clients,fixture,original)
+        if problems:
+            message='fixture cleanup incomplete: '+'; '.join(problems)
+            print(message,file=sys.stderr,flush=True)
+            # Report next to the rehearsal error, which stays the raised one.
+            if failure is not None:failure.add_note(message)
+            else:raise RuntimeError(message)
     return {'cycles':reports,'recovery_seconds':reports[1]['recovery_seconds'],'all_host_gate_families':True,'independent_watchdog':True}
 
 

@@ -57,13 +57,17 @@ class Gates:
     def enable(self):
         for prefix,chain,match in self.rules():run(prefix+['-w','1','-I',chain,'1']+match,timeout=3)
 
-    def disable(self):
+    def disable(self,namespace=True):
+        """Remove and verify the admission rules. namespace=False skips the
+        container namespace (and its idle-client freeze): use it when the
+        container no longer runs, so a reused pid is never entered."""
         errors=[]
-        try:self.clear_idle_freeze()
-        except (RuntimeError,OSError,subprocess.TimeoutExpired):errors.append('maintenance admission cleanup incomplete')
+        if namespace:
+            try:self.clear_idle_freeze()
+            except (RuntimeError,OSError,subprocess.TimeoutExpired):errors.append('maintenance admission cleanup incomplete')
         for exe in ('iptables','ip6tables'):
             pairs=[([exe],c) for c in ('INPUT','OUTPUT','DOCKER-USER')]
-            pairs.append((['nsenter','-t',str(self.pid),'-n',exe],'INPUT'))
+            if namespace:pairs.append((['nsenter','-t',str(self.pid),'-n',exe],'INPUT'))
             for prefix,chain in pairs:
                 actual=self.match(len(prefix)==1)
                 for _ in range(4):
@@ -80,5 +84,5 @@ class Gates:
             try:
                 listing=run([exe,'-w','1','-S'],timeout=2)
                 if self.tag.encode() in listing:errors.append('admission rule remains')
-            except (RuntimeError,subprocess.TimeoutExpired):errors.append('host admission cleanup could not be verified')
+            except (RuntimeError,OSError,subprocess.TimeoutExpired):errors.append('host admission cleanup could not be verified')
         if errors:raise RuntimeError('admission cleanup incomplete; independent rescue remains active')

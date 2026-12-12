@@ -138,12 +138,16 @@ def watch_status(idle,evidence,last_block=None,retire_idle_clients=False):
 
 ALERT=('PRODUCTION MAY BE DOWN: the automatic rollback to the previous image is not verified yet; '
        'an independent systemd unit (cliproxy-idle-watchdog-*) keeps retrying it')
+# A rehearsal fixture (its manifest names fixture_repo) never touches production.
+FIXTURE_ALERT=('REHEARSAL FIXTURE ONLY, production is not affected: the isolated test copy\'s '
+               'rollback is not verified yet; prepare stops this fixture watchdog when the rehearsal ends')
 FINAL=('deployed','rolled_back','original_retained','restaging_required')
 PRE_STOP=(None,'preflight','gating','checkpointed')
 
 
 def outcome(m,phase,**extra):
     """status.json is the one file operators and agents read for the result."""
+    if 'alert' in extra and m.get('fixture_repo'):extra=dict(extra,alert=FIXTURE_ALERT,fixture=True)
     status={'phase':phase,'final':phase in FINAL,'updated_at':time.time()};status.update(extra)
     publish(m,'status.json',status);return status
 
