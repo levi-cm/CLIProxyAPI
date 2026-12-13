@@ -1,0 +1,278 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+const (
+	policyAcquisitionKey = "codex_policy_acquisition"
+	maxPolicyWaiters     = 16
+)
+
+// One budget spans all pre-output attempts. No deadline is installed on an
+// upstream request, and the stream handoff ends acquisition permanently.
+type policyAcquisition struct {
+	manager      *Manager
+	selector     *EarliestDeadlineSelector
+	model, owner string
+	deadline     time.Time
+	backoff      time.Duration
+}
+
+func (m *Manager) codexWaitLimit() time.Duration {
+	seconds := 0
+	if cfg := m.runtimeConfigSnapshot(); cfg != nil {
+		seconds = cfg.CodexPolicyWaitSeconds
+	}
+	if seconds == 0 {
+		seconds = 240
+	}
+	return time.Duration(max(0, min(seconds, 270))) * time.Second
+}
+
+// CodexPolicyAcquisition reports whether response handlers must defer optional
+// keepalives until credential acquisition has finished.
+func (m *Manager) CodexPolicyAcquisition(providers []string) bool {
+	if m == nil || len(providers) != 1 || providers[0] != "codex" || m.HomeEnabled() || m.hasPluginScheduler() {
+		return false
+	}
+	s, ok := m.Selector().(*EarliestDeadlineSelector)
+	return ok && s.policy != nil && s.policy.Settings().Enabled
+}
+
+func (m *Manager) codexAcquisition(providers []string, model string, opts *cliproxyexecutor.Options) *policyAcquisition {
+	if !m.CodexPolicyAcquisition(providers) {
+		return nil
+	}
+	s, ok := m.Selector().(*EarliestDeadlineSelector)
+	if !ok {
+		return nil
+	}
+	a := &policyAcquisition{manager: m, selector: s, model: model, owner: pinnedAuthIDFromMetadata(opts.Metadata), deadline: time.Now().Add(m.codexWaitLimit()), backoff: time.Second}
+	opts.EnsureMetadata()
+	opts.Metadata[policyAcquisitionKey] = a
+	return a
+}
+
+func notePolicyOwner(opts cliproxyexecutor.Options, id string) {
+	if a, _ := opts.Metadata[policyAcquisitionKey].(*policyAcquisition); a != nil && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
+		a.owner = id
+	}
+}
+
+type policyBlock struct {
+	reason      string
+	next        time.Time
+	observe     bool
+	operational bool
+}
+
+func (b policyBlock) failure(now time.Time) error {
+	base := &Error{Code: "account_policy_unavailable", HTTPStatus: http.StatusServiceUnavailable, Message: "no account satisfies account policy (" + b.reason + ")"}
+	if b.next.After(now) {
+		return &authUnavailableError{base: base, retryAfter: b.next.Sub(now)}
+	}
+	return base
+}
+
+type policyCandidate struct {
+	auth       *Auth
+	model      string
+	refreshing bool
+}
+
+// Snapshot the same route and credential constraints as selection before
+// consulting the policy service, which may call back into the manager.
+func (a *policyAcquisition) candidates(ctx context.Context, opts cliproxyexecutor.Options) ([]policyCandidate, <-chan struct{}) {
+	m := a.manager
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	reg := registry.GetGlobalRegistry()
+	pin := pinnedAuthIDFromMetadata(opts.Metadata)
+	var out []policyCandidate
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.auths {
+		if c == nil || c.Provider != "codex" || executorKeyFromAuth(c) != "codex" || c.Disabled || c.Status == StatusDisabled ||
+			(pin != "" && c.ID != pin) || !eligibility.allows(c) || !m.authSupportsRouteModel(reg, c, a.model) ||
+			(cliproxyexecutor.RequiredUpstreamWebsocket(ctx) && !authWebsocketsEnabled(c)) {
+			continue
+		}
+		job := m.refreshJobs[c.ID]
+		refreshing := job != nil && job.registrationEpoch == c.RegistrationEpoch
+		if refreshing && m.refreshChanged == nil {
+			m.refreshChanged = make(chan struct{})
+		}
+		out = append(out, policyCandidate{c.Clone(), m.selectionModelForAuth(c, a.model), refreshing})
+	}
+	return out, m.refreshChanged
+}
+
+func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Settings, now time.Time) policyBlock {
+	s := a.selector
+	snapshot, ok := s.policy.Snapshot(c.auth.ID)
+	if !ok {
+		snapshot.Identity = accountpolicy.Identity{Provider: "codex", CredentialID: c.auth.ID}
+	}
+	if snapshot.Identity.Provider != "codex" || snapshot.Identity.CredentialID != c.auth.ID {
+		return policyBlock{reason: "identity_mismatch"}
+	}
+	e := accountpolicy.Evaluate(snapshot, canonicalModelKey(c.model), settings, now)
+	if !e.Eligible {
+		switch e.Reason {
+		case "account_hold", "different_forced_account", "account_reserve":
+			return policyBlock{reason: e.Reason}
+		}
+		if snapshot.Status != "quota_blocked" && e.Reason != "quota_block" {
+			return policyBlock{reason: e.Reason}
+		}
+		b := policyBlock{reason: "allowance_exhausted"}
+		credit := accountpolicy.CreditState(snapshot, canonicalModelKey(c.model), settings, now)
+		switch credit.State {
+		case accountpolicy.CreditStateFloorReached:
+			b.reason = "credit_floor"
+		case accountpolicy.CreditStateUnknown:
+			b.reason, b.observe = "credit_balance_unverified", true
+		}
+		b.next = accountpolicy.AllowanceRenewal(snapshot, canonicalModelKey(c.model), settings, now)
+		b.observe = b.observe || accountpolicy.ResetPendingOrAvailable(snapshot, settings, now) || b.next.IsZero()
+		return b
+	}
+	blocked, reason, next := isAuthBlockedForModel(c.auth, c.model, now)
+	if !blocked {
+		return policyBlock{}
+	}
+	if c.refreshing {
+		return policyBlock{reason: "credential_refresh", observe: true, operational: true}
+	}
+	if reason == blockReasonDisabled || !next.After(now) {
+		return policyBlock{reason: "credential_unavailable"}
+	}
+	failure := c.auth.LastError
+	if state := c.auth.ModelStates[canonicalModelKey(c.model)]; state != nil && c.auth.Quota.Reason != "credential_quota" {
+		failure = state.LastError
+	}
+	b := policyBlock{reason: "credential_cooldown", next: next, operational: true}
+	if reason == blockReasonCooldown {
+		b.reason = "quota_cooldown"
+	} else if failure != nil && failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
+		b.reason = fmt.Sprintf("upstream_%d", failure.HTTPStatus)
+	} else if isOwnerTemporaryFailure(failure) {
+		b.reason = "upstream_transport"
+	}
+	return b
+}
+
+func (a *policyAcquisition) recover(ctx context.Context, opts cliproxyexecutor.Options, err error) (bool, error) {
+	if a == nil || errorCodeFromError(err) == "account_policy_binding_state_unavailable" || a.manager.Selector() != a.selector || isCapacityError(err) || isCapacityFinal(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+		return false, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	code := errorCodeFromError(err)
+	status := statusCodeFromError(err)
+	temporary := status >= 500 && status < 600 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isTransientTransportResultError(resultErrorFromError(err))
+	selection := code == "account_policy_unavailable" || code == "auth_not_found" || code == "auth_unavailable"
+	ownerBlocked := code == "unsafe_affinity_unavailable" || code == ownerCreditFloorCode
+	if pinnedAuthIDFromMetadata(opts.Metadata) != "" && (code == ownerCreditFloorCode || hasUpstreamExecutionAttempt(err) && a.selector.ownerCreditState(a.owner, nil, a.model) == accountpolicy.CreditStateFloorReached) {
+		// Respect explicit credential pins and existing credit error precedence.
+		return false, nil
+	}
+	if status == http.StatusTooManyRequests || !selection && !ownerBlocked && !temporary {
+		return false, nil
+	}
+	var changes <-chan struct{}
+	if source, ok := a.selector.policy.(interface{ RoutingChanges() <-chan struct{} }); ok {
+		changes = source.RoutingChanges()
+	}
+	settings := a.selector.policy.Settings()
+	if !settings.Enabled {
+		return false, nil
+	}
+	candidates, refresh := a.candidates(ctx, opts)
+	now := a.selector.now()
+	var best policyBlock
+	var ready bool
+	for _, c := range candidates {
+		b := a.block(c, settings, now)
+		if a.owner == c.auth.ID && b.operational {
+			best = b
+			ready = false
+			break
+		}
+		if b.reason == "" {
+			ready = true
+			continue
+		}
+		observe := best.observe || b.observe
+		if best.reason == "" || best.reason == "different_forced_account" || !b.next.IsZero() && (best.next.IsZero() || b.next.Before(best.next)) {
+			best = b
+		}
+		best.observe = observe
+	}
+	if ready {
+		if ownerBlocked {
+			return false, nil
+		}
+		if selection && !hasUpstreamExecutionAttempt(err) {
+			// A refill may have been published just before subscription.
+			if code != "account_policy_unavailable" {
+				return false, nil
+			}
+		}
+		if !selection && !hasUpstreamExecutionAttempt(err) && code != "empty_stream" && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		best = policyBlock{reason: "upstream_transport", next: now.Add(a.backoff)}
+		if hint := retryAfterFromError(err); hint != nil && *hint > a.backoff {
+			best.next = now.Add(*hint)
+		}
+		a.backoff = min(15*time.Second, 2*a.backoff)
+	}
+	if best.reason == "" {
+		if settings.ForceAccount != "" {
+			return false, policyBlock{reason: "forced_account_unavailable"}.failure(now)
+		}
+		return false, nil
+	}
+	remaining := time.Until(a.deadline)
+	wait := best.next.Sub(now)
+	if best.observe {
+		if wait <= 0 || wait > 15*time.Second {
+			wait = 15 * time.Second
+		}
+		wait = min(wait, remaining)
+	}
+	if wait <= 0 || wait > remaining {
+		return false, best.failure(now)
+	}
+	m := a.manager
+	if m.policyWaiters.Add(1) > maxPolicyWaiters {
+		m.policyWaiters.Add(-1)
+		best.reason = "waiter_limit, " + best.reason
+		return false, best.failure(now)
+	}
+	defer m.policyWaiters.Add(-1)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-changes:
+	case <-refresh:
+	case <-timer.C:
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	return true, nil
+}

@@ -148,7 +148,8 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var lastErr error
 	var preferredUpstreamErr error
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
-	for attempt := 0; ; attempt++ {
+	acquire := m.codexAcquisition(normalized, retryModel, &opts)
+	for attempt := 0; ; {
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
@@ -161,11 +162,17 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if hasUpstreamExecutionAttempt(errExec) {
 			preferredUpstreamErr = errExec
 		}
+		if retry, terminal := acquire.recover(ctx, opts, errExec); terminal != nil {
+			return cliproxyexecutor.Response{}, terminal
+		} else if retry {
+			continue
+		}
 		lastErr = errExec
 		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 		if !shouldRetry {
 			break
 		}
+		attempt++
 		if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
 			return cliproxyexecutor.Response{}, errWait
 		}
@@ -282,6 +289,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	var preferredUpstreamErr error
 	homeRetryLimit := -1
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
+	acquire := m.codexAcquisition(normalized, retryModel, &opts)
 	attempt := 0
 	retryRoundPending := false
 	retryRoundWaited := false
@@ -312,6 +320,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		retryRoundWaited = false
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, unwrapExecutionBoundaryError(errStream)
+		}
+		if retry, terminal := acquire.recover(ctx, opts, errStream); terminal != nil {
+			return nil, terminal
+		} else if retry {
+			continue
 		}
 		lastErr = errStream
 		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)

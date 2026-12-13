@@ -108,6 +108,7 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(ctx context.Context, p
 	}
 	opts.Metadata["account_policy_binding_lookup"] = "session_hit"
 
+	notePolicyOwner(opts, owner.CredentialID)
 	var auth *Auth
 	for _, candidate := range eligible {
 		if candidate.ID == owner.CredentialID {

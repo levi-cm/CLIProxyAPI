@@ -46,6 +46,7 @@ type Service struct {
 	settingsUpdateMu               sync.Mutex
 	historyCollectionObserver      func(bool)
 	mu                             sync.RWMutex
+	routingChanged                 chan struct{}
 	state                          storedState
 	opts                           Options
 	locks                          map[string]chan struct{}
@@ -267,6 +268,25 @@ func (s *Service) Settings() Settings {
 	defer s.mu.RUnlock()
 	return clone(s.state.Settings)
 }
+
+// RoutingChanges signals publication of new policy evidence. Subscribe before
+// reading snapshots so a refill between discovery and the wait cannot be lost.
+func (s *Service) RoutingChanges() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.routingChanged == nil {
+		s.routingChanged = make(chan struct{})
+	}
+	return s.routingChanged
+}
+
+func (s *Service) signalRoutingLocked() {
+	if s.routingChanged != nil {
+		close(s.routingChanged)
+		s.routingChanged = nil
+	}
+}
+
 func (s *Service) Snapshot(id string) (Snapshot, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -424,6 +444,7 @@ func (s *Service) MergeSettings(update func(Settings) (Settings, error)) error {
 	if err := s.persistLocked(before); err != nil {
 		return err
 	}
+	s.signalRoutingLocked()
 	if before.Settings.UsageHistoryEnabled != next.UsageHistoryEnabled {
 		notify = s.historyCollectionObserver
 		collectionEnabled = next.UsageHistoryEnabled
@@ -687,6 +708,9 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	tracking.Requested = requested
 	s.discovery[id.CredentialID] = tracking
 	errSave := s.persistLocked(before)
+	if errSave == nil {
+		s.signalRoutingLocked()
+	}
 	archivedOperations := clone(s.state.Operations)
 	s.mu.Unlock()
 	s.notifyObservation(old, next, archivedOperations)

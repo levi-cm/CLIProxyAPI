@@ -127,3 +127,56 @@ func Evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evalua
 	result.Known = true
 	return result
 }
+
+// AllowanceRenewal returns a retry hint only when every applicable denial is
+// explained by a fresh full window. An aggregate Allowed flag alone cannot
+// distinguish a five-hour limit from a weekly one.
+func AllowanceRenewal(snapshot Snapshot, model string, settings Settings, now time.Time) time.Time {
+	if snapshot.LastError != "" || !fresh(snapshot.ObservedAt, now, settings.FreshnessSeconds) {
+		return time.Time{}
+	}
+	var renewal time.Time
+	ordinaryFull := false
+	for _, bucket := range snapshot.Buckets {
+		if !applicable(bucket, model) {
+			continue
+		}
+		if bucket.Model != "" && bucket.Allowed != nil && !*bucket.Allowed {
+			return time.Time{}
+		}
+		if bucket.UsedPercent < 100 {
+			continue
+		}
+		if !fresh(bucket.ObservedAt, now, settings.FreshnessSeconds) || !bucket.ResetAt.After(now) {
+			return time.Time{}
+		}
+		if bucket.Model == "" {
+			ordinaryFull = true
+		}
+		if bucket.ResetAt.After(renewal) {
+			renewal = bucket.ResetAt
+		}
+	}
+	if !ordinaryFull {
+		return time.Time{}
+	}
+	return renewal
+}
+
+// ResetPendingOrAvailable is only a reason to listen for new observations.
+// Redemption and its guard conditions remain exclusively with the controller.
+func ResetPendingOrAvailable(snapshot Snapshot, settings Settings, now time.Time) bool {
+	if settings.ReadOnly || snapshot.WritesDisabled || settings.Automation != "auto_all_saved" && settings.Automation != "auto_expiring" {
+		return false
+	}
+	for _, c := range snapshot.Credits {
+		if !usableCredit(c, settings, now) {
+			continue
+		}
+		if c.ExpiresAt != nil && (inExpiryGuard(c, settings, now) || naturalWeeklyReset(snapshot, now).After(*c.ExpiresAt)) ||
+			c.ExpiresAt == nil && settings.Automation == "auto_all_saved" && snapshot.InventoryComplete && snapshot.AvailableCredits > settings.SavedCreditReserve {
+			return true
+		}
+	}
+	return false
+}

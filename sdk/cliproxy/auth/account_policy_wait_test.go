@@ -1,0 +1,239 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+type admissionSource struct {
+	*policyTestSource
+	changed chan struct{}
+}
+
+func (p *admissionSource) RoutingChanges() <-chan struct{} { return p.changed }
+
+type admissionExecutor struct {
+	*openAICompatPoolExecutor
+	calls   []string
+	fail    error
+	inspect func(cliproxyexecutor.Request, cliproxyexecutor.Options)
+	output  string
+}
+
+func (e *admissionExecutor) Execute(ctx context.Context, a *Auth, r cliproxyexecutor.Request, o cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	e.calls = append(e.calls, a.ID)
+	if e.inspect != nil {
+		e.inspect(r, o)
+	}
+	if e.fail != nil {
+		err := e.fail
+		e.fail = nil
+		return cliproxyexecutor.Response{}, err
+	}
+	return cliproxyexecutor.Response{Payload: []byte(e.output)}, nil
+}
+func (e *admissionExecutor) ExecuteStream(ctx context.Context, a *Auth, r cliproxyexecutor.Request, o cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	resp, err := e.Execute(ctx, a, r, o)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan cliproxyexecutor.StreamChunk, 1)
+	ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"type":"response.completed","response":` + string(resp.Payload) + `}`)}
+	close(ch)
+	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+}
+
+const admissionModel = "test-policy-acquisition"
+
+func admissionFixture(t *testing.T) (*Manager, *admissionSource, *admissionExecutor) {
+	t.Helper()
+	s, src, auths, _ := durableBindingFixture(t)
+	s.now = time.Now
+	p := &admissionSource{src, make(chan struct{})}
+	s.policy = p
+	m := NewManager(nil, s, nil)
+	e := &admissionExecutor{openAICompatPoolExecutor: &openAICompatPoolExecutor{id: "codex"}, output: `{"id":"resp-first","status":"completed","output":[{"type":"message","role":"assistant","content":"answer"}]}`}
+	m.RegisterExecutor(e)
+	for _, auth := range auths {
+		v := p.snapshots[auth.ID]
+		v.ObservedAt = time.Now()
+		v.Buckets[0].ObservedAt = time.Now()
+		v.Buckets[0].ResetAt = time.Now().Add(24 * time.Hour)
+		if auth.ID == "b" {
+			v.Buckets[0].ResetAt = time.Now().Add(72 * time.Hour)
+		}
+		p.snapshots[auth.ID] = v
+		if _, err := m.Register(context.Background(), auth); err != nil {
+			t.Fatal(err)
+		}
+		reg := registry.GetGlobalRegistry()
+		reg.RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: admissionModel}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	}
+	s.SetBindingAuthResolver(m.GetByID)
+	s.SetIdleCheck(m.PolicyIsIdle)
+	return m, p, e
+}
+
+func admissionRequest(ctx context.Context, m *Manager, stream bool, opts cliproxyexecutor.Options) error {
+	req := cliproxyexecutor.Request{Model: admissionModel, Payload: opts.OriginalRequest}
+	if !stream {
+		_, err := m.Execute(ctx, []string{"codex"}, req, opts)
+		return err
+	}
+	res, err := m.ExecuteStream(ctx, []string{"codex"}, req, opts)
+	if err != nil {
+		return err
+	}
+	for chunk := range res.Chunks {
+		if chunk.Err != nil {
+			return chunk.Err
+		}
+	}
+	return nil
+}
+func admissionOptions(body string) cliproxyexecutor.Options {
+	return bindingOptions("wait-thread", "caller", body)
+}
+func exhaustAdmissionAccount(p *admissionSource, id string, balance float64, renew time.Duration) {
+	v := p.snapshots[id]
+	v.Buckets[0].UsedPercent = 100
+	v.Buckets[0].ResetAt = time.Now().Add(renew)
+	v.CreditBalance = &balance
+	v.Status = "quota_blocked"
+	v.Eligible = false
+	p.snapshots[id] = v
+}
+
+func TestCodexPolicyWaitLastAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stream  bool
+		failure error
+	}{
+		{"http", false, &Error{HTTPStatus: 502}}, {"sse", true, &Error{HTTPStatus: 520}}, {"eof", true, io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, p, e := admissionFixture(t)
+				exhaustAdmissionAccount(p, "b", 7500, time.Hour)
+				e.fail = tc.failure
+				start := time.Now()
+				err := admissionRequest(context.Background(), m, tc.stream, admissionOptions(`{"input":"hi"}`))
+				if err != nil || time.Since(start) <= 0 || strings.Join(e.calls, ",") != "a,a" || m.policyWaiters.Load() != 0 {
+					t.Fatalf("calls=%v elapsed=%s waiters=%d err=%v", e.calls, time.Since(start), m.policyWaiters.Load(), err)
+				}
+			})
+		})
+	}
+}
+
+func TestCodexPolicyWaitCreditAndRefill(t *testing.T) {
+	for _, credits := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m, p, e := admissionFixture(t)
+			enableCreditSpending(p.policyTestSource)
+			fresh := p.snapshots["b"]
+			fresh.Buckets = append([]accountpolicy.Bucket(nil), fresh.Buckets...)
+			balance := 7500.0
+			if credits {
+				balance = 9000
+			}
+			exhaustAdmissionAccount(p, "a", balance, time.Minute)
+			exhaustAdmissionAccount(p, "b", balance, time.Minute)
+			start := time.Now()
+			if !credits {
+				go func() {
+					<-time.After(3 * time.Second)
+					p.mu.Lock()
+					p.snapshots["b"] = fresh
+					p.mu.Unlock()
+					close(p.changed)
+				}()
+			}
+			err := admissionRequest(context.Background(), m, false, admissionOptions(`{"input":"hello"}`))
+			if err != nil || len(e.calls) != 1 || credits && time.Since(start) != 0 || !credits && (time.Since(start) != 3*time.Second || e.calls[0] != "b") {
+				t.Fatalf("credits=%t calls=%v elapsed=%s err=%v", credits, e.calls, time.Since(start), err)
+			}
+		})
+	}
+}
+func TestCodexPolicyWaitOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, e := admissionFixture(t)
+		if err := admissionRequest(context.Background(), m, false, admissionOptions(`{"input":"first"}`)); err != nil {
+			t.Fatal(err)
+		}
+		m.MarkResult(context.Background(), Result{Provider: "codex", AuthID: "a", Model: admissionModel, Error: &Error{HTTPStatus: 520}})
+		start := time.Now()
+		ctx := cliproxyexecutor.WithDownstreamWebsocket(context.Background())
+		err := admissionRequest(ctx, m, true, admissionOptions(`{"input":[{"type":"reasoning","encrypted_content":"opaque"},{"role":"user","content":"more"}]}`))
+		if err != nil || strings.Join(e.calls, ",") != "a,a" || time.Since(start) != time.Minute {
+			t.Fatalf("calls=%v elapsed=%s err=%v", e.calls, time.Since(start), err)
+		}
+	})
+}
+func TestCodexPolicyWaitCancellationAndCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		exhaustAdmissionAccount(p, "a", 7500, time.Minute)
+		exhaustAdmissionAccount(p, "b", 7500, time.Minute)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, maxPolicyWaiters)
+		for range maxPolicyWaiters {
+			go func() { done <- admissionRequest(ctx, m, true, admissionOptions(`{"input":"hello"}`)) }()
+		}
+		synctest.Wait()
+		if m.policyWaiters.Load() != maxPolicyWaiters {
+			t.Fatalf("waiters=%d", m.policyWaiters.Load())
+		}
+		err := admissionRequest(ctx, m, true, admissionOptions(`{"input":"hello"}`))
+		if statusCodeFromError(err) != 503 || !strings.Contains(err.Error(), "waiter_limit") {
+			t.Fatalf("cap: %v", err)
+		}
+		cancel()
+		for range maxPolicyWaiters {
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		}
+		if len(e.calls) != 0 || m.policyWaiters.Load() != 0 || len(m.policyPending) != 0 {
+			t.Fatal("canceled wait leaked or executed")
+		}
+	})
+}
+func TestCodexPolicyWaitRefusalHints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		m.SetConfig(&config.Config{CodexPolicyWaitSeconds: 5})
+		p.settings.ForceAccount = "a"
+		p.settings.Accounts["a"] = accountpolicy.AccountControl{Hold: true}
+		start := time.Now()
+		check := func(reason, hint string) {
+			t.Helper()
+			err := admissionRequest(context.Background(), m, false, admissionOptions(`{"input":"hello"}`))
+			if statusCodeFromError(err) != http.StatusServiceUnavailable || !strings.Contains(err.Error(), reason) || SafeResponseHeaders(err).Get("Retry-After") != hint || len(e.calls) != 0 || time.Since(start) != 0 {
+				t.Fatalf("want %s hint=%s got %v headers=%v calls=%v elapsed=%s", reason, hint, err, SafeResponseHeaders(err), e.calls, time.Since(start))
+			}
+		}
+		check("account_hold", "")
+		delete(p.settings.Accounts, "a")
+		m.MarkResult(context.Background(), Result{Provider: "codex", AuthID: "a", Model: admissionModel, Error: &Error{HTTPStatus: 502}})
+		check("upstream_502", "60")
+		exhaustAdmissionAccount(p, "a", 7500, time.Hour)
+		check("allowance_exhausted", "3600")
+	})
+}

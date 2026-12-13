@@ -117,6 +117,10 @@ type Config struct {
 	// Routing controls credential selection behavior.
 	Routing RoutingConfig `yaml:"routing" json:"routing"`
 
+	// CodexPolicyWaitSeconds bounds initial credential acquisition, including
+	// pre-output retries. Zero uses 240 seconds and negative values disable waits.
+	CodexPolicyWaitSeconds int `yaml:"codex-policy-wait-seconds,omitempty" json:"codex-policy-wait-seconds"`
+
 	// AccountPolicy enables optional deadline routing and saved-reset automation.
 	AccountPolicy accountpolicy.Settings `yaml:"account-policy,omitempty" json:"account-policy"`
 

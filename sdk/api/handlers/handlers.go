@@ -6,6 +6,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -132,6 +133,12 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
+	case http.StatusServiceUnavailable:
+		errType, code = "server_error", "internal_server_error"
+		var rejection *coreauth.Error
+		if errors.As(err, &rejection) && rejection.Code == "account_policy_unavailable" {
+			code = rejection.Code
+		}
 	case http.StatusConflict:
 		if refusal := coreauth.CodexCreditOwnerConflict(err); refusal != nil {
 			code, errText = refusal.Code, refusal.Message

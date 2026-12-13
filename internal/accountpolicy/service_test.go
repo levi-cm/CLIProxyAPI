@@ -262,3 +262,37 @@ func TestReadOnlyIdentityAndDistinctOutcomes(t *testing.T) {
 		t.Fatal("identity mismatch wrote")
 	}
 }
+
+func TestRoutingChangesBroadcastAfterObservation(t *testing.T) {
+	now := testTime()
+	settings := DefaultSettings()
+	settings.Enabled = true
+	snapshot := testSnapshot("b", 7)
+	p := &fakeProvider{snapshots: map[string]Snapshot{"b": snapshot}}
+	service, _ := fixtureService(t, p, &now, settings)
+	first, second := service.RoutingChanges(), service.RoutingChanges()
+	now = now.Add(time.Minute)
+	snapshot.ObservedAt = now
+	p.snapshots["b"] = snapshot
+	if err := service.Refresh(context.Background(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan struct{}{first, second} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("observation did not wake every subscriber")
+		}
+	}
+	if current, _ := service.Snapshot("b"); !current.ObservedAt.Equal(now) {
+		t.Fatal("signal preceded publication")
+	}
+	select {
+	case <-service.RoutingChanges():
+		t.Fatal("new subscriber saw old signal")
+	default:
+	}
+	if len(p.requests) != 0 {
+		t.Fatal("listening must never redeem a reset")
+	}
+}

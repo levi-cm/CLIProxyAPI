@@ -497,6 +497,7 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 
 func (r *deadlineRankingSelector) PickUnavailable(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, id string) error {
 	s := r.owner
+	notePolicyOwner(opts, id)
 	if err := s.rejectOwnerCreditFloor(ctx, model, opts, id, nil); err != nil {
 		return err
 	}
@@ -524,6 +525,7 @@ func (r *deadlineRankingSelector) PickUnavailable(ctx context.Context, provider,
 
 func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, bound *Auth, auths []*Auth) (*Auth, error) {
 	s := r.owner
+	notePolicyOwner(opts, bound.ID)
 	eligible, evaluations, unknown := s.evaluate(provider, model, auths)
 	e := evaluations[bound.ID]
 	key := policyBindingKey(provider, model, opts)

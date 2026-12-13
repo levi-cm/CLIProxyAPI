@@ -96,6 +96,7 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 		if !found {
 			continue
 		}
+		notePolicyOwner(opts, owner.CredentialID)
 		var auth *Auth
 		for _, candidate := range auths {
 			if candidate.ID == owner.CredentialID {

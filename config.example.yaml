@@ -298,6 +298,10 @@ routing:
     max-retry-interval: 30
 
   cooldown:
+    # Codex-only account-policy wait before output. Zero uses 240s, capped at 270s.
+    # Negative values disable waiting. No effect on established streams or reset settings.
+    codex-policy-wait-seconds: 240
+
     # When true, disable auth/model cooldown scheduling globally (prevents blackout windows after failure states).
     # A credential/provider disable-cooling value, when present, overrides this global value.
     disable-cooling: false
