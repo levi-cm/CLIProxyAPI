@@ -8064,10 +8064,12 @@ func TestResponsesWebsocketReauthorizesEachTurnAndKeepsSocketOpen(t *testing.T) 
 	}
 }
 
-func TestResponsesWebsocketPolicyUnavailableStatusAndHint(t *testing.T) {
-	msg := &interfaces.ErrorMessage{StatusCode: 503, Error: &coreauth.Error{Code: "account_policy_unavailable", HTTPStatus: 503, Message: "credit_floor"}, Addon: http.Header{"Retry-After": {"120"}}}
+func TestResponsesWebsocketPolicyRetryAfter(t *testing.T) {
+	msg := handlers.ExecutionErrorMessage(&coreauth.Error{HTTPStatus: 503, Code: "account_policy_unavailable", Message: "no account satisfies account policy (account_hold)"})
+	msg.Addon = http.Header{"Retry-After": {"999"}}
 	body, err := buildResponsesWebsocketErrorPayload(msg)
-	if err != nil || gjson.GetBytes(body, "status").Int() != 503 || gjson.GetBytes(body, "error.code").String() != "account_policy_unavailable" || gjson.GetBytes(body, "headers.Retry-After").String() != "120" {
-		t.Fatalf("error frame %s, err=%v", body, err)
+	got := gjson.ParseBytes(body)
+	if err != nil || got.Get("type").String() != "error" || got.Get("status").Int() != 503 || got.Get("error.code").String() != "account_policy_unavailable" || got.Get("headers.Retry-After").String() != "30" {
+		t.Fatalf("unexpected policy retry frame %s: %v", body, err)
 	}
 }

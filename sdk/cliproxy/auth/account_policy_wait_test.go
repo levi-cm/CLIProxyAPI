@@ -229,11 +229,16 @@ func TestCodexPolicyWaitRefusalHints(t *testing.T) {
 				t.Fatalf("want %s hint=%s got %v headers=%v calls=%v elapsed=%s", reason, hint, err, SafeResponseHeaders(err), e.calls, time.Since(start))
 			}
 		}
-		check("account_hold", "")
+		check("account_hold", "30")
 		delete(p.settings.Accounts, "a")
 		m.MarkResult(context.Background(), Result{Provider: "codex", AuthID: "a", Model: admissionModel, Error: &Error{HTTPStatus: 502}})
-		check("upstream_502", "60")
+		check("upstream_502", "30")
 		exhaustAdmissionAccount(p, "a", 7500, time.Hour)
-		check("allowance_exhausted", "3600")
+		check("allowance_exhausted", "30")
+		exhaustAdmissionAccount(p, "a", 7500, 17*time.Second)
+		check("allowance_exhausted", "17")
+		m.SetConfig(&config.Config{CodexPolicyWaitSeconds: -1})
+		exhaustAdmissionAccount(p, "a", 7500, time.Second)
+		check("allowance_exhausted", "5")
 	})
 }

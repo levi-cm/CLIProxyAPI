@@ -62,6 +62,7 @@ func (m *Manager) codexAcquisition(ctx context.Context, providers []string, mode
 		return nil
 	}
 	a := &policyAcquisition{ctx: ctx, manager: m, selector: s, model: model, owner: pinnedAuthIDFromMetadata(opts.Metadata), deadline: time.Now().Add(m.codexWaitLimit()), backoff: time.Second}
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
 	opts.EnsureMetadata()
 	opts.Metadata[policyAcquisitionKey] = a
 	return a
@@ -82,10 +83,13 @@ type policyBlock struct {
 
 func (b policyBlock) failure(now time.Time) error {
 	base := &Error{Code: "account_policy_unavailable", HTTPStatus: http.StatusServiceUnavailable, Message: "no account satisfies account policy (" + b.reason + ")"}
+	// Codex honors the hint on each attempt. A bounded poll permits an
+	// earlier refill or hold release without promising one at a fixed time.
+	delay := 30 * time.Second
 	if b.next.After(now) {
-		return &authUnavailableError{base: base, retryAfter: b.next.Sub(now)}
+		delay = min(delay, max(5*time.Second, b.next.Sub(now)))
 	}
-	return base
+	return &authUnavailableError{base: base, retryAfter: delay}
 }
 
 type policyCandidate struct {
@@ -254,10 +258,15 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 			best.next = now.Add(*hint)
 		}
 		a.backoff = min(15*time.Second, 2*a.backoff)
+		// Unrelated discovery publications must not defeat transport backoff.
+		changes, refresh = nil, nil
 	}
 	if best.reason == "" {
 		if settings.ForceAccount != "" {
 			return false, policyBlock{reason: "forced_account_unavailable"}.failure(now)
+		}
+		if code == "account_policy_unavailable" {
+			return false, policyBlock{reason: "no_matching_credential"}.failure(now)
 		}
 		return false, nil
 	}
