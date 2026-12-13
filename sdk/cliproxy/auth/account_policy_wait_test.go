@@ -319,3 +319,45 @@ func TestCodexPolicyWaitBound(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexPolicyWaitScopesRefillDemand(t *testing.T) {
+	for _, mode := range []string{"pinned", "forced", "owner", "refill", "both"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, p, _ := admissionFixture(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				p.settings.Automation = "auto_all_saved"
+				opts := admissionOptions(`{"input":"new"}`)
+				if mode == "owner" {
+					if err := admissionRequest(ctx, m, false, opts); err != nil {
+						t.Fatal(err)
+					}
+					opts = admissionOptions(moveInput)
+				}
+				if mode == "pinned" || mode == "refill" {
+					opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
+				}
+				if mode == "forced" {
+					p.settings.ForceAccount = "a"
+				}
+				if mode == "refill" || mode == "both" {
+					exhaustAdmissionAccount(p, "a", 7500, time.Minute)
+				} else {
+					m.MarkResult(ctx, Result{Provider: "codex", AuthID: "a", Model: admissionModel, Error: &Error{HTTPStatus: 502}})
+				}
+				exhaustAdmissionAccount(p, "b", 7500, time.Minute)
+				done := make(chan error, 1)
+				go func() { done <- admissionRequest(ctx, m, true, opts) }()
+				synctest.Wait()
+				if m.policyWaiters.Load() != 1 || !m.PolicyHasDemand("a") || m.PolicyHasDemand("b") != (mode == "both") {
+					t.Fatalf("waiters=%d demand A=%v B=%v", m.policyWaiters.Load(), m.PolicyHasDemand("a"), m.PolicyHasDemand("b"))
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) || m.PolicyHasDemand("a") || m.PolicyHasDemand("b") {
+					t.Fatalf("leaked demand %v", err)
+				}
+			})
+		})
+	}
+}

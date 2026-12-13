@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 const (
@@ -222,15 +223,41 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 		return false, nil
 	}
 	candidates, refresh := a.candidates(ctx, opts)
+	// When every credential is filtered out before affinity selection, the
+	// selector may never see a saved owner. Recover it for a temporary wait
+	// only, without modifying selection, bindings or caches.
+	if !a.moving && a.owner == "" && policyClientScope(opts) != "" {
+		primary, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		if store := a.selector.durableStore(); store != nil && primary != "" {
+			key := accountpolicybindings.NewKey(policyClientScope(opts), "codex", session.BoundSessionIdentity(primary), canonicalModelKey(a.model))
+			if owner, found, errLookup := store.Lookup(key); errLookup == nil && found {
+				for _, candidate := range candidates {
+					if id, ok := durableOwner(candidate.auth); ok && id == owner {
+						a.owner = owner.CredentialID
+						break
+					}
+				}
+			}
+		}
+	}
 	now := a.selector.now()
 	var best policyBlock
 	var ready bool
+	targets := make(map[string]uint64)
 	for _, c := range candidates {
 		b := a.block(c, settings, now)
 		if a.owner == c.auth.ID && b.operational {
+			targets = map[string]uint64{c.auth.ID: c.auth.RegistrationEpoch}
 			best = b
 			ready = false
 			break
+		}
+		if b.operational {
+			targets[c.auth.ID] = c.auth.RegistrationEpoch
+		}
+		switch b.reason {
+		case "allowance_exhausted", "credit_floor", "credit_balance_unverified", "quota_cooldown":
+			targets[c.auth.ID] = c.auth.RegistrationEpoch
 		}
 		if b.reason == "" {
 			ready = true
@@ -260,6 +287,7 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 		if !selection && !hasUpstreamExecutionAttempt(err) && code != "empty_stream" && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			return false, nil
 		}
+		targets = nil // This is transport backoff, not queued demand for a reset.
 		best = policyBlock{reason: "upstream_transport", next: now.Add(a.backoff)}
 		if hint := retryAfterFromError(err); hint != nil && *hint > a.backoff {
 			best.next = now.Add(*hint)
@@ -295,6 +323,8 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 		return false, best.failure(now)
 	}
 	defer m.policyWaiters.Add(-1)
+	m.setRefillTargets(opts, targets)
+	defer m.setRefillTargets(opts, nil)
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
