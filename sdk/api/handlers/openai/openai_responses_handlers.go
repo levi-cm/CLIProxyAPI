@@ -790,15 +790,17 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 		}
 		return true
 	}
-	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(h.CurrentConfig())
+	// A tick accumulated during acquisition could win the select against
+	// an already queued policy error and commit an incorrect 200 response.
+	preFTConfig := h.CurrentConfig()
+	if h.WaitsForCodexPolicy(modelName) {
+		preFTConfig = nil
+	}
+	keepAliveC, stopKeepAlive := handlers.NewPreFirstTokenKeepAliveTicker(preFTConfig)
 	defer stopKeepAlive()
 
-	bootstrapTicker := keepAliveC
-	if h.WaitsForCodexPolicy(modelName) {
-		bootstrapTicker = nil
-	}
 	dataChan, resolvedHeaders, errChan, okBootstrap := h.ExecuteStreamWithPreFTKeepAlive(
-		c, cliCtx, cliCancel, h.HandlerType(), modelName, rawJSON, "", bootstrapTicker, writeKeepAlive,
+		c, cliCtx, cliCancel, h.HandlerType(), modelName, rawJSON, "", keepAliveC, writeKeepAlive,
 	)
 	if !okBootstrap {
 		return
