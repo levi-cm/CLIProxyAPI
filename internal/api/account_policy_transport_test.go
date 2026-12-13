@@ -23,6 +23,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
@@ -76,6 +78,7 @@ type policyTransportObservation struct {
 }
 
 type policyTransportFixture struct {
+	rejectB      []string
 	configure    func(*config.Config)
 	mu           sync.Mutex
 	observations []policyTransportObservation
@@ -96,7 +99,10 @@ func (f *policyTransportFixture) record(account, transport string, r *http.Reque
 	f.observations = append(f.observations, policyTransportObservation{account, transport, r.URL.Path, append([]byte(nil), body...), r.Header.Get("X-Codex-Turn-State")})
 }
 
-func policyTransportEvents(account string, payload []byte) []string {
+func (f *policyTransportFixture) events(account string, payload []byte) []string {
+	if account == "b" && len(f.rejectB) > 0 {
+		return f.rejectB
+	}
 	if gjson.GetBytes(payload, "metadata.fixture_capacity").Bool() {
 		return []string{`{"type":"error","status":429,"headers":{"Retry-After":"120"},"error":{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later","type":"rate_limit_error"}}`}
 	}
@@ -140,7 +146,7 @@ func (f *policyTransportFixture) serve(t *testing.T, w http.ResponseWriter, r *h
 				return
 			}
 			f.record(account, "websocket", r, payload)
-			for _, event := range policyTransportEvents(account, payload) {
+			for _, event := range f.events(account, payload) {
 				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(event)); errWrite != nil {
 					return
 				}
@@ -159,7 +165,7 @@ func (f *policyTransportFixture) serve(t *testing.T, w http.ResponseWriter, r *h
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	for i, event := range policyTransportEvents(account, body) {
+	for i, event := range f.events(account, body) {
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", event)
 		w.(http.Flusher).Flush()
 		// Emit the next event before pausing so the Responses SSE framer has
@@ -767,5 +773,56 @@ func TestAccountPolicyPinnedWebsocketCapacityWire(t *testing.T) {
 	observations, _ := h.fixture.captured()
 	if len(observations) != 2 || observations[1].account != "b" {
 		t.Fatalf("capacity changed established account: %+v", observations)
+	}
+}
+
+// Limit each selection round to one credential and disable conventional
+// retries. Only policy acquisition can start the successful second round.
+func TestCodexPolicyAcquiresAfterMetadataHandshake(t *testing.T) {
+	for _, transport := range []string{"http", "websocket"} {
+		for _, failure := range []struct{ name, frame string }{
+			{"overload", `{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`},
+			{"502", `{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"generic failure"}}}`},
+			{"503", `{"type":"response.failed","response":{"status":"failed","error":{"status_code":503,"message":"generic failure"}}}`},
+		} {
+			t.Run(transport+"/"+failure.name, func(t *testing.T) {
+				ctx := context.Background()
+				var frames []string
+				if transport == "websocket" {
+					ctx = cliproxyexecutor.WithDownstreamWebsocket(ctx)
+					frames = append(frames, `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":1}}}`,
+						`{"type":"codex.response.metadata","metadata":{"conversation_id":"conv_1"}}`)
+				}
+				frames = append(frames, `{"type":"response.created","response":{"id":"rejected"}}`,
+					`{"type":"response.in_progress","response":{"id":"rejected"}}`,
+					`{"type":"response.metadata","response_id":"rejected","metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{"omnimod":{"protection_type":"omnimod"}}}}}`,
+					failure.frame)
+				h := newPolicyTransportHarness(t, &policyTransportFixture{
+					rejectB:   frames,
+					configure: func(c *config.Config) { c.Codex.StreamBootstrapBuffering = true },
+				})
+				h.manager.SetRetryConfig(0, 0, 1)
+				req := cliproxyexecutor.Request{Model: "gpt-5-codex", Payload: []byte("{" + policyTransportInput + "}")}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response"), Stream: true, OriginalRequest: req.Payload}
+				result, err := h.manager.ExecuteStream(ctx, []string{"codex"}, req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var received strings.Builder
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					received.Write(chunk.Payload)
+				}
+				calls, _ := h.fixture.captured()
+				if len(calls) != 2 || calls[0].account != "b" || calls[1].account != "a" || calls[0].transport != transport || calls[1].transport != transport {
+					t.Fatalf("expected rejected B then successful A over %s, got %d calls", transport, len(calls))
+				}
+				if got := received.String(); !strings.Contains(got, "resp_a") || strings.Contains(got, "rejected") || strings.Contains(got, "codex.") {
+					t.Fatalf("unexpected downstream events: %s", got)
+				}
+			})
+		}
 	}
 }

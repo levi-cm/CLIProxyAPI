@@ -595,8 +595,7 @@ func newCodexBootstrapOverloadErr(body []byte) statusErr {
 
 // isCodexOverloadBootstrapFailure reports whether a terminal failure delivered inside an HTTP 200
 // stream is a transient capacity rejection that a different credential may be able to serve.
-// Only these failures justify replacing the whole attempt during bootstrap; every other terminal
-// failure keeps the original in-stream delivery semantics so downstream behaviour is unchanged.
+// Policy acquisition can also recover generic 5xx failures before any business activity.
 func isCodexOverloadBootstrapFailure(body []byte) bool {
 	if isCodexModelCapacityError(body) {
 		return true

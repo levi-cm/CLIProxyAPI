@@ -12,6 +12,9 @@ func TestCodexCapacityReplayGuard(t *testing.T) {
 		{[]string{`{"type":"response.output_item.added","item":{"type":"function_call"}}`, `{"type":"error"}`}, false},
 		{[]string{`{"type":"response.output_text.delta","delta":"hello"}`, `{"type":"error"}`}, false},
 		{[]string{`{"type":"response.failed","response":{"output":[{"type":"web_search_call"}]}}`}, false},
+		{[]string{`{"type":"codex.rate_limits"}`, `{"type":"codex.response.metadata"}`, `{"type":"response.metadata"}`, `{"type":"error"}`}, true},
+		{[]string{`{"type":"response.metadata","response":{"output":[{"type":"web_search_call"}]}}`}, false},
+		{[]string{`{"type":"codex.response.metadata.delta"}`}, false},
 		{[]string{`{"type":"unknown_event"}`}, false},
 	} {
 		var guard CodexCapacityReplayGuard
