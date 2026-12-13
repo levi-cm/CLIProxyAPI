@@ -361,6 +361,9 @@ func TestCodexDuplexFollowupChecksLiveCreditState(t *testing.T) {
 		{"allowance_elsewhere", "account_policy_owner_on_credits", 16000, false},
 		{"floor", "account_policy_owner_credit_floor", 7500, false},
 		{"no_alternative", "", 16000, true},
+		{"stale_balance", "previous_response_not_found", 16000, false},
+		{"owner_held", "previous_response_not_found", 16000, false},
+		{"spending_disabled", "previous_response_not_found", 16000, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, p, auths, now := deadlineFixture(t)
@@ -389,6 +392,16 @@ func TestCodexDuplexFollowupChecksLiveCreditState(t *testing.T) {
 						t.Errorf("initial owner = %s, want a", auth.ID)
 					}
 					exhaustCreditAccount(p, now, tc.balance)
+					switch tc.name {
+					case "stale_balance":
+						stale := p.snapshots["a"]
+						stale.ObservedAt = now.Add(-time.Hour)
+						p.snapshots["a"] = stale
+					case "owner_held":
+						p.settings.Accounts["a"] = accountpolicy.AccountControl{Hold: true}
+					case "spending_disabled":
+						p.settings.CreditSpending.Enabled = false
+					}
 					if tc.hold {
 						p.settings.Accounts["b"] = accountpolicy.AccountControl{Hold: true}
 					}

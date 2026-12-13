@@ -10,8 +10,13 @@ The detector checks actual Responses continuation fields, the supported reasonin
 and WebSocket create envelopes, and typed reasoning, compaction and reference
 items. It ignores function schemas, tool choice, arbitrary tool-result data and
 JSON text. Existing caller/provider/session/model ownership and durable identity
-checks remain authoritative. An unrecoverable owner still returns 409: start a
-new conversation using a plain-text handoff; do not copy opaque encrypted state.
+checks remain authoritative. Codex waits for a temporarily unavailable owner.
+When the owner cannot serve the request, the proxy can move visible history
+to an eligible account and bind it after completion. On
+`previous_response_not_found`, resend full visible input without the previous
+response ID. Codex CLI 0.177.3 does this automatically on WebSocket reconnect.
+HTTP clients must supply history if the parent is missing from the replay cache.
+A policy 503 includes a reason and a Retry-After polling interval.
 
 Ownership rejections emit `account-policy-rejection` logs with the request trace,
 classification, hashed caller/session identity, bounded canonical model, binding

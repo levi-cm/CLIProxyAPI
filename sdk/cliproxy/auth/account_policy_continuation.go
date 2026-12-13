@@ -355,15 +355,15 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 		turn := opts
 		turn.OriginalRequest = frame
 		err = m.codexDuplexCreditConflict(ctx, model, turn, owner)
+		if _, replay := err.(*fullInputRequired); replay {
+			return fullInputFrame()
+		}
 		if refusal := CodexCreditOwnerConflict(err); refusal != nil {
 			logPolicyRejection(ctx, model, turn, refusal)
 			if a := acquisitionOf(opts); a != nil && (a.moving || a.canMove(ctx, opts)) {
 				// The active socket may still own another response. Reject just
 				// this unsent frame and ask Codex to retry with full input.
-				return json.Marshal(map[string]any{
-					"type": "error", "status": http.StatusBadRequest,
-					"error": map[string]string{"type": "invalid_request_error", "code": "previous_response_not_found", "param": "previous_response_id", "message": "Resend full input on a new connection to select an eligible account."},
-				})
+				return fullInputFrame()
 			}
 			return json.Marshal(map[string]any{
 				"type": "error", "status": refusal.HTTPStatus,
@@ -374,30 +374,46 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 	})
 }
 
+func fullInputFrame() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"type": "error", "status": http.StatusBadRequest,
+		"error": map[string]string{"type": "invalid_request_error", "code": "previous_response_not_found", "param": "previous_response_id", "message": "Resend full input on a new connection to select an eligible account."},
+	})
+}
+
 func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) error {
 	policy, ok := m.Selector().(*EarliestDeadlineSelector)
-	if !ok || !policy.codexCreditPolicyEnabled() {
-		return nil
-	}
-	// Only an owner spending credits or at its floor needs the fleet scan.
-	if state := policy.ownerCreditState(owner.ID, owner, model); state != accountpolicy.CreditStateCredits && state != accountpolicy.CreditStateFloorReached {
+	if !ok || policy.policy == nil || !policy.policy.Settings().Enabled {
 		return nil
 	}
 	m.mu.RLock()
 	current := m.auths[owner.ID]
-	if m.selector != policy || current == nil || current.Provider != "codex" || current.RegistrationEpoch != owner.RegistrationEpoch {
+	if m.selector != policy || current == nil || current.Disabled || current.Status == StatusDisabled || current.Provider != "codex" || current.RegistrationEpoch != owner.RegistrationEpoch {
 		m.mu.RUnlock()
-		return nil
+		return &fullInputRequired{}
 	}
-	available := m.codexCreditAlternativesLocked(ctx, model, owner.ID, opts, nil, policy.now())
-	available = append(available, current.Clone())
+	current = current.Clone()
 	m.mu.RUnlock()
-
-	if err := policy.rejectOwnerCreditFloor(ctx, model, opts, owner.ID, owner); err != nil {
+	// Evaluate the current quota and controls even if the credit observation
+	// is unknown or spending is disabled. A socket is not a lasting admission.
+	if err := policy.rejectOwnerCreditFloor(ctx, model, opts, current.ID, current); err != nil {
 		return err
 	}
-	eligible, evaluations, _ := policy.evaluate("mixed", model, available)
-	return policy.rejectOwnerCredits(ctx, "mixed", model, opts, owner, eligible, evaluations)
+	_, evaluations, _ := policy.evaluate("mixed", model, []*Auth{current})
+	if !evaluations[current.ID].Eligible {
+		return &fullInputRequired{}
+	}
+	if !evaluations[current.ID].Credits {
+		return nil
+	}
+	m.mu.RLock()
+	available := m.codexCreditAlternativesLocked(ctx, model, current.ID, opts, nil, policy.now())
+	m.mu.RUnlock()
+	eligible, evaluations, _ := policy.evaluate("mixed", model, append(available, current))
+	if !evaluations[current.ID].Eligible {
+		return &fullInputRequired{}
+	}
+	return policy.rejectOwnerCredits(ctx, "mixed", model, opts, current, eligible, evaluations)
 }
 
 func policyDiagnosticHash(value string) string {
