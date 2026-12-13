@@ -131,7 +131,7 @@ func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Sett
 	if !ok {
 		snapshot.Identity = accountpolicy.Identity{Provider: "codex", CredentialID: c.auth.ID}
 	}
-	if snapshot.Identity.Provider != "codex" || snapshot.Identity.CredentialID != c.auth.ID {
+	if snapshot.Identity.Provider != "codex" || snapshot.Identity.CredentialID != c.auth.ID || a.moving && !s.verifiedMoveTarget(c.auth) {
 		return policyBlock{reason: "identity_mismatch"}
 	}
 	e := accountpolicy.Evaluate(snapshot, canonicalModelKey(c.model), settings, now)

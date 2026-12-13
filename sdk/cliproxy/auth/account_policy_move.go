@@ -91,7 +91,16 @@ func acquisitionOf(opts cliproxyexecutor.Options) *policyAcquisition {
 // A moved request ranks without consulting or speculatively changing affinity.
 // Remember only the original CAS expectation and the selected credential.
 func (s *EarliestDeadlineSelector) pickVisible(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, a *policyAcquisition) (*Auth, error) {
-	selected, err := (&deadlineRankingSelector{owner: s}).Pick(ctx, provider, model, opts, auths)
+	verified := make([]*Auth, 0, len(auths))
+	for _, candidate := range auths {
+		if s.verifiedMoveTarget(candidate) {
+			verified = append(verified, candidate)
+		}
+	}
+	if len(verified) == 0 {
+		return nil, &Error{Code: "account_policy_unavailable", HTTPStatus: http.StatusServiceUnavailable, Message: "no verified Codex account for continuation"}
+	}
+	selected, err := (&deadlineRankingSelector{owner: s}).Pick(ctx, provider, model, opts, verified)
 	if err != nil || selected == nil {
 		return nil, err
 	}
@@ -101,6 +110,18 @@ func (s *EarliestDeadlineSelector) pickVisible(ctx context.Context, provider, mo
 	opts.Metadata[durableBindingExpectedKey] = a.expected
 	s.captureDurableBinding(provider, model, opts, selected)
 	return selected, nil
+}
+
+// A credential file can be replaced under the same ID. Do not rank the
+// replacement using the previous account's allowance or credit balance.
+func (s *EarliestDeadlineSelector) verifiedMoveTarget(candidate *Auth) bool {
+	owner, valid := durableOwner(candidate)
+	if !valid {
+		return false
+	}
+	snapshot, ok := s.policy.Snapshot(candidate.ID)
+	return ok && snapshot.Identity.Provider == "codex" && snapshot.Identity.CredentialID == owner.CredentialID &&
+		snapshot.Identity.AccountID == owner.AccountID && snapshot.Identity.WorkspaceID == owner.WorkspaceID
 }
 
 func cleanCodexFields(obj map[string]any) {

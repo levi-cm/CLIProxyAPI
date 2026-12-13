@@ -267,6 +267,16 @@ func (s *Store) PutContinuation(key Key, owner Owner, expected *Owner, visible b
 		return ErrUnavailable
 	}
 	items[id] = record{Key: key, Owner: owner, CompletedAt: time.Now().UTC()}
+	// Even a self-contained first turn on a different model can introduce
+	// a second owner. Future full histories can include items from both.
+	if !visible && !found && key.Provider == "codex" {
+		for _, other := range items {
+			if other.Key.CallerHash == key.CallerHash && other.Key.Provider == key.Provider && other.Key.SessionHash == key.SessionHash && other.Owner != owner {
+				visible = true
+				break
+			}
+		}
+	}
 	if visible || found && previous.Owner != owner {
 		marker := visibleKey(key)
 		items[marker.id()] = record{Key: marker, Owner: owner, CompletedAt: items[id].CompletedAt}

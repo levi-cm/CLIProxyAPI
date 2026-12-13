@@ -209,3 +209,45 @@ func TestCodexPolicyMoveDuplexPublishesWhileOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexPolicyMoveSkipsReplacedCredential(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, e := admissionFixture(t)
+		ctx := context.Background()
+		if err := admissionRequest(ctx, m, false, admissionOptions(`{"input":"initial"}`)); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		m.auths["a"].Metadata["account_id"] = "replacement"
+		m.auths["a"].Metadata["workspace_id"] = "replacement"
+		m.auths["a"].RegistrationEpoch++
+		m.mu.Unlock()
+		e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) { checkVisible(t, r, o) }
+		opts := admissionOptions(moveInput)
+		if err := admissionRequest(ctx, m, true, opts); err != nil || strings.Join(e.calls, ",") != "a,b" || admissionOwner(t, m, opts) != "b" {
+			t.Fatalf("reused old quota evidence: calls=%v err=%v", e.calls, err)
+		}
+	})
+}
+
+func TestCodexPolicyMoveFencesLateCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		ctx := context.Background()
+		if err := admissionRequest(ctx, m, false, admissionOptions(`{"input":"initial"}`)); err != nil {
+			t.Fatal(err)
+		}
+		exhaustAdmissionAccount(p, "a", 7500, time.Hour)
+		e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+			checkVisible(t, r, o)
+			m.mu.Lock()
+			m.auths["b"].RegistrationEpoch++
+			m.mu.Unlock()
+		}
+		opts := admissionOptions(moveInput)
+		_ = admissionRequest(ctx, m, false, opts)
+		if strings.Join(e.calls, ",") != "a,b" || admissionOwner(t, m, opts) != "a" {
+			t.Fatalf("stale completion published: %v", e.calls)
+		}
+	})
+}

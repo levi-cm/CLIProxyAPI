@@ -144,3 +144,19 @@ func TestVisibleHistorySurvivesFreshLookupAndCAS(t *testing.T) {
 		}
 	}
 }
+
+func TestSeparateModelsWithDifferentOwnersRequireVisibleHistory(t *testing.T) {
+	s := New(t.TempDir())
+	for _, id := range []string{"a", "b"} {
+		key := NewKey("caller", "codex", "session", "model-"+id)
+		if err := s.Put(key, Owner{CredentialID: id, AccountID: id, WorkspaceID: id}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"a", "b"} {
+		owner, found, visible, err := s.LookupContinuation(NewKey("caller", "codex", "session", "model-"+id), "")
+		if err != nil || !found || !visible || owner.CredentialID != id {
+			t.Fatalf("model %s owner=%v visible=%v err=%v", id, owner, visible, err)
+		}
+	}
+}
