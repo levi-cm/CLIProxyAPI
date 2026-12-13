@@ -300,16 +300,21 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	// An upload for the same file replaces the old credential, as if it had been
 	// removed in the management UI first. Rebuild the record so it does not carry
 	// the removed credential's refresh schedule or runtime state.
+	registerCtx := ctx
 	if pluginAuth != nil {
 		// The plugin record is freshly parsed, so it carries no old runtime state.
 		h.removeReplacedAuths(ctx, pluginAuth.ID, dst)
 		auth = pluginAuth
+		// The uploaded bytes are already on disk. Persisting the plugin record
+		// again would rewrite the file from plugin storage and could drop host
+		// settings (proxy, prefix, weight, excluded models) from the upload.
+		registerCtx = coreauth.WithSkipPersist(ctx)
 	} else if h.removeReplacedAuths(ctx, auth.ID, dst) {
 		if auth, err = h.buildAuthFromFileData(dst, data); err != nil {
 			return err
 		}
 	}
-	if err := h.upsertAuthRecord(ctx, auth); err != nil {
+	if err := h.upsertAuthRecord(registerCtx, auth); err != nil {
 		return err
 	}
 	if h.postAuthPersistHook != nil {

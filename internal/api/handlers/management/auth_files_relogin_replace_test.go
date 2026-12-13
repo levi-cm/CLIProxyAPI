@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -364,5 +365,81 @@ func TestWriteAuthFile_IdenticalReuploadKeepsBuiltInIDWithRelativeAuthDir(t *tes
 	}
 	if atPath != 1 {
 		t.Fatalf("credentials registered for %s = %d, want exactly one", reloginTestFileName, atPath)
+	}
+}
+
+// reloginStorageOnlyPluginProvider returns only provider-owned fields in its
+// storage, like a plugin that does not round-trip host settings.
+type reloginStorageOnlyPluginProvider struct{ reloginPluginAuthProvider }
+
+func (p reloginStorageOnlyPluginProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+	return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{
+		Provider:    "custom-plugin",
+		ID:          p.id,
+		FileName:    req.FileName,
+		StorageJSON: []byte(`{"type":"custom-plugin","token":"same"}`),
+		Metadata:    map[string]any{"type": "custom-plugin"},
+	}}, nil
+}
+
+// The upload already wrote the file as uploaded. Registering the plugin
+// replacement must not persist it again from plugin storage, which would drop
+// the uploaded host settings and change routing on the next watcher reload.
+func TestWriteAuthFile_PluginReplacementKeepsUploadedSettingsOnDisk(t *testing.T) {
+	const fileName = "custom-plugin.json"
+	const pluginID = "custom-plugin-account-1"
+	authDir := t.TempDir()
+	path := filepath.Join(authDir, fileName)
+	data := []byte(`{"type":"custom-plugin","token":"same","proxy_url":"http://proxy.example:8080","prefix":"team"}`)
+	if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+		t.Fatalf("write plugin credential: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("custom-plugin", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{AuthProvider: reloginStorageOnlyPluginProvider{reloginPluginAuthProvider{id: pluginID}}},
+	})
+	store := sdkAuth.NewFileTokenStore()
+	store.SetBaseDir(authDir)
+	manager := coreauth.NewManager(store, nil, nil)
+	h := NewHandler(&config.Config{AuthDir: authDir}, "", manager)
+	h.SetPluginHost(host)
+	ctx := context.Background()
+	existing := &coreauth.Auth{
+		ID:       pluginID,
+		Provider: "custom-plugin",
+		FileName: fileName,
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			coreauth.AttributePath:          path,
+			coreauth.AttributeSource:        path,
+			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
+		},
+		Metadata: map[string]any{"type": "custom-plugin"},
+	}
+	if _, errRegister := manager.Register(coreauth.WithSkipPersist(ctx), existing); errRegister != nil {
+		t.Fatalf("register plugin credential: %v", errRegister)
+	}
+
+	if errWrite := h.writeAuthFile(ctx, fileName, data); errWrite != nil {
+		t.Fatalf("writeAuthFile: %v", errWrite)
+	}
+
+	if _, ok := manager.GetByID(pluginID); !ok {
+		t.Fatalf("plugin credential %q is gone after the upload", pluginID)
+	}
+	onDisk, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatalf("read credential: %v", errRead)
+	}
+	if string(onDisk) != string(data) {
+		t.Fatalf("file on disk = %s, want the uploaded bytes %s", onDisk, data)
+	}
+	resynthesized := h.pluginReplacementAuth(path, onDisk)
+	if resynthesized == nil {
+		t.Fatal("re-synthesis of the uploaded file found no plugin credential")
+	}
+	if resynthesized.ProxyURL != "http://proxy.example:8080" || resynthesized.Prefix != "team" {
+		t.Fatalf("re-synthesized proxy %q prefix %q, want the uploaded settings", resynthesized.ProxyURL, resynthesized.Prefix)
 	}
 }
