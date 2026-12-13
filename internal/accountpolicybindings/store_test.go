@@ -1,12 +1,14 @@
 package accountpolicybindings
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestStoreRestartIsolationAndCompareAndSwap(t *testing.T) {
@@ -157,6 +159,34 @@ func TestSeparateModelsWithDifferentOwnersRequireVisibleHistory(t *testing.T) {
 		owner, found, visible, err := s.LookupContinuation(NewKey("caller", "codex", "session", "model-"+id), "")
 		if err != nil || !found || !visible || owner.CredentialID != id {
 			t.Fatalf("model %s owner=%v visible=%v err=%v", id, owner, visible, err)
+		}
+	}
+}
+
+func TestLegacyMixedOwnersWithoutMarker(t *testing.T) {
+	dir := t.TempDir()
+	a := Owner{"a", "account-a", "workspace-a"}
+	b := Owner{"b", "account-b", "workspace-b"}
+	key := NewKey("caller", "codex", "session", "model-a")
+	other := NewKey("caller", "codex", "session", "model-b")
+	// Serialize the previous v1 writer's two ordinary records directly.
+	data, err := json.Marshal(diskState{1, []record{{key, a, time.Now()}, {other, b, time.Now()}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(dir, stateName), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		s := New(dir)
+		for k, want := range map[Key]Owner{key: a, other: b} {
+			got, found, h, err := s.LookupHistory(k, "")
+			if err != nil || !found || got != want || !h.Mixed || len(h.Verified) > 0 {
+				t.Fatalf("legacy exact hit: %v %v %v %v", got, found, h, err)
+			}
+			if err = s.Put(k, want, nil); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

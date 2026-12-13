@@ -74,9 +74,10 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 		// The manager's multi-provider route namespace is "mixed". Ownership
 		// records describe the actual selected provider, never that route label.
 		key := accountpolicybindings.NewKey(policyClientScope(opts), "codex", id, modelKey)
-		owner, found, visible, err := store.LookupContinuation(key, session.BoundSessionIdentity(parent))
-		if a := acquisitionOf(opts); a != nil && visible {
+		owner, found, history, err := store.LookupHistory(key, session.BoundSessionIdentity(parent))
+		if a := acquisitionOf(opts); a != nil && history.Mixed {
 			a.visible = true
+			a.opaque.restore(owner, history)
 		}
 		opts.Metadata["account_policy_binding_lookup"] = "miss"
 		if found {
@@ -223,7 +224,11 @@ func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) bool {
 	}
 	acquire := acquisitionOf(result.Options)
 	visible := acquire != nil && (acquire.moving || acquire.visible)
-	if err := store.PutContinuation(selection.key, selection.owner, selection.expected, visible); err != nil {
+	history := accountpolicybindings.History{Mixed: visible}
+	if visible && result.CompletedResponse {
+		history.Verified = acquire.opaque.completed(selection.owner)
+	}
+	if err := store.PutHistory(selection.key, selection.owner, selection.expected, history); err != nil {
 		log.WithField("component", "account-policy-bindings").Error("conversation owner was not persisted; resume after restart may require recovery")
 		return false
 	}

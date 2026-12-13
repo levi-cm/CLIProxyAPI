@@ -15,8 +15,7 @@ import (
 )
 
 const (
-	policyAcquisitionKey = "codex_policy_acquisition"
-	maxPolicyWaiters     = 16
+	maxPolicyWaiters = 16
 )
 
 // One budget spans all pre-output attempts. No deadline is installed on an
@@ -25,6 +24,7 @@ type policyAcquisition struct {
 	ctx             context.Context
 	moving, visible bool
 	published       bool
+	opaque          codexOpaqueHistory
 	replayingHTTP   bool
 	expected        *accountpolicybindings.Owner
 	manager         *Manager
@@ -66,12 +66,12 @@ func (m *Manager) codexAcquisition(ctx context.Context, providers []string, mode
 	a := &policyAcquisition{ctx: ctx, manager: m, selector: s, model: model, owner: pinnedAuthIDFromMetadata(opts.Metadata), deadline: time.Now().Add(m.codexWaitLimit()), backoff: time.Second}
 	opts.Metadata = cloneRequestMetadata(opts.Metadata)
 	opts.EnsureMetadata()
-	opts.Metadata[policyAcquisitionKey] = a
+	opts.PolicyAcquisition = a
 	return a
 }
 
 func notePolicyOwner(opts cliproxyexecutor.Options, id string) {
-	if a, _ := opts.Metadata[policyAcquisitionKey].(*policyAcquisition); a != nil && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
+	if a := acquisitionOf(opts); a != nil && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
 		a.owner = id
 	}
 }

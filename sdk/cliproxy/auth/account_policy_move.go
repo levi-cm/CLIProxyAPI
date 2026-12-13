@@ -84,7 +84,7 @@ func (a *policyAcquisition) move(ctx context.Context, req *cliproxyexecutor.Requ
 }
 
 func acquisitionOf(opts cliproxyexecutor.Options) *policyAcquisition {
-	a, _ := opts.Metadata[policyAcquisitionKey].(*policyAcquisition)
+	a, _ := opts.PolicyAcquisition.(*policyAcquisition)
 	return a
 }
 
@@ -135,8 +135,11 @@ func cleanCodexFields(obj map[string]any) {
 
 // Inspect protocol envelopes and items, never JSON strings, tool arguments,
 // tool schemas or application data inside a function output.
-func visibleItems(items []any) ([]any, error) {
+func visibleItems(items []any) ([]any, error) { return projectItems(items, nil) }
+
+func projectItems(items []any, verified opaqueSet) ([]any, error) {
 	kept := items[:0]
+outer:
 	for _, value := range items {
 		item, ok := value.(map[string]any)
 		if !ok {
@@ -144,13 +147,24 @@ func visibleItems(items []any) ([]any, error) {
 			continue
 		}
 		kind, _ := item["type"].(string)
+		trusted := map[string]any{}
+		for _, field := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
+			if v := item[field]; v != nil && verified != nil && verified[opaqueFingerprint(v)] {
+				trusted[field] = v
+			}
+		}
 		switch kind {
 		case "item_reference":
 			return nil, &fullInputRequired{}
-		case "compaction", "context_compaction", "compaction_summary", "encrypted_reasoning", "encrypted_content":
+		case "thinking", "redacted_thinking":
+			// Claude thinking signatures translate into Codex encrypted_content.
 			continue
+		case "compaction", "context_compaction", "compaction_summary", "encrypted_reasoning", "encrypted_content":
+			if trusted["encrypted_content"] == nil && trusted["encrypted_reasoning"] == nil {
+				continue
+			}
 		case "reasoning":
-			if item["encrypted_content"] != nil || item["encrypted_reasoning"] != nil {
+			if item["encrypted_content"] != nil && trusted["encrypted_content"] == nil || item["encrypted_reasoning"] != nil && trusted["encrypted_reasoning"] == nil {
 				continue
 			}
 		}
@@ -158,8 +172,13 @@ func visibleItems(items []any) ([]any, error) {
 			return nil, &fullInputRequired{}
 		}
 		cleanCodexFields(item)
+		for key, val := range trusted {
+			item[key] = val
+		}
 		// Provider item identifiers and tool call identifiers have different scope.
-		delete(item, "id")
+		if kind != "tool_use" && kind != "server_tool_use" {
+			delete(item, "id")
+		}
 		// Codex also accepts typed content arrays in tool outputs. Plain
 		// output strings and JSON encoded inside them remain verbatim.
 		for _, field := range []string{"content", "output"} {
@@ -167,7 +186,10 @@ func visibleItems(items []any) ([]any, error) {
 			if !ok {
 				continue
 			}
-			clean, err := visibleItems(parts)
+			clean, err := projectItems(parts, verified)
+			if err == nil && len(parts) > 0 && len(clean) == 0 && field == "content" && item["role"] == "assistant" && kind == "" {
+				continue outer
+			}
 			if err != nil || len(parts) != 0 && len(clean) == 0 {
 				return nil, &fullInputRequired{}
 			}
@@ -178,7 +200,7 @@ func visibleItems(items []any) ([]any, error) {
 	return kept, nil
 }
 
-func visibleCodexPayload(raw []byte, allowDelta bool) ([]byte, error) {
+func visibleCodexPayload(raw []byte, allowDelta bool, verified opaqueSet) ([]byte, error) {
 	var root map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -208,7 +230,7 @@ func visibleCodexPayload(raw []byte, allowDelta bool) ([]byte, error) {
 		for _, key := range []string{"input", "messages"} {
 			switch input := obj[key].(type) {
 			case []any:
-				items, err := visibleItems(input)
+				items, err := projectItems(input, verified)
 				if err != nil {
 					return nil, err
 				}
@@ -236,13 +258,17 @@ func visibleCodexRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	if len(raw) == 0 {
 		raw = opts.OriginalRequest
 	}
-	clean, err := visibleCodexPayload(raw, allowDelta)
+	var verified opaqueSet
+	if a := acquisitionOf(opts); a != nil && a.visible && !a.moving {
+		verified = verifiedOpaque(opts)
+	}
+	clean, err := visibleCodexPayload(raw, allowDelta, verified)
 	if err != nil {
 		return req, opts, err
 	}
 	original := clean
 	if len(opts.OriginalRequest) != 0 && !bytes.Equal(raw, opts.OriginalRequest) {
-		original, err = visibleCodexPayload(opts.OriginalRequest, allowDelta)
+		original, err = visibleCodexPayload(opts.OriginalRequest, allowDelta, verified)
 		if err != nil {
 			return req, opts, err
 		}
@@ -275,7 +301,7 @@ func CodexSocketInput(opts cliproxyexecutor.Options, frame []byte) ([]byte, erro
 	if a == nil || !a.moving && !a.visible {
 		return frame, nil
 	}
-	return visibleCodexPayload(frame, true)
+	return visibleCodexPayload(frame, true, verifiedOpaque(opts))
 }
 
 // A request is never an ownership write until its upstream completion has

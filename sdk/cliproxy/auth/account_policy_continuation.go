@@ -31,7 +31,7 @@ func policyContinuationCategory(opts cliproxyexecutor.Options) string {
 	codex := acquisitionOf(opts) != nil
 	if codex {
 		for name, values := range opts.Headers {
-			if (strings.EqualFold(name, "X-Codex-Turn-State") || strings.EqualFold(name, "X-Codex-Routing-Hint")) && len(values) > 0 && values[0] != "" {
+			if len(values) > 0 && values[0] != "" && (strings.EqualFold(name, "X-Codex-Turn-State") || strings.EqualFold(name, "X-Codex-Routing-Hint") && !modelRoutingHint(values[0])) {
 				return "codex_header"
 			}
 		}
@@ -53,6 +53,23 @@ func policyContinuationCategory(opts cliproxyexecutor.Options) string {
 	return ""
 }
 
+// Codex attaches a model and optional service tier to ordinary first turns.
+// Unrecognized hints remain conservative, as do all turn-state values.
+func modelRoutingHint(value any) bool {
+	hint, _ := value.(string)
+	parts := strings.Split(hint, ";")
+	if len(parts) > 2 {
+		return false
+	}
+	for i, part := range parts {
+		key, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || v == "" || strings.ContainsAny(v, "=, \t\n\r") || i == 0 && key != "model" || i == 1 && key != "tier" {
+			return false
+		}
+	}
+	return true
+}
+
 func stateValuePresent(v any) bool { return v != nil && v != "" }
 
 func responseContinuationCategory(root map[string]any, codex bool) string {
@@ -63,7 +80,7 @@ func responseContinuationCategory(root map[string]any, codex bool) string {
 		for _, field := range []string{"client_metadata", "metadata"} {
 			fields, _ := root[field].(map[string]any)
 			for _, name := range []string{"x-codex-turn-state", "x-codex-routing-hint", "turn_state"} {
-				if stateValuePresent(fields[name]) {
+				if stateValuePresent(fields[name]) && (name != "x-codex-routing-hint" || !modelRoutingHint(fields[name])) {
 					return "codex_metadata"
 				}
 			}
@@ -113,6 +130,9 @@ func responseContinuationCategory(root map[string]any, codex bool) string {
 }
 
 func opaqueCodexItem(item map[string]any) bool {
+	if item["type"] == "thinking" && stateValuePresent(item["signature"]) || item["type"] == "redacted_thinking" {
+		return true
+	}
 	for _, name := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
 		if stateValuePresent(item[name]) {
 			return true

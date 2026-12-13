@@ -4,6 +4,7 @@ package accountpolicybindings
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -167,26 +168,93 @@ func visibleKey(key Key) Key {
 // LookupContinuation reads ownership and the session-wide replay restriction
 // in the same snapshot, including inherited history from a fork parent.
 func (s *Store) LookupContinuation(key Key, parent string) (Owner, bool, bool, error) {
+	owner, found, history, err := s.LookupHistory(key, parent)
+	return owner, found, history.Mixed, err
+}
+
+// Fingerprints identify only opaque values observed in verified owner output.
+// The bounded companion record uses a private v1 key namespace. Only the
+// existing marker controls whether history needs filtering on rollback.
+type Fingerprint [16]byte
+
+const MaxFingerprints = 48
+
+type History struct {
+	Mixed    bool
+	Verified []Fingerprint
+}
+
+func (h *History) Add(f Fingerprint) {
+	for _, known := range h.Verified {
+		if known == f {
+			return
+		}
+	}
+	if len(h.Verified) == MaxFingerprints {
+		h.Verified = h.Verified[1:]
+	}
+	h.Verified = append(h.Verified, f)
+}
+
+func (h *History) decode(encoded string) {
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(data)%16 != 0 {
+		return
+	}
+	for len(data) >= 16 {
+		h.Add(Fingerprint(data[:16]))
+		data = data[16:]
+	}
+}
+
+func verifiedRecord(k Key, key Key) bool {
+	return k.CallerHash == key.CallerHash && k.SessionHash == key.SessionHash && k.Provider == key.Provider+"-verified-items"
+}
+
+func (s *Store) LookupHistory(key Key, parent string) (Owner, bool, History, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() {
-		return Owner{}, false, false, ErrUnavailable
+		return Owner{}, false, History{}, ErrUnavailable
 	}
 	root, err := s.open(false)
 	if err != nil {
-		return Owner{}, false, false, err
+		return Owner{}, false, History{}, err
 	}
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
 	items, err := load(root)
 	item, found := items[key.id()]
-	_, visible := items[visibleKey(key).id()]
-	if parent != "" && !visible {
-		key.SessionHash = hash(parent)
-		_, visible = items[visibleKey(key).id()]
+	_, marked := items[visibleKey(key).id()]
+	h := History{Mixed: marked}
+	var parentHash string
+	if parent != "" {
+		parentHash = hash(parent)
+		pk := key
+		pk.SessionHash = parentHash
+		_, inherited := items[visibleKey(pk).id()]
+		h.Mixed = h.Mixed || inherited
 	}
-	return item.Owner, found, visible, err
+	// A v1 snapshot can predate markers entirely. Inspect the same locked
+	// snapshot even on an exact hit, including history inherited from a fork.
+	var first Owner
+	for _, r := range items {
+		k := r.Key
+		if k.CallerHash != key.CallerHash {
+			continue
+		}
+		if k.Provider == key.Provider && (k.SessionHash == key.SessionHash || k.SessionHash == parentHash) {
+			if first != (Owner{}) && first != r.Owner {
+				h.Mixed = true
+			}
+			first = r.Owner
+		}
+		if marked && found && verifiedRecord(k, key) && r.Owner == item.Owner {
+			h.decode(k.Model)
+		}
+	}
+	return item.Owner, found, h, err
 }
 
 // LookupSessionOwner returns the unanimous owner across models for the primary
@@ -236,6 +304,11 @@ func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
 // PutContinuation atomically marks mixed-origin history with its new owner.
 // An ordinary subsequent completion cannot remove the restriction.
 func (s *Store) PutContinuation(key Key, owner Owner, expected *Owner, visible bool) error {
+	return s.PutHistory(key, owner, expected, History{Mixed: visible})
+}
+
+func (s *Store) PutHistory(key Key, owner Owner, expected *Owner, history History) error {
+	visible := history.Mixed
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() || !owner.valid() {
@@ -280,6 +353,31 @@ func (s *Store) PutContinuation(key Key, owner Owner, expected *Owner, visible b
 	if visible || found && previous.Owner != owner {
 		marker := visibleKey(key)
 		items[marker.id()] = record{Key: marker, Owner: owner, CompletedAt: items[id].CompletedAt}
+		// Merge racing completions from the same owner under the ownership
+		// lock. Eviction loses permission to replay, never protection.
+		var merged History
+		for k, r := range items {
+			if !verifiedRecord(r.Key, key) {
+				continue
+			}
+			delete(items, k)
+			if r.Owner == owner {
+				merged.decode(r.Key.Model)
+			}
+		}
+		for _, fp := range history.Verified {
+			merged.Add(fp)
+		}
+		if len(merged.Verified) > 0 && len(items) < maxRecords {
+			var data []byte
+			for _, fp := range merged.Verified {
+				data = append(data, fp[:]...)
+			}
+			verified := key
+			verified.Provider += "-verified-items"
+			verified.Model = base64.RawURLEncoding.EncodeToString(data)
+			items[verified.id()] = record{Key: verified, Owner: owner, CompletedAt: items[id].CompletedAt}
+		}
 		if len(items) > maxRecords {
 			return ErrUnavailable
 		}

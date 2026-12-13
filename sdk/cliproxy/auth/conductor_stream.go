@@ -204,14 +204,31 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if len(chunk.Payload) == 0 {
 				return true
 			}
+			a := acquisitionOf(opts)
+			if a != nil && (a.moving || a.visible) && !failed && !sawIncomplete {
+				a.opaque.observe(opts, chunk.Payload)
+			}
 			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
 			if completedChunk {
 				// A duplex stream outlives the turn and normally ends with
 				// cancellation. Publish the first validated completion while
 				// the socket is still open, without releasing its request lease.
-				if a := acquisitionOf(opts); a != nil && a.moving && !failed && !sawCompleted && !sawIncomplete && !incompleteChunk &&
+				if a != nil && (a.moving || a.visible) && !failed && !sawIncomplete && !incompleteChunk &&
 					cliproxyexecutor.WebsocketInputFromContext(ctx) != nil && m.Selector() == a.selector {
-					a.selector.commitVisible(Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}, a)
+					result := Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}
+					if a.moving && !sawCompleted {
+						a.selector.commitVisible(result, a)
+					} else if !a.moving || a.published {
+						// Additional completed turns can contribute verified reasoning but
+						// must never move a newer binding back to this socket.
+						selection, ok := opts.Metadata[durableBindingSelectionKey].(durableSelection)
+						if ok {
+							result.Options.Metadata = cloneRequestMetadata(opts.Metadata)
+							selection.expected = &selection.owner
+							result.Options.Metadata[durableBindingSelectionKey] = selection
+							a.selector.persistDurableBinding(result)
+						}
+					}
 				}
 				sawCompleted = true
 				if acquisitionOf(opts) != nil && !cliproxyexecutor.DownstreamWebsocket(ctx) {

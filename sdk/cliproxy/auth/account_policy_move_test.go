@@ -251,3 +251,71 @@ func TestCodexPolicyMoveFencesLateCompletion(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexPolicyClaudeProjectionKeepsToolPair(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, e := admissionFixture(t)
+		opts := admissionOptions(`{"messages":[{"role":"assistant","content":[{"type":"thinking","signature":"old","thinking":"private"},{"type":"tool_use","id":"tool-1","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"answer"}]}]}`)
+		opts.SourceFormat = "claude"
+		e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+			if bytes.Contains(r.Payload, []byte("old")) || bytes.Count(r.Payload, []byte("tool-1")) != 2 {
+				t.Fatalf("invalid pair %s", r.Payload)
+			}
+			// Simulate an encrypted item regenerated during translation or replay.
+			body, err := ProjectCodexInput(o, []byte(`{"input":[{"type":"reasoning","encrypted_content":"old"},{"type":"function_call","call_id":"c"},{"type":"function_call_output","call_id":"c","output":"answer"}]}`))
+			if err != nil || bytes.Contains(body, []byte("old")) || gjson.GetBytes(body, "input.#").Int() != 2 {
+				t.Fatalf("translated history %s %v", body, err)
+			}
+		}
+		if err := admissionRequest(context.Background(), m, false, opts); err != nil || len(e.calls) != 1 {
+			t.Fatalf("dispatch %v %v", e.calls, err)
+		}
+	})
+}
+
+func TestCodexPolicyHintAndOwnerOutputSurviveRestart(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m, p, e := admissionFixture(t)
+			ctx := context.Background()
+			initial := admissionOptions(`{"input":"first","client_metadata":{"x-codex-routing-hint":"model=test;tier=priority"}}`)
+			initial.Headers.Set("X-Codex-Routing-Hint", "model=test;tier=priority")
+			e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+				if a := acquisitionOf(o); a.moving || a.visible || o.Headers.Get("X-Codex-Routing-Hint") == "" {
+					t.Fatal("ordinary routing hint triggered projection")
+				}
+			}
+			if err := admissionRequest(ctx, m, false, initial); err != nil {
+				t.Fatal(err)
+			}
+			const newer = `{"type":"reasoning","encrypted_content":"new-owner-reasoning"},{"type":"compaction","encrypted_content":"new-owner-summary"}`
+			if move {
+				exhaustAdmissionAccount(p, "a", 7500, time.Hour)
+				e.output = `{"id":"second","status":"completed","output":[` + newer + `]}`
+				e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) { checkVisible(t, r, o) }
+				if err := admissionRequest(ctx, m, true, admissionOptions(moveInput)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restarted := NewEarliestDeadlineSelector(p, &FillFirstSelector{})
+			restarted.SetBindingAuthResolver(m.GetByID)
+			t.Cleanup(restarted.Stop)
+			m.SetSelector(restarted)
+			history := newer
+			if move {
+				history += `,{"type":"reasoning","encrypted_content":"opaque-old"},{"type":"compaction","encrypted_content":"previously-unseen-old"}`
+			}
+			opts := admissionOptions(`{"input":[` + history + `,{"role":"user","content":"next"}]}`)
+			e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+				for _, raw := range [][]byte{r.Payload, o.OriginalRequest} {
+					if !bytes.Contains(raw, []byte("new-owner-summary")) || !bytes.Contains(raw, []byte("new-owner-reasoning")) || bytes.Contains(raw, []byte("old")) || acquisitionOf(o).visible != move {
+						t.Fatalf("move=%v input=%s", move, raw)
+					}
+				}
+			}
+			if err := admissionRequest(ctx, m, false, opts); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

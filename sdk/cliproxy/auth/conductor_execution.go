@@ -733,6 +733,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
+			if a := acquisitionOf(execOpts); result.CompletedResponse && a != nil && (a.moving || a.visible) {
+				a.opaque.observe(execOpts, resp.Payload)
+			}
 			m.MarkResult(execCtx, result)
 			if result.CompletedResponse {
 				acquisitionOf(execOpts).rememberHTTP(execOpts, resp.Payload)

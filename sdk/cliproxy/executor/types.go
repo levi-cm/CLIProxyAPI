@@ -197,6 +197,8 @@ type WebSocketResponseObserver func(context.Context, WebSocketResponseEvent)
 
 // Options controls execution behavior for both streaming and non-streaming calls.
 type Options struct {
+	// PolicyAcquisition is private in-process routing state, never interceptor metadata.
+	PolicyAcquisition any `json:"-"`
 	// Stream toggles streaming mode.
 	Stream bool
 	// Alt carries optional alternate format hint (e.g. SSE JSON key).
