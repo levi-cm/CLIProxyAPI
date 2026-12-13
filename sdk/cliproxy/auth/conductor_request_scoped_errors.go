@@ -187,7 +187,7 @@ func extractErrorBody(err error) string {
 func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Config) (string, bool) {
 	// These local failures describe an accepted generation, not a received
 	// upstream refusal. A configured 502 rule must not cool or replay it.
-	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) || isStreamTruncatedError(err) {
+	if err == nil || isRequestStopError(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) || isStreamTruncatedError(err) {
 		return "", false
 	}
 	rules := extractRequestScopedErrorRules(auth, cfg)

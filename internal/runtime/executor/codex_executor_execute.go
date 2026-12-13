@@ -153,6 +153,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
 	var capacityGuard helps.CodexCapacityReplayGuard
+	defer func() { err = protectCodexAttempt(err, capacityGuard.Safe()) }()
 	for events.Scan() {
 		line := events.Bytes()
 		if !bytes.HasPrefix(line, dataTag) {

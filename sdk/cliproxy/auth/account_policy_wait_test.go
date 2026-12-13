@@ -361,3 +361,23 @@ func TestCodexPolicyWaitScopesRefillDemand(t *testing.T) {
 		})
 	}
 }
+
+type committedToolFailure struct{ error }
+
+func (committedToolFailure) IsRequestStop() bool   { return true }
+func (committedToolFailure) IsRequestScoped() bool { return true }
+func (committedToolFailure) StatusCode() int       { return http.StatusBadGateway }
+
+func TestCodexPolicyWaitNeverReplaysToolFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m, _, e := admissionFixture(t)
+			e.fail = committedToolFailure{errors.New("response.failed after server tool")}
+			start := time.Now()
+			err := admissionRequest(context.Background(), m, stream, admissionOptions(`{"input":"call tool"}`))
+			if !IsReplayForbiddenError(err) || statusCodeFromError(err) != 502 || len(e.calls) != 1 || time.Since(start) != 0 {
+				t.Fatalf("replayed stream=%v: %v %v", stream, e.calls, err)
+			}
+		})
+	}
+}

@@ -184,7 +184,7 @@ func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Sett
 }
 
 func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.Request, options *cliproxyexecutor.Options, err error) (bool, error) {
-	if a == nil || errorCodeFromError(err) == "account_policy_binding_state_unavailable" || a.manager.Selector() != a.selector || isCapacityError(err) || isCapacityFinal(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+	if a == nil || isRequestStopError(err) || errorCodeFromError(err) == "account_policy_binding_state_unavailable" || a.manager.Selector() != a.selector || isCapacityError(err) || isCapacityFinal(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
 		return false, nil
 	}
 	if ctx.Err() != nil {

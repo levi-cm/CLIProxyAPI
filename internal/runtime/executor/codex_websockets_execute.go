@@ -303,6 +303,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	var outputItemsFallback [][]byte
 	sawOutputDelta := false
 	var capacityGuard helps.CodexCapacityReplayGuard
+	defer func() { err = protectCodexAttempt(err, capacityGuard.Safe()) }()
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return resp, ctx.Err()
