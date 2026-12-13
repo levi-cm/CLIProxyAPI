@@ -630,22 +630,45 @@ func (h *Handler) pluginReplacementAuth(path string, data []byte) *coreauth.Auth
 	if host == nil || cfg == nil {
 		return nil
 	}
-	auths, errSynthesize := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
-		Config:           cfg,
-		AuthDir:          cfg.AuthDir,
-		Now:              time.Now(),
-		IDGenerator:      synthesizer.NewStableIDGenerator(),
-		PluginAuthParser: host,
-	}, path, data)
-	if errSynthesize != nil || len(auths) != 1 || auths[0] == nil || coreauth.IsPluginVirtualAuth(auths[0]) {
+	// Uploads use absolute paths even when auth-dir is configured relatively.
+	// Keep both absolute, as the watcher does, so synthesis keeps file-relative IDs.
+	authDir, errResolve := util.ResolveAuthDir(cfg.AuthDir)
+	if errResolve != nil {
 		return nil
 	}
-	id := strings.TrimSpace(auths[0].ID)
-	if id == "" || id == h.authIDForPath(path) {
+	absoluteAuthDir, errAbsDir := filepath.Abs(authDir)
+	absolutePath, errAbsPath := filepath.Abs(path)
+	if errAbsDir != nil || errAbsPath != nil {
+		return nil
+	}
+	synthesize := func(parser synthesizer.PluginAuthParser) []*coreauth.Auth {
+		auths, errSynthesize := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
+			Config:           cfg,
+			AuthDir:          filepath.Clean(absoluteAuthDir),
+			Now:              time.Now(),
+			IDGenerator:      synthesizer.NewStableIDGenerator(),
+			PluginAuthParser: parser,
+		}, filepath.Clean(absolutePath), data)
+		if errSynthesize != nil {
+			return nil
+		}
+		return auths
+	}
+	auths := synthesize(host)
+	if len(auths) != 1 || auths[0] == nil || coreauth.IsPluginVirtualAuth(auths[0]) {
+		return nil
+	}
+	// Keep the ID exactly as the watcher registers it.
+	id := auths[0].ID
+	if strings.TrimSpace(id) == "" || id == h.authIDForPath(path) {
+		return nil
+	}
+	// Only a plugin that handled the file changes the ID: built-in parsing in the
+	// same context must yield a different one, or nothing at all.
+	if builtIn := synthesize(nil); len(builtIn) == 1 && builtIn[0] != nil && builtIn[0].ID == id {
 		return nil
 	}
 	auth := auths[0].Clone()
-	auth.ID = id
 	if strings.TrimSpace(auth.FileName) == "" {
 		auth.FileName = filepath.Base(path)
 	}

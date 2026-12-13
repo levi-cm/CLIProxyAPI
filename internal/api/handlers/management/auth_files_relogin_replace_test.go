@@ -306,3 +306,63 @@ func TestWriteAuthFile_IdenticalReuploadKeepsPluginCredentialID(t *testing.T) {
 		t.Fatalf("credentials registered for %s = %d, want exactly the plugin credential", fileName, atPath)
 	}
 }
+
+// With a relative auth-dir and a plugin host present, a byte-identical re-upload
+// of a built-in credential must keep its file-name ID: no plugin handles the
+// file, so nothing may treat a path-derived ID difference as plugin ownership.
+func TestWriteAuthFile_IdenticalReuploadKeepsBuiltInIDWithRelativeAuthDir(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	const authDir = "auths"
+	if errMkdir := os.Mkdir(authDir, 0o700); errMkdir != nil {
+		t.Fatalf("create auth dir: %v", errMkdir)
+	}
+	path := filepath.Join(root, authDir, reloginTestFileName)
+	data := []byte(`{"type":"claude","email":"user@example.com","access_token":"same-access","refresh_token":"same-refresh"}`)
+	if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+		t.Fatalf("write credential: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("custom-plugin", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{AuthProvider: reloginPluginAuthProvider{id: "custom-plugin-account-1"}},
+	})
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandler(&config.Config{AuthDir: authDir}, "", manager)
+	h.SetPluginHost(host)
+	ctx := context.Background()
+	if errRegister := h.registerAuthFromFile(ctx, path, nil); errRegister != nil {
+		t.Fatalf("register credential: %v", errRegister)
+	}
+	before, ok := manager.GetByID(reloginTestFileName)
+	if !ok {
+		t.Fatalf("credential not registered under %q", reloginTestFileName)
+	}
+
+	if errWrite := h.writeAuthFile(ctx, reloginTestFileName, data); errWrite != nil {
+		t.Fatalf("writeAuthFile: %v", errWrite)
+	}
+
+	after, ok := manager.GetByID(reloginTestFileName)
+	if !ok {
+		t.Fatalf("credential %q is gone after an identical re-upload", reloginTestFileName)
+	}
+	if after.RegistrationEpoch <= before.RegistrationEpoch {
+		t.Fatalf("registration epoch = %d, want a fresh registration after %d", after.RegistrationEpoch, before.RegistrationEpoch)
+	}
+	atPath := 0
+	for _, auth := range manager.List() {
+		if auth == nil {
+			continue
+		}
+		if auth.ID == path {
+			t.Fatalf("upload registered the absolute path %q as the credential ID", path)
+		}
+		if sameAuthFilePath(authAttribute(auth, "path"), path) {
+			atPath++
+		}
+	}
+	if atPath != 1 {
+		t.Fatalf("credentials registered for %s = %d, want exactly one", reloginTestFileName, atPath)
+	}
+}
