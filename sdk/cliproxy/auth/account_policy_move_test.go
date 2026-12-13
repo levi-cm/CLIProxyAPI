@@ -1,0 +1,149 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
+)
+
+const moveInput = `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"visible"}]},{"type":"reasoning","encrypted_content":"opaque-old"},{"type":"compaction","encrypted_content":"opaque-summary"},{"type":"function_call","id":"fc-old","name":"read","call_id":"call-one","arguments":"{}"},{"type":"function_call_output","call_id":"call-one","output":"tool output"}],"include":["reasoning.encrypted_content"],"prompt_cache_key":"stable","client_metadata":{"x-codex-turn-state":"opaque-state"},"reasoning":{"effort":"high","encrypted_content":"opaque-reasoning"}}`
+
+func checkVisible(t *testing.T, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) {
+	t.Helper()
+	for _, raw := range [][]byte{req.Payload, opts.OriginalRequest} {
+		if bytes.Contains(raw, []byte("opaque")) || bytes.Contains(raw, []byte("fc-old")) || gjson.GetBytes(raw, "input.#").Int() != 3 || gjson.GetBytes(raw, "input.0.content.0.text").String() != "visible" || gjson.GetBytes(raw, "input.1.call_id").String() != "call-one" || gjson.GetBytes(raw, "input.2.output").String() != "tool output" || gjson.GetBytes(raw, "include.0").String() != "reasoning.encrypted_content" || gjson.GetBytes(raw, "prompt_cache_key").String() != "stable" || gjson.GetBytes(raw, "reasoning.effort").String() != "high" {
+			t.Fatalf("unsafe or lost visible history: %s", raw)
+		}
+	}
+	if opts.Headers.Get("X-Codex-Turn-State") != "" || opts.Metadata["turn_state"] != nil {
+		t.Fatal("turn state crossed accounts")
+	}
+}
+
+func admissionOwner(t *testing.T, m *Manager, opts cliproxyexecutor.Options) string {
+	t.Helper()
+	primary, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	owner, _, err := m.Selector().(*EarliestDeadlineSelector).durableStore().Lookup(accountpolicybindings.NewKey(policyClientScope(opts), "codex", primary, admissionModel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return owner.CredentialID
+}
+
+func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
+	for _, mode := range []string{"http", "stream", "failure", "incomplete", "cancel", "deleted", "unknown", "floor", "held", "expired", "socket"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, p, e := admissionFixture(t)
+				enableCreditSpending(p.policyTestSource)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				opts := admissionOptions(moveInput)
+				opts.Headers.Set("X-Codex-Turn-State", "opaque-header")
+				opts.Metadata["turn_state"] = "opaque-meta"
+				before := "a"
+				if mode != "unknown" {
+					if err := admissionRequest(ctx, m, false, admissionOptions(`{"input":"first"}`)); err != nil {
+						t.Fatal(err)
+					}
+					if got := admissionOwner(t, m, opts); got != "a" {
+						t.Fatalf("fixture initial owner=%q", got)
+					}
+					e.calls = nil
+				} else {
+					before = ""
+				}
+				switch mode {
+				case "deleted":
+					m.Remove(ctx, "a")
+				case "floor":
+					exhaustAdmissionAccount(p, "a", 7500, time.Hour)
+				case "held":
+					p.settings.Accounts["a"] = accountpolicy.AccountControl{Hold: true}
+				case "expired":
+					m.mu.Lock()
+					m.auths["a"].Metadata["access_token"] = "fixture"
+					m.auths["a"].Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+					m.mu.Unlock()
+				default:
+					exhaustAdmissionAccount(p, "a", 20000, time.Hour)
+				}
+				if mode == "socket" {
+					ctx = WithCodexSocketOwner(cliproxyexecutor.WithDownstreamWebsocket(ctx), "a")
+					opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
+				}
+				if mode == "failure" {
+					e.fail = &Error{HTTPStatus: 400, Message: "invalid input"}
+				}
+				if mode == "incomplete" {
+					e.output = `{"id":"partial","status":"incomplete"}`
+				}
+				e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+					if got := admissionOwner(t, m, opts); got != before {
+						t.Fatalf("premature binding %q", got)
+					}
+					checkVisible(t, r, o)
+					if mode == "cancel" {
+						cancel()
+					}
+				}
+				err := admissionRequest(ctx, m, mode == "stream" || mode == "socket" || mode == "incomplete", opts)
+				want := "b"
+				switch mode {
+				case "failure", "incomplete", "cancel":
+					want = before
+				default:
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := admissionOwner(t, m, opts); got != want || strings.Join(e.calls, ",") != "b" {
+					t.Fatalf("binding=%q want %q calls=%v err=%v", got, want, e.calls, err)
+				}
+				if string(opts.OriginalRequest) != moveInput || opts.Headers.Get("X-Codex-Turn-State") == "" {
+					t.Fatal("mutated caller")
+				}
+				if want == "b" {
+					// Full input from the client can still carry the previous account's items.
+					restarted := NewEarliestDeadlineSelector(p, &FillFirstSelector{})
+					restarted.SetBindingAuthResolver(m.GetByID)
+					t.Cleanup(restarted.Stop)
+					m.SetSelector(restarted)
+					delete(opts.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
+					e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) { checkVisible(t, r, o) }
+					if err := admissionRequest(context.Background(), m, false, opts); err != nil || strings.Join(e.calls, ",") != "b,b" {
+						t.Fatalf("replay calls=%v err=%v", e.calls, err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestCodexPolicyMoveIncrementalRequiresHistory(t *testing.T) {
+	for _, ws := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			m, _, e := admissionFixture(t)
+			ctx := context.Background()
+			if ws {
+				ctx = cliproxyexecutor.WithDownstreamWebsocket(ctx)
+			}
+			opts := admissionOptions(`{"previous_response_id":"old","input":[{"role":"user","content":"delta"}]}`)
+			err := admissionRequest(ctx, m, ws, opts)
+			var replay *fullInputRequired
+			if !errors.As(err, &replay) || statusCodeFromError(err) != http.StatusBadRequest || !strings.Contains(err.Error(), "previous_response_not_found") || len(e.calls) != 0 {
+				t.Fatalf("incremental ws=%t calls=%v error=%v", ws, e.calls, err)
+			}
+		})
+	}
+}

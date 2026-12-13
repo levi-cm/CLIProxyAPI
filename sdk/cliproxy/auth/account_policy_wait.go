@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -21,11 +22,14 @@ const (
 // One budget spans all pre-output attempts. No deadline is installed on an
 // upstream request, and the stream handoff ends acquisition permanently.
 type policyAcquisition struct {
-	manager      *Manager
-	selector     *EarliestDeadlineSelector
-	model, owner string
-	deadline     time.Time
-	backoff      time.Duration
+	ctx             context.Context
+	moving, visible bool
+	expected        *accountpolicybindings.Owner
+	manager         *Manager
+	selector        *EarliestDeadlineSelector
+	model, owner    string
+	deadline        time.Time
+	backoff         time.Duration
 }
 
 func (m *Manager) codexWaitLimit() time.Duration {
@@ -49,7 +53,7 @@ func (m *Manager) CodexPolicyAcquisition(providers []string) bool {
 	return ok && s.policy != nil && s.policy.Settings().Enabled
 }
 
-func (m *Manager) codexAcquisition(providers []string, model string, opts *cliproxyexecutor.Options) *policyAcquisition {
+func (m *Manager) codexAcquisition(ctx context.Context, providers []string, model string, opts *cliproxyexecutor.Options) *policyAcquisition {
 	if !m.CodexPolicyAcquisition(providers) {
 		return nil
 	}
@@ -57,7 +61,7 @@ func (m *Manager) codexAcquisition(providers []string, model string, opts *clipr
 	if !ok {
 		return nil
 	}
-	a := &policyAcquisition{manager: m, selector: s, model: model, owner: pinnedAuthIDFromMetadata(opts.Metadata), deadline: time.Now().Add(m.codexWaitLimit()), backoff: time.Second}
+	a := &policyAcquisition{ctx: ctx, manager: m, selector: s, model: model, owner: pinnedAuthIDFromMetadata(opts.Metadata), deadline: time.Now().Add(m.codexWaitLimit()), backoff: time.Second}
 	opts.EnsureMetadata()
 	opts.Metadata[policyAcquisitionKey] = a
 	return a
@@ -171,18 +175,31 @@ func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Sett
 	return b
 }
 
-func (a *policyAcquisition) recover(ctx context.Context, opts cliproxyexecutor.Options, err error) (bool, error) {
+func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.Request, options *cliproxyexecutor.Options, err error) (bool, error) {
 	if a == nil || errorCodeFromError(err) == "account_policy_binding_state_unavailable" || a.manager.Selector() != a.selector || isCapacityError(err) || isCapacityFinal(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
 		return false, nil
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	opts := *options
 	code := errorCodeFromError(err)
 	status := statusCodeFromError(err)
 	temporary := status >= 500 && status < 600 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isTransientTransportResultError(resultErrorFromError(err))
 	selection := code == "account_policy_unavailable" || code == "auth_not_found" || code == "auth_unavailable"
-	ownerBlocked := code == "unsafe_affinity_unavailable" || code == ownerCreditFloorCode
+	ownerBlocked := ownershipRefusal(code)
+	socketOwner, _ := ctx.Value(socketOwnerKey{}).(string)
+	socketBlocked := socketOwner != "" && socketOwner == pinnedAuthIDFromMetadata(opts.Metadata) && selection
+	if a.canMove(ctx, opts) && (socketBlocked || ownerBlocked && code != "unsafe_affinity_unavailable") {
+		if socketBlocked {
+			if current, ok := a.manager.GetByID(socketOwner); ok && a.selector.ownerTransportCooldown(current, a.model) != nil {
+				socketBlocked = false
+			}
+		}
+		if !selection || socketBlocked {
+			return a.move(ctx, req, options)
+		}
+	}
 	if pinnedAuthIDFromMetadata(opts.Metadata) != "" && (code == ownerCreditFloorCode || hasUpstreamExecutionAttempt(err) && a.selector.ownerCreditState(a.owner, nil, a.model) == accountpolicy.CreditStateFloorReached) {
 		// Respect explicit credential pins and existing credit error precedence.
 		return false, nil
@@ -221,7 +238,7 @@ func (a *policyAcquisition) recover(ctx context.Context, opts cliproxyexecutor.O
 	}
 	if ready {
 		if ownerBlocked {
-			return false, nil
+			return a.move(ctx, req, options)
 		}
 		if selection && !hasUpstreamExecutionAttempt(err) {
 			// A refill may have been published just before subscription.

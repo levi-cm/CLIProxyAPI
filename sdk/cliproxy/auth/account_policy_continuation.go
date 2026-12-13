@@ -19,7 +19,7 @@ import (
 // Session identifiers alone do not imply stateful input. Inspect protocol fields,
 // never arbitrary tool schemas, tool outputs, metadata, or JSON inside text.
 func policyRequestHasLocalState(opts cliproxyexecutor.Options) bool {
-	return policyContinuationCategory(opts) != ""
+	return policyContinuationCategory(opts) != "" || acquisitionOf(opts) != nil && codexOpaqueInput(opts)
 }
 
 func policyContinuationCategory(opts cliproxyexecutor.Options) string {
@@ -213,7 +213,7 @@ func (s *EarliestDeadlineSelector) ownerCreditTarget(ctx context.Context, provid
 	s.mu.Lock()
 	idle := s.idle
 	s.mu.Unlock()
-	if pinned == "" && parent == "" && s.policy.Settings().Affinity == "deadline_at_boundary" && policyCreditRequestReplayable(ctx, opts) && idle != nil && idle(owner.ID) {
+	if acquisitionOf(opts) == nil && pinned == "" && parent == "" && s.policy.Settings().Affinity == "deadline_at_boundary" && policyCreditRequestReplayable(ctx, opts) && idle != nil && idle(owner.ID) {
 		return target, nil
 	}
 	s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)

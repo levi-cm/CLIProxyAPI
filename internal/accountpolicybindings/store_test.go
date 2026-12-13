@@ -112,3 +112,35 @@ func TestStoreRejectsCorruptUnsafeAndOversizedState(t *testing.T) {
 		})
 	}
 }
+
+func TestVisibleHistorySurvivesFreshLookupAndCAS(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	key := NewKey("caller", "codex", "primary", "model")
+	a := Owner{CredentialID: "a", AccountID: "a", WorkspaceID: "a"}
+	b := Owner{CredentialID: "b", AccountID: "b", WorkspaceID: "b"}
+	if err := s.Put(key, a, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutContinuation(key, b, &a, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(key, a, &a); err != ErrConflict {
+		t.Fatalf("late completion %v", err)
+	}
+	s = New(dir)
+	if got, err := s.LookupSessionOwner("caller", "codex", "primary", ""); err != nil || got != b {
+		t.Fatal("marker changed owner lookup")
+	}
+	for _, tc := range []struct {
+		caller, id, parent string
+		want               bool
+	}{
+		{"caller", "primary", "", true}, {"caller", "child", "primary", true}, {"other", "primary", "", false}, {"caller", "other", "", false},
+	} {
+		_, _, visible, err := s.LookupContinuation(NewKey(tc.caller, "codex", tc.id, "other-model"), tc.parent)
+		if err != nil || visible != tc.want {
+			t.Fatalf("lookup %+v got %t %v", tc, visible, err)
+		}
+	}
+}

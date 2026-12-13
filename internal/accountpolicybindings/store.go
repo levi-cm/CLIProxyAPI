@@ -151,21 +151,42 @@ func load(root *os.Root) (map[string]record, error) {
 }
 
 func (s *Store) Lookup(key Key) (Owner, bool, error) {
+	owner, found, _, err := s.LookupContinuation(key, "")
+	return owner, found, err
+}
+
+// Keep the v1 disk format readable by rollback builds. A separate provider
+// namespace records that full history can contain multiple accounts' opaque
+// items. It does not participate in exact or cross-model ownership lookups.
+func visibleKey(key Key) Key {
+	key.Provider += "-visible-history"
+	key.Model = "*"
+	return key
+}
+
+// LookupContinuation reads ownership and the session-wide replay restriction
+// in the same snapshot, including inherited history from a fork parent.
+func (s *Store) LookupContinuation(key Key, parent string) (Owner, bool, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() {
-		return Owner{}, false, ErrUnavailable
+		return Owner{}, false, false, ErrUnavailable
 	}
 	root, err := s.open(false)
 	if err != nil {
-		return Owner{}, false, err
+		return Owner{}, false, false, err
 	}
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
 	items, err := load(root)
 	item, found := items[key.id()]
-	return item.Owner, found, err
+	_, visible := items[visibleKey(key).id()]
+	if parent != "" && !visible {
+		key.SessionHash = hash(parent)
+		_, visible = items[visibleKey(key).id()]
+	}
+	return item.Owner, found, visible, err
 }
 
 // LookupSessionOwner returns the unanimous owner across models for the primary
@@ -209,6 +230,12 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
 // newer owner. Never evict established ownership just to admit a new session.
 func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
+	return s.PutContinuation(key, owner, expected, false)
+}
+
+// PutContinuation atomically marks mixed-origin history with its new owner.
+// An ordinary subsequent completion cannot remove the restriction.
+func (s *Store) PutContinuation(key Key, owner Owner, expected *Owner, visible bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() || !owner.valid() {
@@ -240,6 +267,13 @@ func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
 		return ErrUnavailable
 	}
 	items[id] = record{Key: key, Owner: owner, CompletedAt: time.Now().UTC()}
+	if visible || found && previous.Owner != owner {
+		marker := visibleKey(key)
+		items[marker.id()] = record{Key: marker, Owner: owner, CompletedAt: items[id].CompletedAt}
+		if len(items) > maxRecords {
+			return ErrUnavailable
+		}
+	}
 	keys := make([]string, 0, len(items))
 	for id := range items {
 		keys = append(keys, id)

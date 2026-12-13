@@ -32,6 +32,7 @@ type policyBinding struct {
 // EarliestDeadlineSelector composes deadline ranking with the existing session
 // resolver/cache. The optional clock should be shared with the observation service.
 type EarliestDeadlineSelector struct {
+	moveMu           sync.Mutex
 	automatic        automaticSpreadingState
 	policy           AccountPolicySource
 	fallback         Selector
@@ -113,6 +114,12 @@ func (s *EarliestDeadlineSelector) Stop() {
 	}
 }
 func (s *EarliestDeadlineSelector) OnResult(result Result) {
+	if a := acquisitionOf(result.Options); a != nil && a.moving {
+		if a.selector == s {
+			s.commitVisible(result, a)
+		}
+		return
+	}
 	if s.policy == nil || !s.policy.Settings().Enabled {
 		s.mu.Lock()
 		fallback := s.disabledFallback
@@ -219,6 +226,9 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
 	}
 	opts.EnsureMetadata()
+	if a := acquisitionOf(opts); a != nil && a.moving {
+		return s.pickVisible(ctx, provider, model, opts, eligible, a)
+	}
 	// Missing client identity cannot safely share persistent conversation state.
 	if policyClientScope(opts) == "" {
 		if policyRequestHasLocalState(opts) && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
@@ -516,7 +526,7 @@ func (r *deadlineRankingSelector) PickUnavailable(ctx context.Context, provider,
 	s.mu.Lock()
 	idle := s.idle
 	s.mu.Unlock()
-	if !policyRequestReplayable(ctx, opts) || idle == nil || !idle(id) {
+	if acquisitionOf(opts) != nil || !policyRequestReplayable(ctx, opts) || idle == nil || !idle(id) {
 		s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: provider, Model: model, Reason: "unsafe_affinity_unavailable", At: s.now()})
 		return &Error{Code: "unsafe_affinity_unavailable", Message: "account-specific continuation cannot move to another account", HTTPStatus: 409}
 	}

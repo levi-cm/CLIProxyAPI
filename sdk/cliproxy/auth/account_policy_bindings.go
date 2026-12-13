@@ -74,7 +74,10 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 		// The manager's multi-provider route namespace is "mixed". Ownership
 		// records describe the actual selected provider, never that route label.
 		key := accountpolicybindings.NewKey(policyClientScope(opts), "codex", id, modelKey)
-		owner, found, err := store.Lookup(key)
+		owner, found, visible, err := store.LookupContinuation(key, session.BoundSessionIdentity(parent))
+		if a := acquisitionOf(opts); a != nil && visible {
+			a.visible = true
+		}
 		opts.Metadata["account_policy_binding_lookup"] = "miss"
 		if found {
 			opts.Metadata["account_policy_binding_lookup"] = "hit"
@@ -92,6 +95,9 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 				expected = &copy
 			}
 			opts.Metadata[durableBindingExpectedKey] = expected
+			if a := acquisitionOf(opts); a != nil {
+				a.expected = expected
+			}
 		}
 		if !found {
 			continue
@@ -129,6 +135,9 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 			s.mu.Lock()
 			idle := s.idle
 			s.mu.Unlock()
+			if a := acquisitionOf(opts); a != nil && a.canMove(ctx, opts) {
+				return &Error{Code: "unsafe_affinity_unavailable", Message: "conversation owner unavailable", HTTPStatus: http.StatusConflict}
+			}
 			if id == primary && parent == "" && policyRequestReplayable(ctx, opts) && idle != nil && idle(owner.CredentialID) {
 				s.affinity.cache.CompareAndDelete(cacheKey, owner.CredentialID)
 				return nil // Preserve existing migration of self-contained work only.
@@ -189,30 +198,34 @@ func (s *EarliestDeadlineSelector) captureDurableBinding(provider, model string,
 	opts.Metadata[durableBindingSelectionKey] = durableSelection{key: accountpolicybindings.NewKey(policyClientScope(opts), a.Provider, session.BoundSessionIdentity(primary), canonicalModelKey(model)), owner: owner, expected: expected, epoch: a.RegistrationEpoch}
 }
 
-func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) {
+func (s *EarliestDeadlineSelector) persistDurableBinding(result Result) bool {
 	if !result.Success || result.SkipQuotaObservation || result.Provider != "codex" {
-		return
+		return false
 	}
 	selection, found := result.Options.Metadata[durableBindingSelectionKey].(durableSelection)
 	if !found || selection.owner.CredentialID != result.AuthID {
-		return
+		return false
 	}
 	s.mu.Lock()
 	resolve := s.bindingAuth
 	s.mu.Unlock()
 	if resolve == nil {
-		return
+		return false
 	}
 	a, exists := resolve(result.AuthID)
 	owner, valid := durableOwner(a)
 	if !exists || !valid || owner != selection.owner || a.RegistrationEpoch != selection.epoch {
-		return
+		return false
 	}
 	store := s.durableStore()
 	if store == nil {
-		return
+		return false
 	}
-	if err := store.Put(selection.key, selection.owner, selection.expected); err != nil {
+	acquire := acquisitionOf(result.Options)
+	visible := acquire != nil && (acquire.moving || acquire.visible)
+	if err := store.PutContinuation(selection.key, selection.owner, selection.expected, visible); err != nil {
 		log.WithField("component", "account-policy-bindings").Error("conversation owner was not persisted; resume after restart may require recovery")
+		return false
 	}
+	return true
 }

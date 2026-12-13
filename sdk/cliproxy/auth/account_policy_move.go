@@ -1,0 +1,269 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
+)
+
+type socketOwnerKey struct{}
+
+// WithCodexSocketOwner distinguishes the handler's remembered transport from
+// an explicit caller pin. Only a fresh full create may leave this socket.
+func WithCodexSocketOwner(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, socketOwnerKey{}, id)
+}
+
+type fullInputRequired struct{}
+
+func (*fullInputRequired) Error() string {
+	return `{"error":{"code":"previous_response_not_found","param":"previous_response_id","type":"invalid_request_error","message":"Resend the full conversation input without previous_response_id or server-only references."}}`
+}
+func (*fullInputRequired) StatusCode() int       { return http.StatusBadRequest }
+func (*fullInputRequired) IsRequestScoped() bool { return true }
+
+func ownershipRefusal(code string) bool {
+	switch code {
+	case ownerOnCreditsCode, ownerCreditFloorCode, "unsafe_affinity_unavailable", "account_policy_owner_unknown", "account_policy_owner_mismatch", "account_policy_owner_conflict", "account_policy_client_unknown":
+		return true
+	}
+	return false
+}
+
+func (a *policyAcquisition) canMove(ctx context.Context, opts cliproxyexecutor.Options) bool {
+	if a.moving {
+		return false
+	}
+	pin := pinnedAuthIDFromMetadata(opts.Metadata)
+	if pin == "" {
+		return true
+	}
+	socketID, _ := ctx.Value(socketOwnerKey{}).(string)
+	return cliproxyexecutor.DownstreamWebsocket(ctx) && pin == socketID
+}
+
+// Only the failed acquisition is restarted. Selection still goes through the
+// manager's model, route, transport, hold and forced-account filters.
+func (a *policyAcquisition) move(ctx context.Context, req *cliproxyexecutor.Request, opts *cliproxyexecutor.Options) (bool, error) {
+	if !a.canMove(ctx, *opts) {
+		return false, nil
+	}
+	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
+		return false, &fullInputRequired{}
+	}
+	clean, options, err := visibleCodexRequest(*req, *opts, false)
+	if err != nil {
+		return false, err
+	}
+	delete(options.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
+	*req, *opts = clean, options
+	a.owner = ""
+	a.moving = true
+	return true, nil
+}
+
+func acquisitionOf(opts cliproxyexecutor.Options) *policyAcquisition {
+	a, _ := opts.Metadata[policyAcquisitionKey].(*policyAcquisition)
+	return a
+}
+
+// A moved request ranks without consulting or speculatively changing affinity.
+// Remember only the original CAS expectation and the selected credential.
+func (s *EarliestDeadlineSelector) pickVisible(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, a *policyAcquisition) (*Auth, error) {
+	selected, err := (&deadlineRankingSelector{owner: s}).Pick(ctx, provider, model, opts, auths)
+	if err != nil || selected == nil {
+		return nil, err
+	}
+	if selected.Provider != "codex" {
+		return nil, &fullInputRequired{}
+	}
+	opts.Metadata[durableBindingExpectedKey] = a.expected
+	s.captureDurableBinding(provider, model, opts, selected)
+	return selected, nil
+}
+
+func cleanCodexFields(obj map[string]any) {
+	for key := range obj {
+		switch strings.ToLower(key) {
+		case "encrypted_content", "encrypted_reasoning", "previous_response_id", "turn_state", "x-codex-turn-state", "x-codex-routing-hint", "conversation_id", "conversation", "parent_response_id":
+			delete(obj, key)
+		}
+	}
+}
+
+// Inspect protocol envelopes and items, never JSON strings, tool arguments,
+// tool schemas or application data inside a function output.
+func visibleItems(items []any) ([]any, error) {
+	kept := items[:0]
+	for _, value := range items {
+		item, ok := value.(map[string]any)
+		if !ok {
+			kept = append(kept, value)
+			continue
+		}
+		kind, _ := item["type"].(string)
+		switch kind {
+		case "item_reference":
+			return nil, &fullInputRequired{}
+		case "compaction", "compaction_summary", "encrypted_reasoning":
+			continue
+		case "reasoning":
+			if item["encrypted_content"] != nil || item["encrypted_reasoning"] != nil {
+				continue
+			}
+		}
+		if item["file_id"] != nil || item["container_id"] != nil {
+			return nil, &fullInputRequired{}
+		}
+		cleanCodexFields(item)
+		// Provider item identifiers and tool call identifiers have different scope.
+		delete(item, "id")
+		if parts, ok := item["content"].([]any); ok {
+			clean, err := visibleItems(parts)
+			if err != nil {
+				return nil, err
+			}
+			item["content"] = clean
+		}
+		kept = append(kept, item)
+	}
+	return kept, nil
+}
+
+func visibleCodexPayload(raw []byte, allowDelta bool) ([]byte, error) {
+	var root map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(&root) != nil || root == nil {
+		return nil, &fullInputRequired{}
+	}
+	body := root
+	if wrapped, ok := root["response"].(map[string]any); ok {
+		body = wrapped
+	}
+	hasInput := false
+	for _, obj := range []map[string]any{root, body} {
+		previous := obj["previous_response_id"]
+		if !allowDelta && (stateValuePresent(previous) || obj["type"] == "response.append" || obj["type"] == "response.steer") {
+			return nil, &fullInputRequired{}
+		}
+		cleanCodexFields(obj)
+		if allowDelta && stateValuePresent(previous) {
+			obj["previous_response_id"] = previous
+			hasInput = true
+		}
+		for _, field := range []string{"reasoning", "client_metadata", "metadata"} {
+			if fields, ok := obj[field].(map[string]any); ok {
+				cleanCodexFields(fields)
+			}
+		}
+		for _, key := range []string{"input", "messages"} {
+			switch input := obj[key].(type) {
+			case []any:
+				items, err := visibleItems(input)
+				if err != nil {
+					return nil, err
+				}
+				obj[key] = items
+				hasInput = hasInput || len(items) > 0
+			case string:
+				hasInput = hasInput || strings.TrimSpace(input) != ""
+			}
+		}
+		if _, ok := root["response"].(map[string]any); !ok {
+			break
+		}
+	}
+	if !hasInput {
+		return nil, &fullInputRequired{}
+	}
+	return json.Marshal(root)
+}
+
+func visibleCodexRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, allowDelta bool) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	if !allowDelta && stateValuePresent(opts.Metadata["previous_response_id"]) {
+		return req, opts, &fullInputRequired{}
+	}
+	raw := req.Payload
+	if len(raw) == 0 {
+		raw = opts.OriginalRequest
+	}
+	clean, err := visibleCodexPayload(raw, allowDelta)
+	if err != nil {
+		return req, opts, err
+	}
+	original := clean
+	if len(opts.OriginalRequest) != 0 && !bytes.Equal(raw, opts.OriginalRequest) {
+		original, err = visibleCodexPayload(opts.OriginalRequest, allowDelta)
+		if err != nil {
+			return req, opts, err
+		}
+	}
+	req.Payload, opts.OriginalRequest = clean, original
+	opts.Headers = opts.Headers.Clone()
+	if opts.Headers == nil {
+		opts.Headers = make(http.Header)
+	}
+	for name := range opts.Headers {
+		switch strings.ToLower(name) {
+		case "x-codex-turn-state", "x-codex-routing-hint", "conversation_id", "conversation-id", "previous-response-id":
+			delete(opts.Headers, name)
+		}
+	}
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	cleanCodexFields(opts.Metadata)
+	if req.Metadata != nil {
+		req.Metadata = cloneRequestMetadata(req.Metadata)
+		cleanCodexFields(req.Metadata)
+	}
+	return req, opts, nil
+}
+
+func codexOpaqueInput(opts cliproxyexecutor.Options) bool {
+	for name, values := range opts.Headers {
+		if (strings.EqualFold(name, "x-codex-turn-state") || strings.EqualFold(name, "x-codex-routing-hint")) && len(values) > 0 && values[0] != "" {
+			return true
+		}
+	}
+	return gjson.GetBytes(opts.OriginalRequest, "client_metadata.x-codex-turn-state").Exists()
+}
+
+// A request is never an ownership write until its upstream completion has
+// been validated. Avoid caching fork aliases or updating a parent on a move.
+func (s *EarliestDeadlineSelector) commitVisible(result Result, a *policyAcquisition) {
+	if !result.Success || !result.CompletedResponse || result.SkipQuotaObservation || result.Provider != "codex" || a.ctx.Err() != nil {
+		return
+	}
+	selection, ok := result.Options.Metadata[durableBindingSelectionKey].(durableSelection)
+	if !ok || selection.owner.CredentialID != result.AuthID {
+		return
+	}
+	s.moveMu.Lock()
+	defer s.moveMu.Unlock()
+	if !s.persistDurableBinding(result) {
+		return
+	}
+	key := policyBindingKey("mixed", a.model, result.Options)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	s.bindings[key] = policyBinding{authID: result.AuthID, epoch: selection.epoch, account: selection.owner.AccountID, workspace: selection.owner.WorkspaceID, seen: s.now()}
+	s.mu.Unlock()
+	s.affinity.cache.Set(key, result.AuthID)
+}
+
+// Reapply the projection after request interceptors but before translation,
+// executor payload rules and framing. Both sources must agree about ownership.
+func protectVisibleRequest(provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	a := acquisitionOf(opts)
+	if provider != "codex" || a == nil || !a.moving && !a.visible {
+		return req, opts, nil
+	}
+	return visibleCodexRequest(req, opts, !a.moving && cliproxyexecutor.DownstreamWebsocket(a.ctx))
+}
