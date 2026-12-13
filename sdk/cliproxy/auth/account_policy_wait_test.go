@@ -242,3 +242,80 @@ func TestCodexPolicyWaitRefusalHints(t *testing.T) {
 		check("allowance_exhausted", "5")
 	})
 }
+
+func TestCodexPolicyWaitRefreshingSocket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, e := admissionFixture(t)
+		ctx := WithCodexSocketOwner(cliproxyexecutor.WithDownstreamWebsocket(context.Background()), "a")
+		opts := admissionOptions(`{"input":"first"}`)
+		if err := admissionRequest(ctx, m, true, opts); err != nil {
+			t.Fatal(err)
+		}
+		opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
+		opts.OriginalRequest = []byte(moveInput)
+		m.mu.Lock()
+		owner := m.auths["a"]
+		owner.Metadata["access_token"] = "fixture"
+		owner.Metadata["expired"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+		job := &authRefreshJob{id: "a", registrationEpoch: owner.RegistrationEpoch, running: true}
+		m.refreshJobs = map[string]*authRefreshJob{"a": job}
+		m.mu.Unlock()
+		start := time.Now()
+		go func() {
+			<-time.After(2 * time.Second)
+			m.mu.Lock()
+			delete(owner.Metadata, "expired")
+			m.mu.Unlock()
+			m.finishRefreshJob(job, time.Time{}, false)
+		}()
+		if err := admissionRequest(ctx, m, true, opts); err != nil || time.Since(start) != 2*time.Second || strings.Join(e.calls, ",") != "a,a" {
+			t.Fatalf("refresh elapsed=%s calls=%v err=%v", time.Since(start), e.calls, err)
+		}
+	})
+}
+
+func TestCodexPolicyWaitStaleCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		enableCreditSpending(p.policyTestSource)
+		for _, id := range []string{"a", "b"} {
+			exhaustAdmissionAccount(p, id, 10000, 24*time.Hour)
+			v := p.snapshots[id]
+			v.LastError = "provider discovery failed"
+			p.snapshots[id] = v
+		}
+		start := time.Now()
+		go func() {
+			<-time.After(7 * time.Second)
+			p.mu.Lock()
+			v := p.snapshots["b"]
+			v.LastError = ""
+			v.ObservedAt = time.Now()
+			p.snapshots["b"] = v
+			p.mu.Unlock()
+			close(p.changed)
+		}()
+		if err := admissionRequest(context.Background(), m, false, admissionOptions(`{"input":"hi"}`)); err != nil || time.Since(start) != 7*time.Second || strings.Join(e.calls, ",") != "b" {
+			t.Fatalf("unverified credit elapsed=%s calls=%v err=%v", time.Since(start), e.calls, err)
+		}
+	})
+}
+
+func TestCodexPolicyWaitBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		enableCreditSpending(p.policyTestSource)
+		m.SetConfig(&config.Config{CodexPolicyWaitSeconds: 9})
+		for _, id := range []string{"a", "b"} {
+			exhaustAdmissionAccount(p, id, 10000, 24*time.Hour)
+			v := p.snapshots[id]
+			v.CreditBalance = nil
+			p.snapshots[id] = v
+		}
+		start := time.Now()
+		err := admissionRequest(context.Background(), m, true, admissionOptions(`{"input":"hi"}`))
+		if time.Since(start) != 9*time.Second || statusCodeFromError(err) != 503 || !strings.Contains(err.Error(), "credit_balance_unverified") || m.policyWaiters.Load() != 0 || len(e.calls) != 0 {
+			t.Fatalf("wait exceeded bound: %s %v calls=%v", time.Since(start), err, e.calls)
+		}
+	})
+}

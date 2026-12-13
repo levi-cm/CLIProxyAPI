@@ -41,7 +41,7 @@ func admissionOwner(t *testing.T, m *Manager, opts cliproxyexecutor.Options) str
 }
 
 func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
-	for _, mode := range []string{"http", "stream", "failure", "incomplete", "cancel", "deleted", "unknown", "floor", "held", "expired", "socket"} {
+	for _, mode := range []string{"http", "stream", "failure", "incomplete", "cancel", "deleted", "unknown", "floor", "held", "expired", "socket", "socket_floor", "socket_removed"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, p, e := admissionFixture(t)
@@ -64,9 +64,9 @@ func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
 					before = ""
 				}
 				switch mode {
-				case "deleted":
+				case "deleted", "socket_removed":
 					m.Remove(ctx, "a")
-				case "floor":
+				case "floor", "socket_floor":
 					exhaustAdmissionAccount(p, "a", 7500, time.Hour)
 				case "held":
 					p.settings.Accounts["a"] = accountpolicy.AccountControl{Hold: true}
@@ -78,7 +78,7 @@ func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
 				default:
 					exhaustAdmissionAccount(p, "a", 20000, time.Hour)
 				}
-				if mode == "socket" {
+				if strings.HasPrefix(mode, "socket") {
 					ctx = WithCodexSocketOwner(cliproxyexecutor.WithDownstreamWebsocket(ctx), "a")
 					opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
 				}
@@ -97,7 +97,7 @@ func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
 						cancel()
 					}
 				}
-				err := admissionRequest(ctx, m, mode == "stream" || mode == "socket" || mode == "incomplete", opts)
+				err := admissionRequest(ctx, m, mode == "stream" || strings.HasPrefix(mode, "socket") || mode == "incomplete", opts)
 				want := "b"
 				switch mode {
 				case "failure", "incomplete", "cancel":

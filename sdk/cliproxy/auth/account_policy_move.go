@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
 type socketOwnerKey struct{}
@@ -58,6 +60,21 @@ func (a *policyAcquisition) move(ctx context.Context, req *cliproxyexecutor.Requ
 	clean, options, err := visibleCodexRequest(*req, *opts, false)
 	if err != nil {
 		return false, err
+	}
+	// A socket pin can fail before the selector reads its binding. Recover
+	// only the original socket's CAS expectation, never a competing writer.
+	if pin := pinnedAuthIDFromMetadata(opts.Metadata); pin != "" && a.expected == nil {
+		primary, _ := extractExplicitSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+		if store := a.selector.durableStore(); store != nil && primary != "" && policyClientScope(*opts) != "" {
+			key := accountpolicybindings.NewKey(policyClientScope(*opts), "codex", session.BoundSessionIdentity(primary), canonicalModelKey(a.model))
+			owner, found, errLookup := store.Lookup(key)
+			if errLookup != nil {
+				return false, policyBlock{reason: "binding_state_unavailable"}.failure(a.selector.now())
+			}
+			if found && owner.CredentialID == pin {
+				a.expected = &owner
+			}
+		}
 	}
 	delete(options.Metadata, cliproxyexecutor.PinnedAuthMetadataKey)
 	*req, *opts = clean, options

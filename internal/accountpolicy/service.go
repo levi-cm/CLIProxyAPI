@@ -708,7 +708,7 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	tracking.Requested = requested
 	s.discovery[id.CredentialID] = tracking
 	errSave := s.persistLocked(before)
-	if errSave == nil {
+	if errSave == nil && !hasRecovery {
 		s.signalRoutingLocked()
 	}
 	archivedOperations := clone(s.state.Operations)
@@ -717,6 +717,15 @@ func (s *Service) discoverLocked(ctx context.Context, id Identity) (Snapshot, er
 	_ = s.MaintainOverride()
 	if errSave != nil {
 		return next, errSave
+	}
+	if hasRecovery {
+		// Reconciliation publishes the manager's quota state after the
+		// observation. Wake waiters only once both snapshots are available.
+		defer func() {
+			s.mu.Lock()
+			s.signalRoutingLocked()
+			s.mu.Unlock()
+		}()
 	}
 	if settings.Enabled && s.opts.Recover != nil && hasRecovery && recovered(pendingRecovery.Before, next) {
 		if current, errCurrent := s.identity(id.CredentialID); errCurrent == nil && sameIdentity(id, current) {

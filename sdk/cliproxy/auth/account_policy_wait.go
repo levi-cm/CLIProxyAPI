@@ -172,6 +172,7 @@ func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Sett
 	b := policyBlock{reason: "credential_cooldown", next: next, operational: true}
 	if reason == blockReasonCooldown {
 		b.reason = "quota_cooldown"
+		b.observe = accountpolicy.ResetPendingOrAvailable(snapshot, settings, now)
 	} else if failure != nil && failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
 		b.reason = fmt.Sprintf("upstream_%d", failure.HTTPStatus)
 	} else if isOwnerTemporaryFailure(failure) {
@@ -195,19 +196,18 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 	ownerBlocked := ownershipRefusal(code)
 	socketOwner, _ := ctx.Value(socketOwnerKey{}).(string)
 	socketBlocked := socketOwner != "" && socketOwner == pinnedAuthIDFromMetadata(opts.Metadata) && selection
-	if a.canMove(ctx, opts) && (socketBlocked || ownerBlocked && code != "unsafe_affinity_unavailable") {
-		if socketBlocked {
-			if current, ok := a.manager.GetByID(socketOwner); ok && a.selector.ownerTransportCooldown(current, a.model) != nil {
-				socketBlocked = false
-			}
-		}
-		if !selection || socketBlocked {
-			return a.move(ctx, req, options)
-		}
+	if ownerBlocked && code != "unsafe_affinity_unavailable" && a.canMove(ctx, opts) {
+		return a.move(ctx, req, options)
 	}
-	if pinnedAuthIDFromMetadata(opts.Metadata) != "" && (code == ownerCreditFloorCode || hasUpstreamExecutionAttempt(err) && a.selector.ownerCreditState(a.owner, nil, a.model) == accountpolicy.CreditStateFloorReached) {
-		// Respect explicit credential pins and existing credit error precedence.
-		return false, nil
+	if pinnedAuthIDFromMetadata(opts.Metadata) != "" && !a.canMove(ctx, opts) {
+		if ownerBlocked {
+			// A hard pin never authorizes switching credentials.
+			return false, policyBlock{reason: "pinned_" + code}.failure(a.selector.now())
+		}
+		if hasUpstreamExecutionAttempt(err) && a.selector.ownerCreditState(a.owner, nil, a.model) == accountpolicy.CreditStateFloorReached {
+			// Let the existing retry round surface the newer credit decision.
+			return false, nil
+		}
 	}
 	if status == http.StatusTooManyRequests || !selection && !ownerBlocked && !temporary {
 		return false, nil
@@ -240,6 +240,11 @@ func (a *policyAcquisition) recover(ctx context.Context, req *cliproxyexecutor.R
 			best = b
 		}
 		best.observe = observe
+	}
+	if socketBlocked && !best.operational && a.canMove(ctx, opts) {
+		// Selection may have failed before consulting durable ownership
+		// (a removed, expired or exhausted socket credential).
+		return a.move(ctx, req, options)
 	}
 	if ready {
 		if ownerBlocked {
