@@ -17,7 +17,12 @@ func (e *Error) FailureCode() string         { return e.Code }
 func policyError(code, message string) error { return &Error{Code: code, Message: message} }
 
 func DefaultSettings() Settings {
-	return Settings{Mode: "earliest_deadline", Automation: "off", Fallback: "round-robin", Affinity: "deadline_at_boundary", TimeZone: "Europe/Berlin", ExpiryGuardSeconds: 600, FreshnessSeconds: 120, SavedCreditReserve: 1, CreditTypes: []string{"codex_rate_limits"}, Accounts: map[string]AccountControl{}}
+	return Settings{
+		Mode: "earliest_deadline", Automation: "off", Fallback: "round-robin", Affinity: "deadline_at_boundary",
+		TimeZone: "Europe/Berlin", ExpiryGuardSeconds: 600, FreshnessSeconds: 120, SavedCreditReserve: 1,
+		CreditTypes: []string{"codex_rate_limits"}, Accounts: map[string]AccountControl{},
+		EqualRenewal: EqualRenewalSettings{Enabled: true, WindowHours: 12, LeadHours: 24, SlackPoints: 2},
+	}
 }
 
 func ValidateSettings(s Settings) error {
@@ -35,6 +40,11 @@ func ValidateSettings(s Settings) error {
 		if kind != "codex_rate_limits" {
 			return bad()
 		}
+	}
+	renewal := s.EqualRenewal
+	if renewal.WindowHours < 1 || renewal.WindowHours > 24 || renewal.LeadHours < 0 || renewal.LeadHours > 168 ||
+		math.IsNaN(renewal.SlackPoints) || renewal.SlackPoints < 0 || renewal.SlackPoints > 100 {
+		return bad()
 	}
 	if !validCreditSpending(s.CreditSpending) {
 		return bad()

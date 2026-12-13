@@ -3,6 +3,8 @@ package accountpolicy
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +59,42 @@ func fixtureService(t *testing.T, p *fakeProvider, now *time.Time, settings Sett
 		t.Fatal(err)
 	}
 	return s, opts
+}
+
+func TestEqualRenewalSettingsAcrossRestarts(t *testing.T) {
+	settings := DefaultSettings()
+	settings.Enabled = true
+	settings.StateDir = t.TempDir()
+	opts := Options{Settings: settings, Provider: &fakeProvider{}, Accounts: func() []Identity { return nil }}
+	load := func() *Service {
+		t.Helper()
+		service, err := NewService(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	defaults := EqualRenewalSettings{Enabled: true, WindowHours: 12, LeadHours: 24, SlackPoints: 2}
+	if got := load().Settings().EqualRenewal; got != defaults {
+		t.Fatalf("new state: got %+v, want %+v", got, defaults)
+	}
+	// The v1 loader overlays saved fields on the startup settings.
+	legacy := []byte(`{"version":1,"settings":{"time_zone":"UTC","affinity":"strict"}}`)
+	if err := os.WriteFile(filepath.Join(settings.StateDir, "state.json"), legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	service := load()
+	next := service.Settings()
+	if next.EqualRenewal != defaults || next.Affinity != "strict" || next.TimeZone != "UTC" {
+		t.Fatalf("old state: %+v", next)
+	}
+	next.EqualRenewal = EqualRenewalSettings{Enabled: false, WindowHours: 1, LeadHours: 0, SlackPoints: 0}
+	if err := service.UpdateSettings(next); err != nil {
+		t.Fatal(err)
+	}
+	if got := load().Settings().EqualRenewal; got != next.EqualRenewal {
+		t.Fatalf("restart: got %+v, want %+v", got, next.EqualRenewal)
+	}
 }
 
 func TestRedemptionDurableLostResponseAndRestart(t *testing.T) {

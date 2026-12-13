@@ -333,10 +333,10 @@
             <p class="muted">
               Applies across all callers. Account-bound conversations retain
               their owner. Cancelling, expiry or verified exhaustion restores
-              earliest-deadline routing, in which accounts renewing within an hour
-              share new sessions (equal-renewal sharing). Forecast-based
-              automatic spreading requires distant,
-              close renewals, fresh allowance history, a conservative consumption
+              earliest-deadline routing. Codex accounts with close weekly renewals
+              can share new sessions as configured below. Forecast-based
+              automatic spreading requires distant, close renewals,
+              fresh allowance history, a conservative consumption
               forecast and concurrent pressure. The forecast is a heuristic.
               Manual spreading follows active attempts, preferring the earlier renewal
               on ties. Counts do not measure allowance consumption; spreading
@@ -430,6 +430,30 @@
                 ><span id="fallback-help" class="field-help"></span
               ></label>
             </div>
+            <section id="renewal-settings" class="advanced-settings" aria-labelledby="renewal-title">
+              <h3 id="renewal-title">Codex weekly renewals</h3>
+              <label class="setting-check">
+                <span class="check">
+                  <input id="renewal-enabled" type="checkbox" />
+                  Share new sessions across close renewals
+                </span>
+                <span class="field-help">Favor the account with the most weekly allowance left. Turn off to use the earliest renewal first.</span>
+              </label>
+              <div class="settings-grid">
+                <label>Renewal window (hours)
+                  <input id="renewal-window" type="number" min="1" max="24" step="1" required />
+                  <span class="field-help">Group accounts renewing within this many hours of the first renewal.</span>
+                </label>
+                <label>Earliest-first lead time (hours)
+                  <input id="renewal-lead" type="number" min="0" max="168" step="1" required />
+                  <span class="field-help">Resume earliest-first routing this many hours before the first renewal.</span>
+                </label>
+                <label>Even-split slack (percentage points)
+                  <input id="renewal-slack" type="number" min="0" max="100" step="any" required />
+                  <span class="field-help">Split by session ID among accounts this close to the highest remaining percentage.</span>
+                </label>
+              </div>
+            </section>
             <details class="advanced-settings">
               <summary>Advanced routing &amp; reset safety</summary>
               <div class="settings-grid">

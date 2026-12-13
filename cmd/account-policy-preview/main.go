@@ -50,7 +50,7 @@ func newFixture() *fixture {
 
 func newFixtureAt(now time.Time) *fixture {
 	allowed := true
-	f := &fixture{settings: accountpolicy.Settings{Mode: "earliest_deadline", Automation: "off", Fallback: "round-robin", Affinity: "deadline_at_boundary", TimeZone: "Europe/Berlin", ExpiryGuardSeconds: 600, FreshnessSeconds: 120, SavedCreditReserve: 1, CreditTypes: []string{"codex_rate_limits"}, Accounts: map[string]accountpolicy.AccountControl{}}, operations: []accountpolicy.Operation{}, schedules: []accountpolicy.Schedule{}, decisions: []accountpolicy.Decision{}}
+	f := &fixture{settings: accountpolicy.DefaultSettings(), operations: []accountpolicy.Operation{}, schedules: []accountpolicy.Schedule{}, decisions: []accountpolicy.Decision{}}
 	for _, id := range []string{"a", "b"} {
 		days := 4
 		if id == "b" {

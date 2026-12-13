@@ -54,18 +54,40 @@ unknown business event may retry. Streams already handed to the downstream
 consumer never replay. SSE/bootstrap and WebSocket paths preserve retry hints.
 The outer API stream bootstrap cannot add retries to a capacity rejection.
 
-`account-policy.automatic-spreading-enabled: false` disables forecast-based
-automatic spreading and retains earliest eligible renewal priority, including mandatory expiring
-credit safeguards. Omission preserves the existing conservative spreading gates.
-Equal-renewal sharing (owner decision, 2026-12-11; not affected by that flag):
-accounts whose plain weekly allowance renews within one hour count as one
-deadline: new sessions are spread across them by
-remaining allowance and session ID, except in the last two hours before the
-first renewal. Bound sessions keep their owner under the affinity setting.
-
 The authenticated v8 account-policy dashboard includes `capacity_recovery` with
 aggregate `pending` and `pending_bytes`. Capacity logs contain hashed account and
 model keys and attempt numbers. No credential data is added to these diagnostics.
+
+## Codex weekly renewals
+
+In **Routing & settings → Codex weekly renewals**, save changes to apply them
+to the next routing decision. The dashboard sends an authenticated
+`PATCH /v8/management/account-policy/settings`. Each field in the
+`equal_renewal` object can be changed independently.
+
+| JSON field | Default | Accepted values |
+| --- | --- | --- |
+| `enabled` | `true` | `true` or `false` |
+| `window_hours` | 12 | Whole hours from 1 to 24 |
+| `lead_hours` | 24 | Whole hours from 0 to 168 |
+| `slack_points` | 2 | 0 to 100 percentage points, including fractions |
+
+The selector groups consecutive same-priority Codex accounts in deadline
+order. Each ordinary weekly renewal must fall within the window measured
+from the **first** renewal. The first mismatch ends the group. Every member
+needs fresh, consistent usage and complete saved-credit evidence.
+
+New sessions favor the account with the most weekly allowance left. Accounts
+within the slack of that account share new sessions by session ID. Without a
+session ID, the least used account wins. Bound sessions still follow affinity.
+Disabling sharing or reaching the lead time restores earliest-first ordering
+for this group. Temporary overrides, expiring credits and forecast-based
+spreading retain their own rules. `account-policy.automatic-spreading-enabled`
+controls only forecast-based spreading.
+
+Older policy journals inherit the startup defaults. The journal stays at
+version 1. Older versions ignore `equal_renewal` and may drop it when saving,
+so check custom values after a rollback and subsequent upgrade.
 
 ## Deployment and verification
 

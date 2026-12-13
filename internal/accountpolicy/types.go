@@ -7,11 +7,20 @@ import (
 	"time"
 )
 
+// EqualRenewalSettings controls how new Codex sessions share ordinary weekly
+// allowance. WindowHours and LeadHours are measured from the first renewal.
+type EqualRenewalSettings struct {
+	Enabled     bool    `json:"enabled" yaml:"enabled"`
+	WindowHours int     `json:"window_hours" yaml:"window-hours"`
+	LeadHours   int     `json:"lead_hours" yaml:"lead-hours"`
+	SlackPoints float64 `json:"slack_points" yaml:"slack-points"`
+}
+
 type Settings struct {
-	// Nil retains the historical conservative spreading gates. False disables
-	// forecast-based automatic spreading and keeps deadline order, in which
-	// plain weekly renewals within an hour count as one deadline (owner
-	// decision, 2026-12-11; see sdk/cliproxy/auth/account_policy_equal_renewal.go).
+	// Equal-renewal sharing is independent of forecast-based spreading.
+	EqualRenewal EqualRenewalSettings `json:"equal_renewal" yaml:"equal-renewal"`
+
+	// Nil retains the historical conservative forecast-based spreading gates.
 	AutomaticSpreadingEnabled *bool                     `json:"automatic_spreading_enabled,omitempty" yaml:"automatic-spreading-enabled,omitempty"`
 	AutomationRequired        bool                      `json:"automation_required" yaml:"automation-required"`
 	UsageHistoryEnabled       bool                      `json:"usage_history_enabled" yaml:"usage-history-enabled"`
