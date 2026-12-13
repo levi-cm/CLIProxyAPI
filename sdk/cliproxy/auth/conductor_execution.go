@@ -149,7 +149,9 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var preferredUpstreamErr error
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	acquire := m.codexAcquisition(ctx, normalized, retryModel, &opts)
-
+	if errReplay := acquire.restoreHTTP(&req, &opts); errReplay != nil {
+		return cliproxyexecutor.Response{}, errReplay
+	}
 	for attempt := 0; ; {
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
@@ -291,7 +293,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	homeRetryLimit := -1
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	acquire := m.codexAcquisition(ctx, normalized, retryModel, &opts)
-
+	if errReplay := acquire.restoreHTTP(&req, &opts); errReplay != nil {
+		return nil, errReplay
+	}
 	attempt := 0
 	retryRoundPending := false
 	retryRoundWaited := false
@@ -730,7 +734,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				continue
 			}
 			m.MarkResult(execCtx, result)
-
+			if result.CompletedResponse {
+				acquisitionOf(execOpts).rememberHTTP(execOpts, resp.Payload)
+			}
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
