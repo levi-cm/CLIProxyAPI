@@ -399,8 +399,8 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
    - `node --test client-usage/codex-auth-headers.test.mjs`
    - `python3 -m unittest discover -s companion`
    - `go build ./cmd/server`
-5. **Independent review.** Start a new `delegate_task` on the Codex provider for
-   every round. Brief it with:
+5. **Independent review.** Start a new `delegate_task` on the Codex provider
+   (`gpt-6.3-astra`, see the reviewer rule in step 7) for every round. Brief it with:
    - the upstream commit(s) and the ported diff, or the advisor config diff;
    - the class, the evidence, and the protected-path rule;
    - an instruction to check that routing, cooldowns, OAuth identities,
@@ -454,7 +454,8 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
    - **Multi-family review (required before launch).** Review the exact prepared
      release with fresh read-only delegates from different model families. Start
      a new `delegate_task` for each, in parallel:
-     - GPT: Codex provider, `gpt-6.2-sol` (or the newest Sol), effort high;
+     - GPT: Codex provider, `gpt-6.3-astra`, effort high. Owner rule
+       (2026-12-13, Inbox): GPT reviewer seats use gpt-6.3-astra only, never gpt-6.2;
      - Claude: Claude provider, `claude-opus-5-5` (newest Opus; never Fable),
        fresh session;
      - DeepSeek: OpenCode provider, `opencode/deepseek-v4.1-flash-free`, when
