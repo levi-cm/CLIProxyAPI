@@ -206,6 +206,13 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
 			if completedChunk {
+				// A duplex stream outlives the turn and normally ends with
+				// cancellation. Publish the first validated completion while
+				// the socket is still open, without releasing its request lease.
+				if a := acquisitionOf(opts); a != nil && a.moving && !failed && !sawCompleted && !sawIncomplete && !incompleteChunk &&
+					cliproxyexecutor.WebsocketInputFromContext(ctx) != nil && m.Selector() == a.selector {
+					a.selector.commitVisible(Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}, a)
+				}
 				sawCompleted = true
 				if acquisitionOf(opts) != nil && !cliproxyexecutor.DownstreamWebsocket(ctx) {
 					completedPayload = completedCodexResponse(chunk.Payload)

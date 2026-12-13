@@ -412,8 +412,8 @@ func TestCodexDuplexFollowupChecksLiveCreditState(t *testing.T) {
 							Status int
 							Error  struct{ Code string }
 						}
-						if errDecode := json.Unmarshal(refusal, &payload); errDecode != nil || payload.Type != "error" || payload.Status != http.StatusConflict || payload.Error.Code != tc.code {
-							t.Errorf("frame %s: refusal = %s, want 409 %s", frame, refusal, tc.code)
+						if errDecode := json.Unmarshal(refusal, &payload); errDecode != nil || payload.Type != "error" || payload.Status != http.StatusBadRequest || payload.Error.Code != "previous_response_not_found" {
+							t.Errorf("frame %s: refusal = %s, want full-context retry for %s", frame, refusal, tc.code)
 						}
 					}
 				},

@@ -24,6 +24,7 @@ const (
 type policyAcquisition struct {
 	ctx             context.Context
 	moving, visible bool
+	published       bool
 	expected        *accountpolicybindings.Owner
 	manager         *Manager
 	selector        *EarliestDeadlineSelector

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/tidwall/gjson"
 )
 
 type socketOwnerKey struct{}
@@ -90,7 +89,7 @@ func (s *EarliestDeadlineSelector) pickVisible(ctx context.Context, provider, mo
 func cleanCodexFields(obj map[string]any) {
 	for key := range obj {
 		switch strings.ToLower(key) {
-		case "encrypted_content", "encrypted_reasoning", "previous_response_id", "turn_state", "x-codex-turn-state", "x-codex-routing-hint", "conversation_id", "conversation", "parent_response_id":
+		case "encrypted_content", "encrypted_reasoning", "encrypted_function_args", "internal_chat_message_metadata_passthrough", "previous_response_id", "turn_state", "x-codex-turn-state", "x-codex-routing-hint", "conversation_id", "conversation", "parent_response_id":
 			delete(obj, key)
 		}
 	}
@@ -110,7 +109,7 @@ func visibleItems(items []any) ([]any, error) {
 		switch kind {
 		case "item_reference":
 			return nil, &fullInputRequired{}
-		case "compaction", "compaction_summary", "encrypted_reasoning":
+		case "compaction", "context_compaction", "compaction_summary", "encrypted_reasoning", "encrypted_content":
 			continue
 		case "reasoning":
 			if item["encrypted_content"] != nil || item["encrypted_reasoning"] != nil {
@@ -123,12 +122,18 @@ func visibleItems(items []any) ([]any, error) {
 		cleanCodexFields(item)
 		// Provider item identifiers and tool call identifiers have different scope.
 		delete(item, "id")
-		if parts, ok := item["content"].([]any); ok {
-			clean, err := visibleItems(parts)
-			if err != nil {
-				return nil, err
+		// Codex also accepts typed content arrays in tool outputs. Plain
+		// output strings and JSON encoded inside them remain verbatim.
+		for _, field := range []string{"content", "output"} {
+			parts, ok := item[field].([]any)
+			if !ok {
+				continue
 			}
-			item["content"] = clean
+			clean, err := visibleItems(parts)
+			if err != nil || len(parts) != 0 && len(clean) == 0 {
+				return nil, &fullInputRequired{}
+			}
+			item[field] = clean
 		}
 		kept = append(kept, item)
 	}
@@ -224,13 +229,15 @@ func visibleCodexRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	return req, opts, nil
 }
 
-func codexOpaqueInput(opts cliproxyexecutor.Options) bool {
-	for name, values := range opts.Headers {
-		if (strings.EqualFold(name, "x-codex-turn-state") || strings.EqualFold(name, "x-codex-routing-hint")) && len(values) > 0 && values[0] != "" {
-			return true
-		}
+// CodexSocketInput applies the same visible-history restriction to business
+// frames on an already authenticated duplex socket. Authorization precedes
+// this step and the executor still applies payload rules exactly once.
+func CodexSocketInput(opts cliproxyexecutor.Options, frame []byte) ([]byte, error) {
+	a := acquisitionOf(opts)
+	if a == nil || !a.moving && !a.visible {
+		return frame, nil
 	}
-	return gjson.GetBytes(opts.OriginalRequest, "client_metadata.x-codex-turn-state").Exists()
+	return visibleCodexPayload(frame, true)
 }
 
 // A request is never an ownership write until its upstream completion has
@@ -245,9 +252,10 @@ func (s *EarliestDeadlineSelector) commitVisible(result Result, a *policyAcquisi
 	}
 	s.moveMu.Lock()
 	defer s.moveMu.Unlock()
-	if !s.persistDurableBinding(result) {
+	if a.published || !s.persistDurableBinding(result) {
 		return
 	}
+	a.published = true
 	key := policyBindingKey("mixed", a.model, result.Options)
 	if key == "" {
 		return

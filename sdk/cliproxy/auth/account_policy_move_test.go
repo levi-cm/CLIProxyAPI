@@ -147,3 +147,65 @@ func TestCodexPolicyMoveIncrementalRequiresHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexPolicyMoveAdditionalOpaqueItems(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"function_call","encrypted_function_args":["foreign"],"call_id":"c","arguments":"visible arguments"}`,
+		`{"type":"function_call_output","call_id":"c","output":[{"type":"encrypted_content","encrypted_content":"foreign"},{"type":"input_text","text":"visible output"}]}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"foreign"},{"type":"input_text","text":"visible part"}]}`,
+		`{"type":"message","role":"assistant","encrypted_content":"foreign","content":"visible message"}`,
+		`{"type":"context_compaction","encrypted_content":"foreign"}`,
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			m, _, e := admissionFixture(t)
+			opts := admissionOptions(`{"input":[` + item + `,{"role":"user","content":"visible user"}]}`)
+			e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+				if !acquisitionOf(o).moving || bytes.Contains(r.Payload, []byte("foreign")) || bytes.Contains(o.OriginalRequest, []byte("foreign")) {
+					t.Fatalf("unknown ciphertext was forwarded: %s", r.Payload)
+				}
+				if !strings.Contains(item, "context_compaction") && bytes.Count(r.Payload, []byte("visible")) != 2 {
+					t.Fatalf("visible input lost: %s", r.Payload)
+				}
+			}
+			if err := admissionRequest(context.Background(), m, false, opts); err != nil || len(e.calls) != 1 {
+				t.Fatalf("unexpected result: %v, %v", err, e.calls)
+			}
+		})
+	}
+}
+
+func TestCodexPolicyMoveDuplexPublishesWhileOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, _, _ := admissionFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = cliproxyexecutor.WithWebsocketInput(cliproxyexecutor.WithDownstreamWebsocket(ctx), make(chan cliproxyexecutor.WebsocketInput))
+		opts := admissionOptions(moveInput)
+		a := m.codexAcquisition(ctx, []string{"codex"}, admissionModel, &opts)
+		a.moving = true
+		auth, _ := m.GetByID("b")
+		a.selector.captureDurableBinding("mixed", admissionModel, opts, auth)
+		ch := make(chan cliproxyexecutor.StreamChunk, 2)
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created","response":{"id":"r"}}`)}
+		stream := m.wrapStreamResult(ctx, auth, "codex", admissionModel, admissionModel, nil, nil, ch, OAuthModelAliasResult{}, false, opts, 0)
+		<-stream.Chunks
+		if got := admissionOwner(t, m, opts); got != "" {
+			t.Fatalf("premature duplex publication %q", got)
+		}
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.completed","response":{"id":"r","status":"completed"}}`)}
+		<-stream.Chunks
+		if got := admissionOwner(t, m, opts); got != "b" {
+			t.Fatalf("socket remained open without owner: %q", got)
+		}
+		for _, kind := range []string{"response.steer", "response.create", "response.append"} {
+			raw := []byte(`{"type":"` + kind + `","previous_response_id":"r","input":[{"type":"reasoning","encrypted_content":"opaque-old"},{"role":"user","content":"more"}]}`)
+			clean, err := CodexSocketInput(opts, raw)
+			if err != nil || bytes.Contains(clean, []byte("opaque-old")) || gjson.GetBytes(clean, "previous_response_id").String() != "r" || gjson.GetBytes(clean, "input.0.content").String() != "more" {
+				t.Fatalf("unsafe follow-up %s: %v", clean, err)
+			}
+		}
+		close(ch)
+		for range stream.Chunks {
+		}
+	})
+}

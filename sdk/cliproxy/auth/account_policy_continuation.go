@@ -19,7 +19,7 @@ import (
 // Session identifiers alone do not imply stateful input. Inspect protocol fields,
 // never arbitrary tool schemas, tool outputs, metadata, or JSON inside text.
 func policyRequestHasLocalState(opts cliproxyexecutor.Options) bool {
-	return policyContinuationCategory(opts) != "" || acquisitionOf(opts) != nil && codexOpaqueInput(opts)
+	return policyContinuationCategory(opts) != ""
 }
 
 func policyContinuationCategory(opts cliproxyexecutor.Options) string {
@@ -28,18 +28,26 @@ func policyContinuationCategory(opts cliproxyexecutor.Options) string {
 			return "execution_metadata." + key
 		}
 	}
+	codex := acquisitionOf(opts) != nil
+	if codex {
+		for name, values := range opts.Headers {
+			if (strings.EqualFold(name, "X-Codex-Turn-State") || strings.EqualFold(name, "X-Codex-Routing-Hint")) && len(values) > 0 && values[0] != "" {
+				return "codex_header"
+			}
+		}
+	}
 	var root map[string]any
 	if json.Unmarshal(opts.OriginalRequest, &root) != nil {
 		return ""
 	}
-	if category := responseContinuationCategory(root); category != "" {
+	if category := responseContinuationCategory(root, codex); category != "" {
 		return category
 	}
 	// Some Responses transports wrap create parameters in response. This is a
 	// single protocol envelope, not a recursive walk through application data.
 	if kind, _ := root["type"].(string); kind == "response.create" || kind == "response.append" {
 		if response, ok := root["response"].(map[string]any); ok {
-			return responseContinuationCategory(response)
+			return responseContinuationCategory(response, codex)
 		}
 	}
 	return ""
@@ -47,7 +55,20 @@ func policyContinuationCategory(opts cliproxyexecutor.Options) string {
 
 func stateValuePresent(v any) bool { return v != nil && v != "" }
 
-func responseContinuationCategory(root map[string]any) string {
+func responseContinuationCategory(root map[string]any, codex bool) string {
+	if codex {
+		if stateValuePresent(root["parent_response_id"]) {
+			return "parent_response_id"
+		}
+		for _, field := range []string{"client_metadata", "metadata"} {
+			fields, _ := root[field].(map[string]any)
+			for _, name := range []string{"x-codex-turn-state", "x-codex-routing-hint", "turn_state"} {
+				if stateValuePresent(fields[name]) {
+					return "codex_metadata"
+				}
+			}
+		}
+	}
 	if reasoning, ok := root["reasoning"].(map[string]any); ok {
 		for _, key := range []string{"encrypted_content", "encrypted_reasoning"} {
 			if stateValuePresent(reasoning[key]) {
@@ -68,6 +89,9 @@ func responseContinuationCategory(root map[string]any) string {
 			if !ok {
 				continue
 			}
+			if codex && opaqueCodexItem(item) {
+				return "codex_encrypted_item"
+			}
 			if category := continuationItemCategory(item); category != "" {
 				return category
 			}
@@ -86,6 +110,23 @@ func responseContinuationCategory(root map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func opaqueCodexItem(item map[string]any) bool {
+	for _, name := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
+		if stateValuePresent(item[name]) {
+			return true
+		}
+	}
+	for _, key := range []string{"content", "output"} {
+		parts, _ := item[key].([]any)
+		for _, part := range parts {
+			if obj, ok := part.(map[string]any); ok && opaqueCodexItem(obj) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func continuationItemCategory(item map[string]any) string {
@@ -296,6 +337,14 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 		err = m.codexDuplexCreditConflict(ctx, model, turn, owner)
 		if refusal := CodexCreditOwnerConflict(err); refusal != nil {
 			logPolicyRejection(ctx, model, turn, refusal)
+			if a := acquisitionOf(opts); a != nil && (a.moving || a.canMove(ctx, opts)) {
+				// The active socket may still own another response. Reject just
+				// this unsent frame and ask Codex to retry with full input.
+				return json.Marshal(map[string]any{
+					"type": "error", "status": http.StatusBadRequest,
+					"error": map[string]string{"type": "invalid_request_error", "code": "previous_response_not_found", "param": "previous_response_id", "message": "Resend full input on a new connection to select an eligible account."},
+				})
+			}
 			return json.Marshal(map[string]any{
 				"type": "error", "status": refusal.HTTPStatus,
 				"error": map[string]string{"type": "invalid_request_error", "code": refusal.Code, "message": refusal.Message},

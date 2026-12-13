@@ -187,6 +187,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if allowed, keepOpen := authorizePayload(payload, false); !allowed {
 				return keepOpen
 			}
+			payload, errProject := cliproxyauth.CodexSocketInput(opts, payload)
+			if errProject != nil {
+				return reject("resend full input without server-only references")
+			}
 			metadataMu.Lock()
 			isAppend := gjson.GetBytes(payload, "type").String() == "response.append"
 			prevID := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
@@ -338,6 +342,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				case "response.steer":
 					if allowed, keepOpen := authorizePayload(payload, true); !allowed {
 						if !keepOpen {
+							return
+						}
+						continue
+					}
+					payload, errProject := cliproxyauth.CodexSocketInput(opts, payload)
+					if errProject != nil {
+						if !reject("resend full input without server-only references") {
 							return
 						}
 						continue
