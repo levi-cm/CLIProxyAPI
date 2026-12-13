@@ -95,7 +95,7 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(ctx context.Context, p
 	if store == nil {
 		return nil, nil
 	}
-	owner, err := store.LookupSessionOwner(caller, "codex", primary, parent)
+	owner, history, err := store.LookupSessionHistory(caller, "codex", primary, parent)
 	if errors.Is(err, accountpolicybindings.ErrConflict) {
 		if floorOnly {
 			return nil, nil
@@ -140,6 +140,10 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(ctx context.Context, p
 		return nil, nil
 	}
 	if available {
+		if a := acquisitionOf(opts); a != nil && history.Mixed {
+			a.visible = true
+			a.opaque.restore(owner, history)
+		}
 		return auth, nil
 	}
 	if errTransport := s.ownerTransportCooldown(auth, canonicalModelKey(model)); errTransport != nil {

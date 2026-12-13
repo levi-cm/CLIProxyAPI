@@ -226,8 +226,20 @@ func (h *History) decode(encoded string) {
 	}
 }
 
-func verifiedRecord(k Key, key Key) bool {
-	return k.CallerHash == key.CallerHash && k.SessionHash == key.SessionHash && k.Provider == key.Provider+"-verified-items"
+// Include the full owner identity in the companion namespace. Even identical
+// fingerprints on different accounts must have distinct v1 keys.
+func verifiedProvider(provider string, owner Owner) string {
+	data, _ := json.Marshal(owner)
+	return provider + "-verified-items-" + hash(string(data))
+}
+
+func verifiedRecord(r record, key Key) bool {
+	k := r.Key
+	if k.CallerHash != key.CallerHash || k.SessionHash != key.SessionHash || k.Provider == key.Provider {
+		return false
+	}
+	// Read the original single-owner v1 companion until its next update.
+	return k.Provider == key.Provider+"-verified-items" || k.Provider == verifiedProvider(key.Provider, r.Owner)
 }
 
 func (s *Store) LookupHistory(key Key, parent string) (Owner, bool, History, error) {
@@ -269,7 +281,7 @@ func (s *Store) LookupHistory(key Key, parent string) (Owner, bool, History, err
 			}
 			first = r.Owner
 		}
-		if marked && found && verifiedRecord(k, key) && r.Owner == item.Owner {
+		if marked && found && r.Owner == item.Owner && verifiedRecord(r, key) {
 			h.decode(k.Model)
 		}
 	}
@@ -279,21 +291,29 @@ func (s *Store) LookupHistory(key Key, parent string) (Owner, bool, History, err
 // LookupSessionOwner returns the unanimous owner across models for the primary
 // and optional parent within one caller and provider. It reads one snapshot.
 func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Owner, error) {
+	owner, _, err := s.LookupSessionHistory(caller, provider, primary, parent)
+	return owner, err
+}
+
+// LookupSessionHistory reads the unanimous owner and its verified output
+// from one snapshot. A parent participates in the ownership check but cannot
+// contribute another session's fingerprints.
+func (s *Store) LookupSessionHistory(caller, provider, primary, parent string) (Owner, History, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if caller == "" || provider == "" || primary == "" {
-		return Owner{}, ErrUnavailable
+		return Owner{}, History{}, ErrUnavailable
 	}
 	root, err := s.open(false)
 	if err != nil {
-		return Owner{}, err
+		return Owner{}, History{}, err
 	}
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
 	items, err := load(root)
 	if err != nil {
-		return Owner{}, err
+		return Owner{}, History{}, err
 	}
 	callerHash, primaryHash := hash(caller), hash(primary)
 	var parentHash string
@@ -307,11 +327,21 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 			continue
 		}
 		if owner != (Owner{}) && owner != item.Owner {
-			return Owner{}, ErrConflict
+			return Owner{}, History{}, ErrConflict
 		}
 		owner = item.Owner
 	}
-	return owner, nil
+	key := Key{CallerHash: callerHash, Provider: provider, SessionHash: primaryHash}
+	_, marked := items[visibleKey(key).id()]
+	history := History{Mixed: marked}
+	if marked && owner != (Owner{}) {
+		for _, r := range items {
+			if r.Owner == owner && verifiedRecord(r, key) {
+				history.decode(r.Key.Model)
+			}
+		}
+	}
+	return owner, history, nil
 }
 
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
@@ -374,9 +404,17 @@ func (s *Store) PutHistory(key Key, owner Owner, expected *Owner, history Histor
 		items[marker.id()] = record{Key: marker, Owner: owner, CompletedAt: items[id].CompletedAt}
 		// Merge racing completions from the same owner under the ownership
 		// lock. Eviction loses permission to replay, never protection.
+		// Different models may still have different owners. Retire a
+		// companion only when its last authoritative binding is gone.
+		bound := make(map[Owner]bool)
+		for _, r := range items {
+			if r.Key.Provider == key.Provider && r.Key.CallerHash == key.CallerHash && r.Key.SessionHash == key.SessionHash {
+				bound[r.Owner] = true
+			}
+		}
 		var merged History
 		for k, r := range items {
-			if !verifiedRecord(r.Key, key) {
+			if !verifiedRecord(r, key) || r.Owner != owner && bound[r.Owner] {
 				continue
 			}
 			delete(items, k)
@@ -393,9 +431,11 @@ func (s *Store) PutHistory(key Key, owner Owner, expected *Owner, history Histor
 				data = append(data, fp[:]...)
 			}
 			verified := key
-			verified.Provider += "-verified-items"
+			verified.Provider = verifiedProvider(key.Provider, owner)
 			verified.Model = base64.RawURLEncoding.EncodeToString(data)
-			items[verified.id()] = record{Key: verified, Owner: owner, CompletedAt: items[id].CompletedAt}
+			if verified.valid() {
+				items[verified.id()] = record{Key: verified, Owner: owner, CompletedAt: items[id].CompletedAt}
+			}
 		}
 		if len(items) > maxRecords {
 			return ErrUnavailable

@@ -12,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicybindings"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/tidwall/gjson"
 )
@@ -315,6 +316,26 @@ func TestCodexPolicyHintAndOwnerOutputSurviveRestart(t *testing.T) {
 			}
 			if err := admissionRequest(ctx, m, false, opts); err != nil {
 				t.Fatal(err)
+			}
+			if move {
+				// Switch to an unseen model. Only unanimous session recovery
+				// can supply the owner and its verified output on this turn.
+				const otherModel = "other-policy-model"
+				for _, id := range []string{"a", "b"} {
+					registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: admissionModel}, {ID: otherModel}})
+					m.RefreshSchedulerEntry(id)
+				}
+				inspect := e.inspect
+				e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+					if acquisitionOf(o).moving || o.Metadata["account_policy_binding_lookup"] != "session_hit" {
+						t.Fatalf("lost cross-model owner: %v", o.Metadata["account_policy_binding_lookup"])
+					}
+					inspect(r, o)
+				}
+				req := cliproxyexecutor.Request{Model: otherModel, Payload: opts.OriginalRequest}
+				if _, err := m.Execute(ctx, []string{"codex"}, req, opts); err != nil || strings.Join(e.calls, ",") != "a,b,b,b" {
+					t.Fatalf("model switch calls=%v err=%v", e.calls, err)
+				}
 			}
 		})
 	}
