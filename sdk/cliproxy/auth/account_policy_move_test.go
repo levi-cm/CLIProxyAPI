@@ -42,7 +42,7 @@ func admissionOwner(t *testing.T, m *Manager, opts cliproxyexecutor.Options) str
 }
 
 func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
-	for _, mode := range []string{"http", "stream", "failure", "incomplete", "cancel", "deleted", "unknown", "floor", "held", "expired", "socket", "socket_floor", "socket_removed"} {
+	for _, mode := range []string{"http", "stream", "failure", "incomplete", "cancel", "deleted", "unknown", "floor", "held", "expired", "socket", "socket_floor", "socket_removed", "socket_http"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m, p, e := admissionFixture(t)
@@ -82,6 +82,11 @@ func TestCodexPolicyMoveOnlyOnCompletion(t *testing.T) {
 				if strings.HasPrefix(mode, "socket") {
 					ctx = WithCodexSocketOwner(cliproxyexecutor.WithDownstreamWebsocket(ctx), "a")
 					opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
+				}
+				if mode == "socket_http" {
+					// Steering was enabled downstream but the selected credential
+					// served an ordinary one-response SSE stream.
+					ctx = cliproxyexecutor.WithWebsocketInput(ctx, make(chan cliproxyexecutor.WebsocketInput))
 				}
 				if mode == "failure" {
 					e.fail = &Error{HTTPStatus: 400, Message: "invalid input"}

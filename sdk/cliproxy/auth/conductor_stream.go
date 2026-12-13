@@ -167,7 +167,8 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		var sawIncomplete bool
 		a := acquisitionOf(opts)
 		var pending duplexOpaqueResponses
-		if a != nil && (a.moving || a.visible) && cliproxyexecutor.WebsocketInputFromContext(ctx) != nil {
+		publishWhileOpen := a != nil && (a.moving || a.visible) && cliproxyexecutor.WebsocketInputFromContext(ctx) != nil
+		if publishWhileOpen {
 			pending = make(duplexOpaqueResponses)
 		}
 		forward := true
@@ -205,6 +206,11 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					return true
 				}
 			}
+			// A steering-capable downstream can still select HTTP upstream.
+			// SSE carries just one response, possibly without response.created.
+			if pending != nil && bytes.HasPrefix(bytes.TrimSpace(chunk.Payload), []byte("data:")) {
+				pending = nil
+			}
 			if chunk.Incomplete && pending == nil {
 				sawIncomplete = true
 			}
@@ -228,7 +234,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				// A duplex stream outlives the turn and normally ends with
 				// cancellation. Publish the first validated completion while
 				// the socket is still open, without releasing its request lease.
-				if pending != nil && m.Selector() == a.selector {
+				if publishWhileOpen && !failed && !sawIncomplete && !incompleteChunk && m.Selector() == a.selector {
 					result := Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}
 					if a.moving && !sawCompleted {
 						a.selector.commitVisible(result, a)
