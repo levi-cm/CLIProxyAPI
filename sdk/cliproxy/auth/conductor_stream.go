@@ -160,7 +160,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			defer lease.release()
 		}
 		var failed bool
-		var completedPayload []byte
+		var transcript streamTranscript
+		cacheHTTP := acquisitionOf(opts) != nil && !cliproxyexecutor.DownstreamWebsocket(ctx) && len(opts.OriginalRequest) < maxTranscriptBytes
+		transcript.size = len(opts.OriginalRequest)
 		var sawCompleted bool
 		var sawIncomplete bool
 		forward := true
@@ -208,6 +210,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			if a != nil && (a.moving || a.visible) && !failed && !sawIncomplete {
 				a.opaque.observe(opts, chunk.Payload)
 			}
+			if cacheHTTP {
+				transcript.observe(chunk.Payload)
+			}
 			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
 			if completedChunk {
 				// A duplex stream outlives the turn and normally ends with
@@ -231,9 +236,6 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					}
 				}
 				sawCompleted = true
-				if acquisitionOf(opts) != nil && !cliproxyexecutor.DownstreamWebsocket(ctx) {
-					completedPayload = completedCodexResponse(chunk.Payload)
-				}
 			}
 			if incompleteChunk {
 				sawIncomplete = true
@@ -276,7 +278,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
 			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
 			if sawCompleted && !sawIncomplete {
-				acquisitionOf(opts).rememberHTTP(opts, completedPayload)
+				acquisitionOf(opts).rememberHTTP(opts, transcript.completed())
 			}
 		}
 	}()

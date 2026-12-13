@@ -128,8 +128,14 @@ func (a *policyAcquisition) rememberHTTP(opts cliproxyexecutor.Options, complete
 		return
 	}
 	output, ok := replayObject([]byte(response.Raw))["output"].([]any)
-	if !ok {
+	if !ok || len(output) == 0 {
 		return
+	}
+	for _, item := range output {
+		obj, ok := item.(map[string]any)
+		if !ok || !stateValuePresent(obj["type"]) || obj["status"] != nil && obj["status"] != "completed" {
+			return
+		}
 	}
 	items, err := visibleItems(append(input, output...))
 	if err != nil || len(items) == 0 {
@@ -201,15 +207,93 @@ func (a *policyAcquisition) restoreHTTP(req *cliproxyexecutor.Request, opts *cli
 	return nil
 }
 
-func completedCodexResponse(payload []byte) []byte {
-	for _, line := range bytes.Split(payload, []byte("\n")) {
+// Native SSE can omit the output array contents on the terminal event.
+// Retain private copies of indexed final items only. An ambiguous stream
+// must force full-context replay instead of caching a truncated transcript.
+type streamTranscript struct {
+	items       map[int]json.RawMessage
+	size, count int
+	invalid     bool
+	terminal    []byte
+}
+
+func (s *streamTranscript) observe(payload []byte) {
+	for line := range bytes.SplitSeq(payload, []byte("\n")) {
+		if s.invalid {
+			return
+		}
 		raw := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:")))
-		switch gjson.GetBytes(raw, "type").String() {
-		case "response.completed", "response.done":
-			if len(raw) <= maxTranscriptBytes {
-				return bytes.Clone(raw)
+		if len(raw) == 0 || raw[0] != '{' {
+			continue
+		}
+		kind := gjson.GetBytes(raw, "type").String()
+		if kind == "response.completed" || kind == "response.done" {
+			if s.terminal != nil || len(raw)+s.size > maxTranscriptBytes || !json.Valid(raw) {
+				s.invalid = true
+				return
+			}
+			s.terminal = bytes.Clone(raw)
+			continue
+		}
+		index := gjson.GetBytes(raw, "output_index")
+		if !index.Exists() && kind != "response.output_item.added" && kind != "response.output_item.done" {
+			continue
+		}
+		// Bound sparse indices and per-entry overhead independently of byte size.
+		n := int(index.Int())
+		if s.terminal != nil || index.Type != gjson.Number || n < 0 || n >= 4096 || index.Float() != float64(n) {
+			s.invalid = true
+			return
+		}
+		s.count = max(s.count, n+1)
+		if kind != "response.output_item.done" {
+			continue
+		}
+		item := gjson.GetBytes(raw, "item")
+		if !item.IsObject() || !json.Valid(raw) || s.items[n] != nil || s.size+len(item.Raw) > maxTranscriptBytes {
+			s.invalid = true
+			return
+		}
+		if s.items == nil {
+			s.items = make(map[int]json.RawMessage)
+		}
+		s.items[n] = json.RawMessage(item.Raw)
+		s.size += len(item.Raw)
+	}
+}
+
+func (s *streamTranscript) completed() []byte {
+	if s.invalid || len(s.terminal) == 0 {
+		return nil
+	}
+	output := gjson.GetBytes(s.terminal, "response.output")
+	if !output.IsArray() {
+		return nil
+	}
+	if items := output.Array(); len(items) > 0 {
+		if len(items) < s.count {
+			return nil
+		}
+		for i, done := range s.items {
+			if !bytes.Equal(done, []byte(items[i].Raw)) {
+				return nil
 			}
 		}
+		return s.terminal
 	}
-	return nil
+	if s.count == 0 || len(s.items) != s.count {
+		return nil
+	}
+	items := make([]json.RawMessage, s.count)
+	for i, item := range s.items {
+		items[i] = item
+	}
+	data, err := json.Marshal(struct {
+		ID     string            `json:"id"`
+		Output []json.RawMessage `json:"output"`
+	}{gjson.GetBytes(s.terminal, "response.id").String(), items})
+	if err != nil {
+		return nil
+	}
+	return data
 }
