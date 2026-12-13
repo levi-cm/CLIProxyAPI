@@ -135,3 +135,40 @@ Deploy: not shipped.
   verdict `critical`. Largest project dirs: `.worktrees` 4.0 GB, `ops-state/idle-deploy` 3.4 GB
   (includes the 1.7 GB failed-prepare fixture, removable from 2026-12-14 04:35), `.tmp` 2.7 GB,
   `account-policy-state/history` 1.7 GB, `logs` 1.0 GB.
+
+## Owner decisions (Inbox, relayed by the orchestrator 2026-12-13 ~08:15) and follow-up
+
+- **Q-20261213-01:** ship the reviewed batch fe5b4500 on Monday night 2026-12-14, one
+  attempt, in a quiet window, outage budget 90 OK, only after the d1fd932de3 fixture has
+  cleared and with disk above the floor, rebuild the image if expired, never between 22:35
+  and 23:00, stop and report on any change or failed rehearsal. Scheduled as one-shot T3 task
+  `scheduled-task:87b6ac89-3c3a-4102-9d46-8f04b63f7c13` (2026-12-15 01:00 CET: guards,
+  clean, image check/rebuild, `prepare --outage-budget 90 --retire-idle-clients`, review
+  of the exact release by gpt-6.3-astra + Opus 5.5 + DeepSeek, baseline, pending record,
+  `interrupt.py launch` before 03:30) and follow-up
+  `scheduled-task:49f15a7a-da51-4c10-b32d-4df4ae04d06b` (02:45 CET: records the
+  `status.json` outcome if the deploy session lost its connection). 01:00 was chosen because
+  the quietest overnight traffic on 12-12/13 was 01:30-03:30 (90-300 requests per half hour
+  against 500-700 around 23:00). Release review brief template:
+  `output/upstream-watch/review-20261213/brief-release-template.md`; baseline helper:
+  `output/upstream-watch/baseline_statuses.py`.
+- **Q-20261213-02:** d059100f approved for the next weekly batch; recorded in its Decision
+  cell with the Q-id. It still goes through the gates and reviews.
+- **Q-20261213-03:** fix local 946fdf96 and requeue after review. Fixes on
+  `fix/relogin-replace-auth`, each with a test that fails without it:
+  - a1944b23d: an upload resolves a plugin-owned credential's own ID through the plugin
+    parser before removing anything (byte-identical re-upload keeps the plugin ID);
+  - a6ca910e5 (round-1 gpt-6.3-astra finding): auth dir and path made absolute, and only a
+    plugin that really handled the file may change the ID (relative auth-dir no longer turns
+    built-in Claude/Codex uploads into absolute-path IDs);
+  - 9b5c7f7a5 (round-2 gpt-6.3-astra finding): the plugin replacement registers with
+    `WithSkipPersist`, so uploaded proxy/prefix/weight/excluded-models settings are not
+    rewritten from plugin storage.
+  Review on c2f0c7ff + the four commits (branch `review/relogin-20261213`, 92eb5737b):
+  round 3 gpt-6.3-astra APPROVE, Opus 5.5 APPROVE (rounds 1-2: Opus approved, GPT rejected
+  with the two findings above). 114 non-test lines, 0 protected paths. Requeued under
+  Queued for 2026-12-20.
+- dec94a7f + 94f03609: not approved by the owner; the agent-written `approve` in its
+  Decision cell was removed.
+- Owner rule: GPT reviewer seats use gpt-6.3-astra only, never gpt-6.2. Runbook updated
+  (2e7cfb7d3); memory note `feedback-gpt-reviewer-astra`.
