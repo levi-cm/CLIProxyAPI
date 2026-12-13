@@ -190,3 +190,31 @@ func TestLegacyMixedOwnersWithoutMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedHistoryKeepsLatestCompactionAtCapacity(t *testing.T) {
+	dir := t.TempDir()
+	key := NewKey("caller", "codex", "session", "model")
+	owner := Owner{"b", "account-b", "workspace-b"}
+	h := History{Mixed: true}
+	h.Add(NewFingerprint([]byte("previous"), true))
+	latest := NewFingerprint([]byte("current"), true)
+	h.Add(latest)
+	for i := range 3 * MaxFingerprints {
+		h.Add(NewFingerprint([]byte(fmt.Sprint(i)), false))
+	}
+	if err := New(dir).PutHistory(key, owner, nil, h); err != nil {
+		t.Fatal(err)
+	}
+	_, _, got, err := New(dir).LookupHistory(key, "")
+	if err != nil || !got.Mixed || len(got.Verified) != MaxFingerprints || got.Verified[0] != latest {
+		t.Fatalf("history after restart: %v %v", got, err)
+	}
+	other := Owner{"c", "account-c", "workspace-c"}
+	if err = New(dir).PutContinuation(key, other, &owner, true); err != nil {
+		t.Fatal(err)
+	}
+	_, _, got, err = New(dir).LookupHistory(key, "")
+	if err != nil || !got.Mixed || len(got.Verified) != 0 {
+		t.Fatal("later move inherited the previous owner's authorization")
+	}
+}

@@ -90,6 +90,8 @@ func TestCodexPolicyHTTPReconstructsIndexedOutput(t *testing.T) {
 		{"unfinished", []string{message, `data: {"type":"response.output_item.added","output_index":1}`, terminal}, false},
 		{"duplicate", []string{message, message, terminal}, false},
 		{"absent", []string{terminal}, false},
+		{"opaque_only", []string{`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"old"}}`, terminal}, false},
+		{"broken_call", []string{message, strings.Replace(call, "call_id", "missing", 1), terminal}, false},
 		{"oversized", []string{message, strings.Replace(call, "read", strings.Repeat("x", maxTranscriptBytes), 1), terminal}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

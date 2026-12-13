@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -150,5 +151,42 @@ func TestAccountPolicyWebsocketDeltaReplaysOnAllowance(t *testing.T) {
 	body := string(observed[1].payload)
 	if strings.Contains(body, "opaque-old") || strings.Contains(body, "previous_response_id") || strings.Contains(body, "fixture_filter") || !strings.Contains(body, "fixture final payload") || !strings.Contains(body, "original") || !strings.Contains(body, "result") || strings.Count(body, "fixture-call") != 2 {
 		t.Fatalf("unsafe replay payload: %s", body)
+	}
+}
+
+// A signed Claude thinking block would become encrypted_content in Codex.
+// Check the actual translated body and configured payload rules on the wire.
+func TestAccountPolicyClaudeThinkingMovePreservesCallPair(t *testing.T) {
+	h := newPolicyTransportHarness(t, nil)
+	_, install := configurePolicyBindings(t, h)
+	install()
+	headers := http.Header{"Session_id": {"claude-to-codex"}, "X-Claude-Code-Session-Id": {"claude-to-codex"}}
+	send := func(messages string) {
+		t.Helper()
+		status, body := h.httpRequest(t, "/v1/messages", `{"model":"gpt-5-codex","max_tokens":64,"messages":[`+messages+`]}`, headers)
+		if status != 200 {
+			t.Fatalf("messages failed: %d %s", status, body)
+		}
+	}
+	const first = `{"role":"user","content":"read"}`
+	send(first)
+	h.source.update(h.b, func(s *accountpolicy.Snapshot) { s.Buckets[1].UsedPercent = 100 })
+	signature := make([]byte, 73)
+	signature[0] = 0x80
+	for i := 9; i < len(signature); i++ {
+		signature[i] = byte(i + 1)
+	}
+	opaque := base64.RawURLEncoding.EncodeToString(signature)
+	send(first + `,{"role":"assistant","content":[{"type":"thinking","signature":"` + opaque + `","thinking":"private"},{"type":"tool_use","id":"call_pair","name":"read","input":{"path":"example"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_pair","content":"visible result"}]}`)
+	calls, _ := h.fixture.captured()
+	if len(calls) != 2 || calls[0].account != "b" || calls[1].account != "a" {
+		t.Fatalf("unexpected routing %+v", calls)
+	}
+	raw := calls[1].payload
+	input := gjson.GetBytes(raw, "input")
+	callID := input.Get(`#(type=="function_call").call_id`).String()
+	if callID == "" || input.Get(`#(type=="function_call_output").call_id`).String() != callID || !strings.Contains(input.Raw, "visible result") ||
+		strings.Contains(string(raw), opaque) || strings.Contains(input.Raw, "encrypted_content") || gjson.GetBytes(raw, "instructions").String() != "fixture final payload" {
+		t.Fatalf("unsafe translation %s", raw)
 	}
 }

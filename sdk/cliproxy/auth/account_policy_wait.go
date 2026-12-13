@@ -15,9 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
-const (
-	maxPolicyWaiters = 16
-)
+const maxPolicyWaiters = 16
 
 // One budget spans all pre-output attempts. No deadline is installed on an
 // upstream request, and the stream handoff ends acquisition permanently.

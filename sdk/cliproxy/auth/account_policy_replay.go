@@ -136,12 +136,26 @@ func (a *policyAcquisition) rememberHTTP(opts cliproxyexecutor.Options, complete
 		if !ok || !stateValuePresent(obj["type"]) || obj["status"] != nil && obj["status"] != "completed" {
 			return
 		}
+		switch obj["type"] {
+		case "message":
+			if !stateValuePresent(obj["content"]) {
+				return
+			}
+		case "function_call":
+			if !stateValuePresent(obj["call_id"]) || !stateValuePresent(obj["name"]) || obj["arguments"] == nil {
+				return
+			}
+		}
 	}
-	items, err := visibleItems(append(input, output...))
-	if err != nil || len(items) == 0 {
+	projected, err := visibleItems(output)
+	if err != nil || len(projected) == 0 {
 		return
 	}
-	visible, err := json.Marshal(items)
+	items, err := visibleItems(input)
+	if err != nil {
+		return
+	}
+	visible, err := json.Marshal(append(items, projected...))
 	if err == nil {
 		a.manager.codexReplay.put(key, visible)
 	}

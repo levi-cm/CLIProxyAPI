@@ -2,7 +2,6 @@ package auth
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"sync"
 
@@ -37,10 +36,11 @@ func (h *codexOpaqueHistory) completed(owner accountpolicybindings.Owner) []acco
 
 type opaqueSet map[accountpolicybindings.Fingerprint]bool
 
-func opaqueFingerprint(value any) accountpolicybindings.Fingerprint {
-	data, _ := json.Marshal(value)
-	sum := sha256.Sum256(data)
-	return accountpolicybindings.Fingerprint(sum[:16])
+func opaqueFingerprint(kind, field string, value any) accountpolicybindings.Fingerprint {
+	// Bind the field to its protocol role, including encrypted function args.
+	data, _ := json.Marshal([2]any{field, value})
+	summary := kind == "compaction" || kind == "compaction_summary" || kind == "context_compaction"
+	return accountpolicybindings.NewFingerprint(data, summary)
 }
 
 func verifiedOpaque(opts cliproxyexecutor.Options) opaqueSet {
@@ -67,7 +67,7 @@ func (h *codexOpaqueHistory) observe(opts cliproxyexecutor.Options, payload []by
 		h.owner = selection.owner
 		h.history = accountpolicybindings.History{}
 	}
-	for _, line := range bytes.Split(payload, []byte("\n")) {
+	for line := range bytes.SplitSeq(payload, []byte("\n")) {
 		raw := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:")))
 		obj := gjson.ParseBytes(raw)
 		switch obj.Get("type").String() {
@@ -85,7 +85,7 @@ func (h *codexOpaqueHistory) observeItem(item gjson.Result) {
 	for _, name := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
 		v := item.Get(name)
 		if v.Type == gjson.String && v.Str != "" || v.IsArray() {
-			h.history.Add(opaqueFingerprint(v.Value()))
+			h.history.Add(opaqueFingerprint(item.Get("type").String(), name, v.Value()))
 		}
 	}
 	for _, name := range []string{"content", "output"} {

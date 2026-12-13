@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -177,7 +178,21 @@ func (s *Store) LookupContinuation(key Key, parent string) (Owner, bool, bool, e
 // existing marker controls whether history needs filtering on rollback.
 type Fingerprint [16]byte
 
+// 48 such values fit in a single base64url-encoded v1 model field.
 const MaxFingerprints = 48
+
+// Reserve one tag bit to distinguish summaries from ordinary reasoning.
+// Keep the most recent compaction even after many more reasoning steps.
+func NewFingerprint(data []byte, summary bool) Fingerprint {
+	digest := sha256.Sum256(data)
+	f := Fingerprint(digest[:16])
+	f[0] &= 0x7f
+	if summary {
+		f[0] |= 0x80
+	}
+	return f
+}
+func (f Fingerprint) summary() bool { return f[0]&0x80 != 0 }
 
 type History struct {
 	Mixed    bool
@@ -191,7 +206,11 @@ func (h *History) Add(f Fingerprint) {
 		}
 	}
 	if len(h.Verified) == MaxFingerprints {
-		h.Verified = h.Verified[1:]
+		evict := 0
+		if h.Verified[0].summary() && !f.summary() && !slices.ContainsFunc(h.Verified[1:], Fingerprint.summary) {
+			evict = 1
+		}
+		h.Verified = slices.Delete(h.Verified, evict, evict+1)
 	}
 	h.Verified = append(h.Verified, f)
 }

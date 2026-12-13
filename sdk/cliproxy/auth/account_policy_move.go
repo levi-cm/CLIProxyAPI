@@ -149,7 +149,7 @@ outer:
 		kind, _ := item["type"].(string)
 		trusted := map[string]any{}
 		for _, field := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
-			if v := item[field]; v != nil && verified != nil && verified[opaqueFingerprint(v)] {
+			if v := item[field]; v != nil && verified != nil && verified[opaqueFingerprint(kind, field, v)] {
 				trusted[field] = v
 			}
 		}
