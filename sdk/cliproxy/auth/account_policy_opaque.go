@@ -104,3 +104,63 @@ func ProjectCodexInput(opts cliproxyexecutor.Options, body []byte) ([]byte, erro
 	}
 	return visibleCodexPayload(body, cliproxyexecutor.DownstreamWebsocket(a.ctx), verifiedOpaque(opts))
 }
+
+// A steered socket can carry several responses. Only output from a response
+// that actually completes can authorize replay. Match the executor's bounded
+// response window and ignore late completions for retired IDs.
+type duplexOpaqueResponses map[string]*codexOpaqueHistory
+
+func (pending duplexOpaqueResponses) observe(h *codexOpaqueHistory, opts cliproxyexecutor.Options, payload []byte, completed, incomplete bool) bool {
+	kind := gjson.GetBytes(payload, "type").String()
+	switch kind {
+	case "response.created", "response.output_item.done", "response.completed", "response.done",
+		"response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+	default:
+		// In particular, a rejected steer does not end its parent response.
+		return false
+	}
+	id := gjson.GetBytes(payload, "response.id").String()
+	if id == "" {
+		id = gjson.GetBytes(payload, "response_id").String()
+	}
+	if kind == "response.created" {
+		if id != "" && !incomplete && len(pending) < 16 && pending[id] == nil {
+			pending[id] = &codexOpaqueHistory{}
+		}
+		return false
+	}
+	// Upstream often omits response_id on output_item.done. Only associate
+	// such an item when exactly one response is active.
+	if id == "" && len(pending) == 1 && (kind == "response.output_item.done" || incomplete && kind != "error") {
+		for active := range pending {
+			id = active
+		}
+	}
+	turn := pending[id]
+	if turn == nil {
+		return false
+	}
+	if incomplete {
+		delete(pending, id)
+		return false
+	}
+	turn.observe(opts, payload)
+	if !completed || kind != "response.completed" && kind != "response.done" {
+		return false
+	}
+	delete(pending, id)
+	selection, ok := opts.Metadata[durableBindingSelectionKey].(durableSelection)
+	if !ok {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owner != selection.owner {
+		h.owner = selection.owner
+		h.history = accountpolicybindings.History{}
+	}
+	for _, fp := range turn.history.Verified {
+		h.history.Add(fp)
+	}
+	return true
+}

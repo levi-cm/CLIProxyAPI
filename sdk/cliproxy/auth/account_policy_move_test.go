@@ -319,3 +319,71 @@ func TestCodexPolicyHintAndOwnerOutputSurviveRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexPolicyMoveDuplexSteeredSuccessorPublishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, p, e := admissionFixture(t)
+		if err := admissionRequest(context.Background(), m, false, admissionOptions(`{"input":"initial"}`)); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx = cliproxyexecutor.WithWebsocketInput(cliproxyexecutor.WithDownstreamWebsocket(ctx), make(chan cliproxyexecutor.WebsocketInput))
+		opts := admissionOptions(moveInput)
+		a := m.codexAcquisition(ctx, []string{"codex"}, admissionModel, &opts)
+		original, _ := m.GetByID("a")
+		expected, _ := durableOwner(original)
+		a.expected = &expected
+		req := cliproxyexecutor.Request{Model: admissionModel, Payload: opts.OriginalRequest}
+		if moved, err := a.move(ctx, &req, &opts); !moved || err != nil {
+			t.Fatalf("move=%t err=%v", moved, err)
+		}
+		target, _ := m.GetByID("b")
+		if _, err := a.selector.pickVisible(ctx, "mixed", admissionModel, opts, []*Auth{target}, a); err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan cliproxyexecutor.StreamChunk)
+		stream := m.wrapStreamResult(ctx, target, "codex", admissionModel, admissionModel, nil, nil, ch, OAuthModelAliasResult{}, false, opts, 0)
+		send := func(raw string) {
+			t.Helper()
+			ch <- cliproxyexecutor.StreamChunk{Payload: []byte(raw), Incomplete: gjson.Get(raw, "type").String() == "response.incomplete"}
+			if got := <-stream.Chunks; string(got.Payload) != raw || got.Err != nil {
+				t.Fatalf("forwarded %+v", got)
+			}
+		}
+		send(`{"type":"response.created","response":{"id":"first"}}`)
+		send(`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"abandoned"}}`)
+		send(`{"type":"response.steer.accepted","steer":{"id":"s1","previous_response_id":"first"}}`)
+		send(`{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"steered"}}}`)
+		send(`{"type":"response.created","response":{"id":"second","previous_response_id":"first"}}`)
+		send(`{"type":"response.output_item.done","response_id":"second","item":{"type":"reasoning","encrypted_content":"verified-second"}}`)
+		send(`{"type":"response.completed","response":{"id":"first","status":"completed"}}`)
+		if got := admissionOwner(t, m, opts); got != "a" {
+			t.Fatalf("interrupted turn published %q", got)
+		}
+		send(`{"type":"response.completed","response":{"id":"second","status":"completed","output":[]}}`)
+		if got := admissionOwner(t, m, opts); got != "b" {
+			t.Fatalf("successor owner %q", got)
+		}
+		send(`{"type":"response.created","response":{"id":"third"}}`)
+		send(`{"type":"response.done","response":{"id":"third","status":"completed","output":[{"type":"compaction","encrypted_content":"verified-third"}]}}`)
+		cancel()
+		close(ch)
+		for range stream.Chunks {
+		}
+		restarted := NewEarliestDeadlineSelector(p, &FillFirstSelector{})
+		restarted.SetBindingAuthResolver(m.GetByID)
+		t.Cleanup(restarted.Stop)
+		m.SetSelector(restarted)
+		e.inspect = func(r cliproxyexecutor.Request, o cliproxyexecutor.Options) {
+			got := string(r.Payload)
+			if !acquisitionOf(o).visible || acquisitionOf(o).moving || !strings.Contains(got, "verified-second") || !strings.Contains(got, "verified-third") || strings.Contains(got, "abandoned") || strings.Contains(got, "opaque-old") {
+				t.Fatalf("reconnected history %s", got)
+			}
+		}
+		reconnect := admissionOptions(`{"input":[{"type":"reasoning","encrypted_content":"opaque-old"},{"type":"reasoning","encrypted_content":"abandoned"},{"type":"reasoning","encrypted_content":"verified-second"},{"type":"compaction","encrypted_content":"verified-third"},{"role":"user","content":"next"}]}`)
+		if err := admissionRequest(context.Background(), m, false, reconnect); err != nil || strings.Join(e.calls, ",") != "a,b" {
+			t.Fatalf("calls=%v err=%v", e.calls, err)
+		}
+	})
+}

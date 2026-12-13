@@ -165,6 +165,11 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		transcript.size = len(opts.OriginalRequest)
 		var sawCompleted bool
 		var sawIncomplete bool
+		a := acquisitionOf(opts)
+		var pending duplexOpaqueResponses
+		if a != nil && (a.moving || a.visible) && cliproxyexecutor.WebsocketInputFromContext(ctx) != nil {
+			pending = make(duplexOpaqueResponses)
+		}
 		forward := true
 		var rewriter *StreamRewriter
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
@@ -200,26 +205,30 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					return true
 				}
 			}
-			if chunk.Incomplete {
+			if chunk.Incomplete && pending == nil {
 				sawIncomplete = true
 			}
 			if len(chunk.Payload) == 0 {
+				if chunk.Incomplete {
+					clear(pending)
+				}
 				return true
 			}
-			a := acquisitionOf(opts)
-			if a != nil && (a.moving || a.visible) && !failed && !sawIncomplete {
+			if pending == nil && a != nil && (a.moving || a.visible) && !failed && !sawIncomplete {
 				a.opaque.observe(opts, chunk.Payload)
 			}
 			if cacheHTTP {
 				transcript.observe(chunk.Payload)
 			}
 			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
+			if pending != nil {
+				completedChunk = !failed && ctx.Err() == nil && pending.observe(&a.opaque, opts, chunk.Payload, completedChunk, incompleteChunk || chunk.Incomplete)
+			}
 			if completedChunk {
 				// A duplex stream outlives the turn and normally ends with
 				// cancellation. Publish the first validated completion while
 				// the socket is still open, without releasing its request lease.
-				if a != nil && (a.moving || a.visible) && !failed && !sawIncomplete && !incompleteChunk &&
-					cliproxyexecutor.WebsocketInputFromContext(ctx) != nil && m.Selector() == a.selector {
+				if pending != nil && m.Selector() == a.selector {
 					result := Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}
 					if a.moving && !sawCompleted {
 						a.selector.commitVisible(result, a)
@@ -237,7 +246,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				}
 				sawCompleted = true
 			}
-			if incompleteChunk {
+			if incompleteChunk && pending == nil {
 				sawIncomplete = true
 			}
 			payload := rewriteForceMappedStreamChunk(rewriter, chunk.Payload)
