@@ -288,6 +288,10 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if err != nil {
 		return err
 	}
+	// Resolve the plugin ID before anything is removed: a plugin that owns this
+	// file registers it under its own ID, and an identical re-upload leaves the
+	// file unchanged, so the watcher would never add that credential back.
+	pluginAuth := h.pluginReplacementAuth(dst, data)
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 	if errWrite := h.writeAuthFileBytes(dst, data, auth); errWrite != nil {
@@ -296,7 +300,11 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	// An upload for the same file replaces the old credential, as if it had been
 	// removed in the management UI first. Rebuild the record so it does not carry
 	// the removed credential's refresh schedule or runtime state.
-	if h.removeReplacedAuths(ctx, auth.ID, dst) {
+	if pluginAuth != nil {
+		// The plugin record is freshly parsed, so it carries no old runtime state.
+		h.removeReplacedAuths(ctx, pluginAuth.ID, dst)
+		auth = pluginAuth
+	} else if h.removeReplacedAuths(ctx, auth.ID, dst) {
 		if auth, err = h.buildAuthFromFileData(dst, data); err != nil {
 			return err
 		}
@@ -604,6 +612,44 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 	}
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
 	return auth, nil
+}
+
+// pluginReplacementAuth returns the record a plugin parses from an uploaded auth
+// file when the plugin owns that file as a single credential under its own ID
+// (not the file-name ID). It returns nil when no plugin handles the file, when
+// the plugin expands it into virtual auths (their source file manages them), or
+// when the plugin keeps the file-name ID, which the built-in record already uses.
+func (h *Handler) pluginReplacementAuth(path string, data []byte) *coreauth.Auth {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	host := h.pluginHost
+	cfg := h.cfg
+	h.mu.Unlock()
+	if host == nil || cfg == nil {
+		return nil
+	}
+	auths, errSynthesize := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
+		Config:           cfg,
+		AuthDir:          cfg.AuthDir,
+		Now:              time.Now(),
+		IDGenerator:      synthesizer.NewStableIDGenerator(),
+		PluginAuthParser: host,
+	}, path, data)
+	if errSynthesize != nil || len(auths) != 1 || auths[0] == nil || coreauth.IsPluginVirtualAuth(auths[0]) {
+		return nil
+	}
+	id := strings.TrimSpace(auths[0].ID)
+	if id == "" || id == h.authIDForPath(path) {
+		return nil
+	}
+	auth := auths[0].Clone()
+	auth.ID = id
+	if strings.TrimSpace(auth.FileName) == "" {
+		auth.FileName = filepath.Base(path)
+	}
+	return auth
 }
 
 func (h *Handler) upsertAuthRecord(ctx context.Context, auth *coreauth.Auth) error {

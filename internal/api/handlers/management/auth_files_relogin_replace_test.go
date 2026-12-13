@@ -11,7 +11,9 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const reloginTestFileName = "claude-user@example.com.json"
@@ -193,5 +195,114 @@ func TestRemoveReplacedAuths_KeepsPluginVirtualAuths(t *testing.T) {
 	}
 	if _, ok := manager.GetByID(virtual.ID); !ok {
 		t.Fatal("plugin virtual auth is gone")
+	}
+}
+
+// reloginPluginAuthProvider owns "custom-plugin" auth files and registers each
+// one as a single credential under its own account ID, not the file name.
+type reloginPluginAuthProvider struct{ id string }
+
+func (p reloginPluginAuthProvider) Identifier() string { return "custom-plugin" }
+
+func (p reloginPluginAuthProvider) ParseAuth(_ context.Context, req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, error) {
+	return pluginapi.AuthParseResponse{Handled: true, Auth: pluginapi.AuthData{
+		Provider:    "custom-plugin",
+		ID:          p.id,
+		FileName:    req.FileName,
+		Label:       "plugin account",
+		StorageJSON: req.RawJSON,
+		Metadata:    map[string]any{"type": "custom-plugin"},
+	}}, nil
+}
+
+func (reloginPluginAuthProvider) StartLogin(context.Context, pluginapi.AuthLoginStartRequest) (pluginapi.AuthLoginStartResponse, error) {
+	return pluginapi.AuthLoginStartResponse{}, nil
+}
+
+func (reloginPluginAuthProvider) PollLogin(context.Context, pluginapi.AuthLoginPollRequest) (pluginapi.AuthLoginPollResponse, error) {
+	return pluginapi.AuthLoginPollResponse{}, nil
+}
+
+func (reloginPluginAuthProvider) RefreshAuth(context.Context, pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
+	return pluginapi.AuthRefreshResponse{}, nil
+}
+
+// A byte-identical re-upload of a plugin-owned file must keep the plugin's
+// credential ID registered: the watcher skips the unchanged file, so the upload
+// itself has to put the replacement back under that ID.
+func TestWriteAuthFile_IdenticalReuploadKeepsPluginCredentialID(t *testing.T) {
+	const fileName = "custom-plugin.json"
+	const pluginID = "custom-plugin-account-1"
+	authDir := t.TempDir()
+	path := filepath.Join(authDir, fileName)
+	data := []byte(`{"type":"custom-plugin","token":"same"}`)
+	if errWrite := os.WriteFile(path, data, 0o600); errWrite != nil {
+		t.Fatalf("write plugin credential: %v", errWrite)
+	}
+
+	host := pluginhost.New()
+	host.RegisterPluginForTest("custom-plugin", pluginapi.Plugin{
+		Capabilities: pluginapi.Capabilities{AuthProvider: reloginPluginAuthProvider{id: pluginID}},
+	})
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandler(&config.Config{AuthDir: authDir}, "", manager)
+	h.SetPluginHost(host)
+	ctx := context.Background()
+
+	// The watcher registered the file under the plugin's ID, and it is failing.
+	existing := &coreauth.Auth{
+		ID:       pluginID,
+		Provider: "custom-plugin",
+		FileName: fileName,
+		Status:   coreauth.StatusActive,
+		Attributes: map[string]string{
+			coreauth.AttributePath:          path,
+			coreauth.AttributeSource:        path,
+			coreauth.AttributeSourceBackend: coreauth.AuthSourceFile,
+		},
+		Metadata: map[string]any{"type": "custom-plugin"},
+	}
+	if _, errRegister := manager.Register(ctx, existing); errRegister != nil {
+		t.Fatalf("register plugin credential: %v", errRegister)
+	}
+	failing, _ := manager.GetByID(pluginID)
+	failing = failing.Clone()
+	failing.Status = coreauth.StatusError
+	failing.Unavailable = true
+	failing.LastError = &coreauth.Error{Code: "unauthorized", Message: "unauthorized", HTTPStatus: 401}
+	failing.NextRefreshAfter = time.Now().Add(24 * time.Hour)
+	if _, errUpdate := manager.Update(ctx, failing); errUpdate != nil {
+		t.Fatalf("update plugin credential: %v", errUpdate)
+	}
+	before, _ := manager.GetByID(pluginID)
+
+	if errWrite := h.writeAuthFile(ctx, fileName, data); errWrite != nil {
+		t.Fatalf("writeAuthFile: %v", errWrite)
+	}
+
+	after, ok := manager.GetByID(pluginID)
+	if !ok {
+		t.Fatalf("plugin credential %q is gone after an identical re-upload", pluginID)
+	}
+	if after.RegistrationEpoch <= before.RegistrationEpoch {
+		t.Fatalf("registration epoch = %d, want a fresh registration after %d", after.RegistrationEpoch, before.RegistrationEpoch)
+	}
+	if after.Status != coreauth.StatusActive || after.Unavailable || after.LastError != nil {
+		t.Fatalf("state = status %q unavailable %v lastErr %v, want a clean active credential", after.Status, after.Unavailable, after.LastError)
+	}
+	if !after.NextRefreshAfter.IsZero() && !after.NextRefreshAfter.Before(before.NextRefreshAfter) {
+		t.Fatalf("next refresh = %v, want the old schedule %v dropped", after.NextRefreshAfter, before.NextRefreshAfter)
+	}
+	if _, ok := manager.GetByID(fileName); ok {
+		t.Fatalf("upload registered the file-name ID %q instead of the plugin ID", fileName)
+	}
+	atPath := 0
+	for _, auth := range manager.List() {
+		if auth != nil && sameAuthFilePath(authAttribute(auth, "path"), path) {
+			atPath++
+		}
+	}
+	if atPath != 1 {
+		t.Fatalf("credentials registered for %s = %d, want exactly the plugin credential", fileName, atPath)
 	}
 }
