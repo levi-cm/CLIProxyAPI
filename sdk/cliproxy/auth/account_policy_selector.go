@@ -642,6 +642,11 @@ func (r *deadlineRankingSelector) PickParent(ctx context.Context, provider, mode
 // Replayability is a positive check of self-contained input, plus explicit
 // rejection of account-local lineage anywhere in the payload. No replay occurs here.
 func policyRequestReplayable(ctx context.Context, opts cliproxyexecutor.Options) bool {
+	// Expanding a parent ID locally does not make an incremental request
+	// an opportunity to migrate away from a healthy owner.
+	if a := acquisitionOf(opts); a != nil && a.replayingHTTP && !a.moving {
+		return false
+	}
 	if cliproxyexecutor.DownstreamWebsocket(ctx) {
 		return false
 	}

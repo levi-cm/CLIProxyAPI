@@ -173,9 +173,19 @@ func ResetPendingOrAvailable(snapshot Snapshot, settings Settings, now time.Time
 		if !usableCredit(c, settings, now) {
 			continue
 		}
-		if c.ExpiresAt != nil && (inExpiryGuard(c, settings, now) || naturalWeeklyReset(snapshot, now).After(*c.ExpiresAt)) ||
-			c.ExpiresAt == nil && settings.Automation == "auto_all_saved" && snapshot.InventoryComplete && snapshot.AvailableCredits > settings.SavedCreditReserve {
+		// Match the controller's window and reserve requirements. A short
+		// window alone does not permit early weekly redemption.
+		if inExpiryGuard(c, settings, now) && coveredUsed(snapshot) {
 			return true
+		}
+		if weeklyExhausted(snapshot) {
+			if c.ExpiresAt != nil && naturalWeeklyReset(snapshot, now).After(*c.ExpiresAt) {
+				return true
+			}
+			if c.ExpiresAt == nil && settings.Automation == "auto_all_saved" && snapshot.InventoryComplete &&
+				snapshot.AvailableCredits > settings.SavedCreditReserve && CreditState(snapshot, "", settings, now).State != CreditStateCredits {
+				return true
+			}
 		}
 	}
 	return false

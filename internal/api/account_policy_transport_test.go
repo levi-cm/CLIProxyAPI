@@ -72,6 +72,7 @@ type policyTransportObservation struct {
 	transport string
 	path      string
 	payload   []byte
+	turnState string
 }
 
 type policyTransportFixture struct {
@@ -89,10 +90,10 @@ func (f *policyTransportFixture) captured() ([]policyTransportObservation, int) 
 	return append([]policyTransportObservation(nil), f.observations...), f.upgrades
 }
 
-func (f *policyTransportFixture) record(account, transport, path string, body []byte) {
+func (f *policyTransportFixture) record(account, transport string, r *http.Request, body []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.observations = append(f.observations, policyTransportObservation{account, transport, path, append([]byte(nil), body...)})
+	f.observations = append(f.observations, policyTransportObservation{account, transport, r.URL.Path, append([]byte(nil), body...), r.Header.Get("X-Codex-Turn-State")})
 }
 
 func policyTransportEvents(account string, payload []byte) []string {
@@ -138,7 +139,7 @@ func (f *policyTransportFixture) serve(t *testing.T, w http.ResponseWriter, r *h
 			if errRead != nil {
 				return
 			}
-			f.record(account, "websocket", r.URL.Path, payload)
+			f.record(account, "websocket", r, payload)
 			for _, event := range policyTransportEvents(account, payload) {
 				if errWrite := conn.WriteMessage(websocket.TextMessage, []byte(event)); errWrite != nil {
 					return
@@ -151,7 +152,7 @@ func (f *policyTransportFixture) serve(t *testing.T, w http.ResponseWriter, r *h
 		t.Errorf("read fixture request: %v", errRead)
 		return
 	}
-	f.record(account, "http", r.URL.Path, body)
+	f.record(account, "http", r, body)
 	if strings.HasSuffix(r.URL.Path, "/compact") {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"id":"compact_%s","object":"response.compaction","output":[],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}`, account)

@@ -197,6 +197,7 @@ func (a *policyAcquisition) restoreHTTP(req *cliproxyexecutor.Request, opts *cli
 		}
 	}
 	req.Payload, opts.OriginalRequest = payload, full
+	a.replayingHTTP = true
 	return nil
 }
 

@@ -25,6 +25,7 @@ type policyAcquisition struct {
 	ctx             context.Context
 	moving, visible bool
 	published       bool
+	replayingHTTP   bool
 	expected        *accountpolicybindings.Owner
 	manager         *Manager
 	selector        *EarliestDeadlineSelector
@@ -152,7 +153,7 @@ func (a *policyAcquisition) block(c policyCandidate, settings accountpolicy.Sett
 			b.reason, b.observe = "credit_balance_unverified", true
 		}
 		b.next = accountpolicy.AllowanceRenewal(snapshot, canonicalModelKey(c.model), settings, now)
-		b.observe = b.observe || accountpolicy.ResetPendingOrAvailable(snapshot, settings, now) || b.next.IsZero()
+		b.observe = b.observe || accountpolicy.ResetPendingOrAvailable(snapshot, settings, now) || b.next.IsZero() && credit.State != accountpolicy.CreditStateFloorReached
 		return b
 	}
 	blocked, reason, next := isAuthBlockedForModel(c.auth, c.model, now)
