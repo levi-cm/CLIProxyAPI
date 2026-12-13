@@ -200,7 +200,7 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 				cfg.CodexResponseSteering = true
 				exec := NewCodexWebsocketsExecutor(cfg)
 				exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
-				credential := &auth.Auth{ID: "replay-account", Provider: "codex", Attributes: map[string]string{"api_key": "test", "base_url": upstream.URL, "websockets": "true"}}
+				credential := &auth.Auth{ID: "replay-account", Metadata: map[string]any{"account_id": "replay-account"}, Provider: "codex", Attributes: map[string]string{"api_key": "test", "base_url": upstream.URL, "websockets": "true"}}
 				model := "gpt-6-astra"
 				request := func(session string) []byte {
 					metadata, _ := json.Marshal(map[string]string{"session_id": session})
@@ -210,7 +210,7 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 				first, rejected := request("first"), request("rejected")
 				opts := core.Options{SourceFormat: translator.FromString("claude"), Metadata: map[string]any{core.ExecutionSessionMetadataKey: t.Name()}}
 				for _, session := range []string{"first", "rejected", "unrelated"} {
-					scope := "claude:" + session + ":agent:main"
+					scope := codexOwnerReplayKey(credential, "claude:"+session+":agent:main")
 					if !internalcache.CacheCodexReasoningReplayItem(model, scope, []byte(`{"type":"reasoning","summary":[],"encrypted_content":"`+encrypted+`"}`)) {
 						t.Fatal("cache seed failed")
 					}
@@ -231,11 +231,11 @@ func TestCodexDuplexLaterInvalidSignatureClearsReplay(t *testing.T) {
 					}
 					if event == "response.failed" || event == "error" {
 						failed = true
-						if _, ok := internalcache.GetCodexReasoningReplayItem(model, "claude:rejected:agent:main"); ok {
+						if _, ok := internalcache.GetCodexReasoningReplayItem(model, codexOwnerReplayKey(credential, "claude:rejected:agent:main")); ok {
 							t.Error("rejected scope retained invalid reasoning")
 						}
 						for _, session := range []string{"first", "unrelated"} {
-							if _, ok := internalcache.GetCodexReasoningReplayItem(model, "claude:"+session+":agent:main"); !ok {
+							if _, ok := internalcache.GetCodexReasoningReplayItem(model, codexOwnerReplayKey(credential, "claude:"+session+":agent:main")); !ok {
 								t.Errorf("cleared unrelated scope %s", session)
 							}
 						}

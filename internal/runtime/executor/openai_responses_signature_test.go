@@ -524,7 +524,7 @@ func TestSanitizeOpenAIResponsesReasoningEncryptedContent_StripsRouterSuffixOnNo
 			cliproxyexecutor.ExecutionSessionMetadataKey: "test-channel-switch",
 		},
 	}
-	injected, _, errReplay := applyCodexReasoningReplayCacheRequired(context.Background(), "claude", replayReq, replayOpts, replayReq.Payload)
+	injected, _, errReplay := replayCodexReasoning(context.Background(), codexReasoningReplayScopeFromRequest(context.Background(), "claude", replayReq, replayOpts, replayReq.Payload), replayReq.Payload)
 	if errReplay != nil {
 		t.Fatalf("applyCodexReasoningReplayCacheRequired error = %v", errReplay)
 	}
