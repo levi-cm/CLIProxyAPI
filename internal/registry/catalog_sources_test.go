@@ -125,3 +125,53 @@ func TestCatalogRefreshKeepsLastValidData(t *testing.T) {
 		t.Fatal("invalid catalog changed data")
 	}
 }
+
+// A catalog that cannot be fetched at startup (for example, the router booted
+// before the network after a power cut) must be retried with a short backoff,
+// not only after the regular refresh interval.
+func TestCatalogRefreshRetriesFailuresWithBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fetches atomic.Int32
+	published := make(chan string, 1)
+	waits := make(chan time.Duration, 4)
+	fire := make(chan time.Time)
+	u := &catalogUpdater{
+		fetch: func(context.Context, string) ([]byte, error) {
+			if fetches.Add(1) <= 2 {
+				return nil, errors.New("offline")
+			}
+			return []byte("remote"), nil
+		},
+		publish: func(data []byte) ([]string, error) { published <- string(data); return nil, nil },
+		after: func(d time.Duration) <-chan time.Time {
+			waits <- d
+			return fire
+		},
+	}
+	expectWait := func(want time.Duration) {
+		t.Helper()
+		select {
+		case got := <-waits:
+			if got != want {
+				t.Fatalf("next refresh in %v, want %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no refresh scheduled, want %v", want)
+		}
+	}
+	u.configure(ctx, "remote")
+	expectWait(catalogRetryDelay)
+	fire <- time.Time{}
+	expectWait(2 * catalogRetryDelay)
+	fire <- time.Time{}
+	select {
+	case got := <-published:
+		if got != "remote" {
+			t.Fatalf("published %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("catalog not published after recovery")
+	}
+	expectWait(ModelsRefreshInterval)
+}

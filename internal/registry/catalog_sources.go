@@ -16,6 +16,12 @@ import (
 
 const embeddedCatalogSource = "embed"
 
+// catalogRetryDelay is the first retry after a failed refresh. It doubles up to
+// ModelsRefreshInterval, so a process that starts before the network is up
+// (for example after a power cut) replaces the embedded fallback within
+// minutes instead of serving it until the next regular refresh.
+const catalogRetryDelay = 30 * time.Second
+
 // catalogUpdater serializes source changes with publication, not network I/O.
 // Cancellation saves work; the generation check also protects against readers
 // that finish after cancellation (including local file reads).
@@ -28,6 +34,8 @@ type catalogUpdater struct {
 	parentDone <-chan struct{}
 	fetch      func(context.Context, string) ([]byte, error)
 	publish    func([]byte) ([]string, error)
+	// after schedules the next refresh; nil means time.After. Tests replace it.
+	after func(time.Duration) <-chan time.Time
 }
 
 func (u *catalogUpdater) configure(ctx context.Context, source string) {
@@ -49,44 +57,57 @@ func (u *catalogUpdater) configure(ctx context.Context, source string) {
 		return
 	}
 	generation := u.generation
+	after := u.after
+	if after == nil {
+		after = time.After
+	}
 	go func() {
-		u.refresh(refreshCtx, source, generation)
+		ok := u.refresh(refreshCtx, source, generation)
 		if source == embeddedCatalogSource {
 			return
 		}
-		ticker := time.NewTicker(ModelsRefreshInterval)
-		defer ticker.Stop()
+		retry := catalogRetryDelay
 		for {
+			wait := ModelsRefreshInterval
+			if ok {
+				retry = catalogRetryDelay
+			} else {
+				wait = retry
+				retry = min(retry*2, ModelsRefreshInterval)
+			}
 			select {
 			case <-refreshCtx.Done():
 				return
-			case <-ticker.C:
-				u.refresh(refreshCtx, source, generation)
+			case <-after(wait):
+				ok = u.refresh(refreshCtx, source, generation)
 			}
 		}
 	}()
 }
 
-func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) {
+// refresh reports false when the catalog could not be fetched or was rejected,
+// so the caller retries sooner than the regular refresh interval.
+func (u *catalogUpdater) refresh(ctx context.Context, source string, generation uint64) bool {
 	data, errFetch := u.fetch(ctx, source)
 	if errFetch != nil {
 		if ctx.Err() == nil {
 			log.Warn("model catalog refresh failed; keeping last valid catalog")
 		}
-		return
+		return false
 	}
 	u.mu.Lock()
 	if generation != u.generation || ctx.Err() != nil {
 		u.mu.Unlock()
-		return
+		return true
 	}
 	changed, errPublish := u.publish(data)
 	u.mu.Unlock()
 	if errPublish != nil {
 		log.Warn("model catalog rejected; keeping last valid catalog")
-		return
+		return false
 	}
 	notifyModelRefresh(changed)
+	return true
 }
 
 func readCatalogSource(ctx context.Context, source string) ([]byte, error) {
