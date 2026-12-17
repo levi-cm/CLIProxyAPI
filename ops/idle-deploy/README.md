@@ -173,7 +173,10 @@ outage budget during preparation with `--outage-budget SECONDS` (at most 90).
 Such a release keeps a fixed 35-second rollback reserve, waits that long for a
 recovering original, measures rehearsal startups up to 45 seconds, and can only
 be deployed by this interrupt controller; the idle and maintenance modes reject
-any budget above 40 seconds.
+any budget above 40 seconds. Its full fixture cutover cycle gives the candidate
+the same window this controller grants (`validate_interrupt_timing`, 55 seconds
+at budget 90) and requires a fixture interruption below the budget minus 10
+seconds; the idle modes keep the fixed 15-second window and 30-second limit.
 
 Only the idle window, capture evidence and zero-activity/connection requirements
 are removed. Everything else is the unchanged cutover: container, candidate,
