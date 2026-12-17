@@ -14,9 +14,17 @@ import prepare
 
 class FixtureCycleCleanupTests(unittest.TestCase):
     def run_cycles(self, fail_startup=False, stop_timeout=False, verify_timeout=False, still_active=None,
-                   gate_error=None, old_running=False, rm_fails=(), inspect_timeout=False, rm_timeout=False):
+                   gate_error=None, old_running=False, rm_fails=(), inspect_timeout=False, rm_timeout=False,
+                   cycle_kwargs=None):
         calls = []
         state = {}
+        manifests = []
+        real_atomic = prepare.atomic
+
+        def record_atomic(path, value):
+            if Path(path).name == 'release.json':
+                manifests.append(value)
+            return real_atomic(path, value)
 
         def fake_run(args, timeout=8, check=True):
             args = [str(a) for a in args]
@@ -74,10 +82,13 @@ class FixtureCycleCleanupTests(unittest.TestCase):
                     patch('prepare.startup', side_effect=fake_startup), \
                     patch('prepare.inspect', return_value={'State': {'Pid': 41}}), \
                     patch('prepare.time.monotonic', side_effect=itertools.count(0, 50)), \
-                    patch('prepare.time.sleep'), \
+                    patch('prepare.time.sleep') as sleep, \
+                    patch('prepare.atomic', side_effect=record_atomic), \
                     patch('sys.stderr'):
                 with self.assertRaises(RuntimeError) as raised:
-                    prepare.full_cycles(directory, fixture, 'tok', 'img', 'c' * 40, 'old-img', 'o' * 40, original=b'original\n')
+                    prepare.full_cycles(directory, fixture, 'tok', 'img', 'c' * 40, 'old-img', 'o' * 40, original=b'original\n',
+                                        **(cycle_kwargs or {}))
+        self.manifests, self.sleeps = manifests, sleep.call_count
         error = raised.exception
         notes = getattr(error, '__notes__', [])
         return calls, str(error), notes[0] if notes else '', writes, state
@@ -85,6 +96,18 @@ class FixtureCycleCleanupTests(unittest.TestCase):
     @staticmethod
     def index(calls, prefix):
         return [i for i, c in enumerate(calls) if c[:len(prefix)] == prefix]
+
+    def test_interrupt_window_reaches_manifest_and_deadline(self):
+        # The fake clock advances 50s per read: the fixed 35s deadline (15s + 20s)
+        # polls zero times, an interrupt window of 55s (75s deadline) polls once.
+        _, error, _, _, _ = self.run_cycles()
+        self.assertIn('fixture cutover/watchdog cycle exceeded budget', error)
+        self.assertEqual(self.manifests[0]['fixture_candidate_budget'], 15)
+        idle_sleeps = self.sleeps
+        _, error, _, _, _ = self.run_cycles(cycle_kwargs={'candidate_budget': 55, 'interruption_limit': 80})
+        self.assertIn('fixture cutover/watchdog cycle exceeded budget', error)
+        self.assertEqual(self.manifests[0]['fixture_candidate_budget'], 55)
+        self.assertEqual(self.sleeps - idle_sleeps, 1)
 
     def test_units_stopped_and_verified_then_rules_then_config_and_containers(self):
         calls, error, note, writes, state = self.run_cycles()

@@ -216,8 +216,11 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     if interrupt_budget:
         # Recovery waits for an original that may repeat an interrupted import.
         timing['rollback_wait']=INTERRUPT_ROLLBACK_RESERVE-timing['stop']-2
-    check(**timing)
-    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config)
+    candidate_budget=check(**timing)
+    # An interrupting cutover rehearses the candidate window the real cutover
+    # grants (interrupt.py); the idle modes keep the fixed 15-second window.
+    cycle_budget=candidate_budget if interrupt_budget else 15
+    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10)
     timing['recovery_total']=cycles['recovery_seconds']
     check(**timing)
     compose=compose_path(directory,token,old['Image'],image_id,original_config,staged)
@@ -395,7 +398,7 @@ def teardown_fixture_cycles(cycles,host_port,created,clients,fixture,original):
     return problems
 
 
-def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None):
+def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None,candidate_budget=15,interruption_limit=30):
     created=[];reports=[];clients=[];cycles={}
     # Reserve an otherwise unused host port. Host gate code is exercised exactly,
     # but no production listener port is ever included in the host fixture rules.
@@ -416,12 +419,13 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
                 write_in_place(fixture/'config.yaml',original);(cycle/'config.before').write_bytes(original)
             if staged is not None:(cycle/'config.after').write_bytes(staged)
             unit='cliproxy-idle-fixture-worker-'+label
-            manifest={'token':label,'retire_idle_clients':retire_idle_clients,'fixture_repo':str(fixture),'service_name':service,'watcher_unit':unit,'old_id':old,'candidate_id':next_id,'old_pid':info['State']['Pid'],'old_commit':old_commit,'candidate_commit':commit,'candidate_image_id':image,'ports':[8317],'host_ports':[host_port],'fixture_candidate_budget':5 if forced else 15,'force_watchdog':forced,'timing':{'rollback':8},'config.yaml_sha256':digest(fixture/'config.yaml'),'.env_sha256':digest(fixture/'.env')}
+            manifest={'token':label,'retire_idle_clients':retire_idle_clients,'fixture_repo':str(fixture),'service_name':service,'watcher_unit':unit,'old_id':old,'candidate_id':next_id,'old_pid':info['State']['Pid'],'old_commit':old_commit,'candidate_commit':commit,'candidate_image_id':image,'ports':[8317],'host_ports':[host_port],'fixture_candidate_budget':5 if forced else candidate_budget,'force_watchdog':forced,'timing':{'rollback':8},'config.yaml_sha256':digest(fixture/'config.yaml'),'.env_sha256':digest(fixture/'.env')}
             if staged is not None:manifest['config_after_sha256']=hashlib.sha256(staged).hexdigest()
             atomic(cycle/'release.json',manifest)
             cycles[label]=(old,[old,next_id])
             run(['systemd-run','--quiet','--collect','--unit',unit,'/usr/bin/python3',Path(__file__).parent/'main.py','fixture-worker','--release',cycle/'release.json'],timeout=4)
-            deadline=time.monotonic()+35
+            # 20 seconds beyond the candidate window for commit or rescue and ungating.
+            deadline=time.monotonic()+candidate_budget+20
             while time.monotonic()<deadline:
                 journal=cycle/'transaction.json'
                 if journal.exists():
@@ -430,7 +434,7 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
                 time.sleep(.1)
             else:raise RuntimeError('complete fixture cutover/watchdog cycle exceeded budget')
             if data['phase']!=('rolled_back' if forced else 'committed'):raise RuntimeError('fixture cycle took an unexpected recovery path')
-            if data['interruption_seconds']>=30:raise RuntimeError('fixture cycle left insufficient 40-second margin')
+            if data['interruption_seconds']>=interruption_limit:raise RuntimeError('fixture cycle left insufficient outage-budget margin')
             # A committed cycle serves the staged config; a rollback restored the original bytes.
             if staged is not None and (fixture/'config.yaml').read_bytes()!=(original if forced else staged):raise RuntimeError('fixture cycle did not stage or restore configuration exactly')
             gate=Gates(label,[8317],info['State']['Pid'],[host_port])
