@@ -327,6 +327,25 @@ func checkSystemInstructionsWithSigningMode(payload []byte, strictMode bool, cch
 
 // isClaudeFable51Model reports whether the model is specifically Fable 5.1 / Mythos 5.1,
 // matching native Claude Code 2.1.258 family/major/minor checks (AFo = {major:5, minor:1}).
+// claudeOpusCloakFallback returns the refusal fallback the cloak adds for an
+// Opus model, or "" when it adds none. Opus 5.5 matches native Claude Code;
+// Opus 5.6 uses claude-opus-5-5, the closest of its permitted fallback models
+// (claude-opus-5-5, claude-opus-5, claude-opus-4-8).
+func claudeOpusCloakFallback(model string) string {
+	switch {
+	case isClaudeOpus55Model(model):
+		return "claude-opus-4-8"
+	case isClaudeOpus56Model(model):
+		return "claude-opus-5-5"
+	default:
+		return ""
+	}
+}
+
+func claudeFallbacksJSON(model string) []byte {
+	return []byte(`[{"model":"` + model + `"}]`)
+}
+
 func isClaudeFable51Model(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	for _, target := range []string{"fable-5-1", "fable-5.1", "mythos-5-1", "mythos-5.1"} {
@@ -1130,8 +1149,8 @@ func reconcileClaudeCodeFableModelAfterPayload(
 		switch {
 		case isClaudeFable51Model(currentModel):
 			wantFallback = "claude-opus-5"
-		case isClaudeOpus55Model(currentModel):
-			wantFallback = "claude-opus-4-8"
+		default:
+			wantFallback = claudeOpusCloakFallback(currentModel)
 		}
 		if gjson.GetBytes(body, "fallbacks.0.model").String() != wantFallback {
 			body, _ = sjson.DeleteBytes(body, "fallbacks")
@@ -1183,8 +1202,8 @@ func reconcileClaudeCodeFableModelAfterPayload(
 		return body
 	}
 
-	if isClaudeOpus55Model(currentModel) && !gjson.GetBytes(body, "fallbacks").Exists() && !payloadTouchedFallbacks {
-		body, _ = sjson.SetRawBytes(body, "fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
+	if fallback := claudeOpusCloakFallback(currentModel); fallback != "" && !gjson.GetBytes(body, "fallbacks").Exists() && !payloadTouchedFallbacks {
+		body, _ = sjson.SetRawBytes(body, "fallbacks", claudeFallbacksJSON(fallback))
 	}
 	thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))
 	thinkingActive := thinkingType == "adaptive" || thinkingType == "enabled"
@@ -1848,8 +1867,8 @@ func applyCloakingInternal(
 	// In native Claude Code 2.1.258, claude-fable-5-1 requests carry:
 	// "fallbacks": [{"model": "claude-opus-5"}]
 	model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "model").String()))
-	if isClaudeOpus55Model(model) && !isProbeOrHelper && !gjson.GetBytes(payload, "fallbacks").Exists() {
-		payload, _ = sjson.SetRawBytes(payload, "fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
+	if fallback := claudeOpusCloakFallback(model); fallback != "" && !isProbeOrHelper && !gjson.GetBytes(payload, "fallbacks").Exists() {
+		payload, _ = sjson.SetRawBytes(payload, "fallbacks", claudeFallbacksJSON(fallback))
 	}
 	if isClaudeFable51Model(model) && !isProbeOrHelper {
 		if !gjson.GetBytes(payload, "fallbacks").Exists() {

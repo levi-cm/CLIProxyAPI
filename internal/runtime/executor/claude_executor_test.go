@@ -5799,6 +5799,8 @@ func TestApplyCloaking_Opus55FallbackOnlyForUnconfirmedClients(t *testing.T) {
 		{name: "native Opus 5.5 stays untouched", payload: `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"test"}]}`, confirmed: true},
 		{name: "caller fallback takes precedence", payload: `{"model":"claude-opus-5-5","fallbacks":[{"model":"claude-sonnet-5"}],"messages":[{"role":"user","content":"test"}]}`, wantModel: "claude-sonnet-5"},
 		{name: "other model does not inherit fallback", payload: `{"model":"claude-opus-5","messages":[{"role":"user","content":"test"}]}`},
+		{name: "non-native Opus 5.6", payload: `{"model":"claude-opus-5-6","messages":[{"role":"user","content":"test"}]}`, wantModel: "claude-opus-5-5"},
+		{name: "Sonnet 5.6 gets no fallback", payload: `{"model":"claude-sonnet-5-6","messages":[{"role":"user","content":"test"}]}`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body, cloaked, err := applyCloaking(context.Background(), cfg, auth, []byte(tt.payload), "sk-ant-oat-opus55-test", tt.confirmed, true)
@@ -5881,6 +5883,7 @@ func TestClaudeOpus55FallbackReconcilesAfterModelOverride(t *testing.T) {
 		{name: "switch to Sonnet", body: `{"model":"claude-sonnet-5","fallbacks":[{"model":"claude-opus-4-8"}],"system":[{"type":"text","text":"billing"}]}`},
 		{name: "switch to Fable", body: `{"model":"claude-fable-5-1","fallbacks":[{"model":"claude-opus-4-8"}],"system":[{"type":"text","text":"billing"}]}`, wantFallback: "claude-opus-5"},
 		{name: "same Opus", body: string(cloaked), wantFallback: "claude-opus-4-8"},
+		{name: "switch to Opus 5.6", body: `{"model":"claude-opus-5-6","fallbacks":[{"model":"claude-opus-4-8"}],"system":[{"type":"text","text":"billing"}]}`, wantFallback: "claude-opus-5-5"},
 		{name: "Opus probe", body: string(cloaked), probe: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10352,7 +10355,7 @@ func runClaudeExecutorCapture(t *testing.T, cfg *config.Config, cloakMode string
 }
 
 func TestClaudeExecutor_PreservedThinkingReplayInjectsDropBlock(t *testing.T) {
-	for _, model := range []string{"claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2", "claude-fable-5-2[1m]"} {
+	for _, model := range []string{"claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2", "claude-fable-5-2[1m]", "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-6[1m]"} {
 		t.Run(model, func(t *testing.T) {
 			seenBody, seenHeaders := runClaudeExecutorCapture(t, nil, "", false, model, preservedThinkingReplayPayload(model))
 			if got := gjson.GetBytes(seenBody, "thinking.block_binding.prefix_mismatch_behavior").String(); got != "drop_block" {
@@ -10537,5 +10540,44 @@ func TestClaudeExecutor_PayloadFilterRemovesPreservedThinkingInjection(t *testin
 	seenBody, _ := runClaudeExecutorCapture(t, cfg, "", false, "claude-haiku-5-5", preservedThinkingReplayPayload("claude-haiku-5-5"))
 	if gjson.GetBytes(seenBody, "thinking.block_binding").Exists() {
 		t.Fatalf("payload filter must remove injected block_binding: %s", seenBody)
+	}
+}
+
+func TestClaude56ModelFamilies(t *testing.T) {
+	for _, tt := range []struct {
+		model                             string
+		opus56, sonnet56, sonnet5, opus55 bool
+	}{
+		{model: "claude-opus-5-6", opus56: true},
+		{model: "claude-opus-5.6", opus56: true},
+		{model: "claude-opus-5-6[1m]", opus56: true},
+		{model: "anthropic/claude-opus-5-6", opus56: true},
+		{model: "claude-sonnet-5-6", sonnet56: true},
+		{model: "claude-sonnet-5-6-20261221", sonnet56: true},
+		{model: "claude-sonnet-5", sonnet5: true},
+		{model: "claude-sonnet-5-20260401", sonnet5: true},
+		{model: "claude-opus-5-5", opus55: true},
+		{model: "claude-opus-5-60"},
+	} {
+		if got := isClaudeOpus56Model(tt.model); got != tt.opus56 {
+			t.Errorf("isClaudeOpus56Model(%q) = %v", tt.model, got)
+		}
+		if got := isClaudeSonnet56Model(tt.model); got != tt.sonnet56 {
+			t.Errorf("isClaudeSonnet56Model(%q) = %v", tt.model, got)
+		}
+		if got := isClaudeSonnet5Model(tt.model); got != tt.sonnet5 {
+			t.Errorf("isClaudeSonnet5Model(%q) = %v", tt.model, got)
+		}
+		if got := isClaudeOpus55Model(tt.model); got != tt.opus55 {
+			t.Errorf("isClaudeOpus55Model(%q) = %v", tt.model, got)
+		}
+	}
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		if !isClaudePreservedThinkingModel(model) || !claudeModelUsesProgressDisplay(model) || !claudeModelHasPerTurnEffort(model) || !claudeModelHasPerTurnTiming(model) {
+			t.Errorf("%s is missing a 5.6 capability", model)
+		}
+		if claudeThinkingTypeAcceptsBlockBinding(model, "enabled") {
+			t.Errorf("%s must not bind enabled thinking", model)
+		}
 	}
 }
