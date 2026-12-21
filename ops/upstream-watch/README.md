@@ -419,7 +419,9 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
    - **Single flight:** no `cliproxy-idle-deploy-*` or `cliproxy-idle-watchdog-*`
      unit may be active, and no release may be waiting. Never stop or replace a
      release someone else launched. If one exists, report it and stop.
-   - **Build** as a `systemd-run` unit, because unused images may be pruned and T3
+   - **Build** on Ryzen 9 when it is online and the build harness admits the job
+     (see "Remote builds" in `AGENTS.md`); otherwise locally,
+     as a `systemd-run` unit, because unused images may be pruned and T3
      restarts kill background shells:
      `docker build -t cli-proxyapi-fork:upstream-<sha8> --label org.opencontainers.image.revision=<sha> --build-arg COMMIT=<sha> --build-arg VERSION=<ver> --build-arg BUILD_DATE=<iso> .`
    - **Prepare:** `sudo -n python3 ops/idle-deploy/main.py prepare --image ... --commit <full sha> --retire-idle-clients`.
