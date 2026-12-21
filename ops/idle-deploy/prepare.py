@@ -71,6 +71,38 @@ def copy_sources(fixture):
     # Flush the fixture copy now: otherwise its writeback stalls Docker's
     # metadata fsync and the bounded container create below times out.
     run(['sync','-f',str(fixture/STATE_SOURCE)],timeout=state_limit)
+    settle_fixture_state(fixture/STATE_SOURCE)
+
+
+# The copy above floods the disk, and a rehearsal start right after it reads a
+# cold state tree on a saturated disk. A real cutover reads production state
+# that the running writer keeps hot. Before any timed start, wait (bounded) for
+# disk pressure to settle and read the fixture state once, so rehearsals measure
+# a comparable warm start. Every timing limit and validation stays unchanged.
+SETTLE_MAX_SECONDS=240
+SETTLE_IO_SOME_AVG10=10.0
+
+
+def io_pressure_avg10(path='/proc/pressure/io'):
+    try:
+        for line in Path(path).read_text().splitlines():
+            if line.startswith('some '):
+                return float(dict(f.split('=') for f in line.split()[1:])['avg10'])
+    except (OSError,ValueError,KeyError):return None
+    return None
+
+
+def settle_fixture_state(state,deadline_seconds=SETTLE_MAX_SECONDS,pressure=io_pressure_avg10,sleep=time.sleep,clock=time.monotonic):
+    deadline=clock()+deadline_seconds
+    for path in sorted(state.rglob('*')):
+        if clock()>=deadline:break
+        if path.is_file() and not path.is_symlink():
+            with path.open('rb') as handle:
+                while handle.read(1<<20) and clock()<deadline:pass
+    while clock()<deadline:
+        value=pressure()
+        if value is None or value<SETTLE_IO_SOME_AVG10:return
+        sleep(2)
 
 
 def fixture_container(fixture,name,image,command=None):
