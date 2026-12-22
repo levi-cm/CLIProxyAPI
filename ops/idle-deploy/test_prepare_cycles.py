@@ -13,6 +13,9 @@ import prepare
 
 
 class FixtureCycleCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.startup_limits = []
+
     def run_cycles(self, fail_startup=False, stop_timeout=False, verify_timeout=False, still_active=None,
                    gate_error=None, old_running=False, rm_fails=(), inspect_timeout=False, rm_timeout=False,
                    cycle_kwargs=None):
@@ -54,6 +57,7 @@ class FixtureCycleCleanupTests(unittest.TestCase):
             return cid
 
         def fake_startup(container, commit, limit=16):
+            self.startup_limits.append(limit)
             if fail_startup:
                 raise RuntimeError('isolated startup exceeded budget; automatic deployment is blocked')
             return 1.0, {}
@@ -96,6 +100,14 @@ class FixtureCycleCleanupTests(unittest.TestCase):
     @staticmethod
     def index(calls, prefix):
         return [i for i, c in enumerate(calls) if c[:len(prefix)] == prefix]
+
+    def test_old_router_start_uses_given_startup_limit(self):
+        self.startup_limits = []
+        self.run_cycles()
+        self.assertEqual(self.startup_limits, [16])
+        self.startup_limits = []
+        self.run_cycles(cycle_kwargs={'candidate_budget': 55, 'interruption_limit': 80, 'startup_limit': 45})
+        self.assertEqual(self.startup_limits, [45])
 
     def test_interrupt_window_reaches_manifest_and_deadline(self):
         # The fake clock advances 50s per read: the fixed 35s deadline (15s + 20s)

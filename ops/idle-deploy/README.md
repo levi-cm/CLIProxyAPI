@@ -178,6 +178,15 @@ the same window this controller grants (`validate_interrupt_timing`, 55 seconds
 at budget 90) and requires a fixture interruption below the budget minus 10
 seconds; the idle modes keep the fixed 15-second window and 30-second limit.
 
+The serving router saves its open history segment indexes only on a clean stop,
+which the cutover performs before the candidate starts. The fixture is copied
+mid-uptime, so `prepare` first starts the current image once on it, untimed (up
+to 180 seconds), and stops it the way the cutover does; the timed starts then
+see the state the cutover hands over (`handover_start_seconds` in
+`rehearsal.json`). The original router's start in each full fixture cycle is
+setup, not outage, and uses the same 16- or 45-second startup limit as the
+timed starts.
+
 Only the idle window, capture evidence and zero-activity/connection requirements
 are removed. Everything else is the unchanged cutover: container, candidate,
 config/.env, rehearsal and controller identity; measured timing budget;

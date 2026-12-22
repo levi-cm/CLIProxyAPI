@@ -136,6 +136,23 @@ def stop(container,state):
     return time.monotonic()-start
 
 
+# The serving router saves its open history segment indexes only on a clean
+# stop, and the cutover stops it cleanly before the candidate starts. A copy
+# taken mid-uptime lacks those saves, so its first start rebuilds them. Replay
+# that stop on the copied state, untimed, so the timed starts see the state the
+# cutover hands over.
+HANDOVER_LIMIT_SECONDS=180
+
+
+def handover_stop(fixture,name,old_image,old_commit,before,created,original_config,
+                  create=fixture_container,start=startup,halt=stop):
+    write_in_place(fixture/'config.yaml',original_config)
+    c=create(fixture,name,old_image);created.append(c)
+    elapsed,_=start(c,old_commit,HANDOVER_LIMIT_SECONDS);writers(fixture/STATE_SOURCE,True)
+    preserve_owners(before,fixture/STATE_SOURCE);halt(c,fixture/STATE_SOURCE)
+    return round(elapsed,3)
+
+
 def gate_rehearsal(container,token):
     """Reject a new socket while an established HTTP socket stays usable."""
     pid=inspect(container)['State']['Pid'];tag='cliproxy-fixture-'+token
@@ -224,6 +241,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     atomic(directory/'old-container.json',old)
     before=owners(fixture/'account-policy-state');created=[];results=[];max_stop=.1
     try:
+        handover_seconds=handover_stop(fixture,'cliproxy-idle-fixture-'+token+'-handover',old['Image'],old_commit,before,created,original_config)
         for kind,img,sha in [('candidate',image_id,commit),('rollback',old['Image'],old_commit)]:
             # The candidate starts on the staged configuration, the original on its own.
             write_in_place(fixture/'config.yaml',staged if kind=='candidate' and staged is not None else original_config)
@@ -252,11 +270,11 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     # An interrupting cutover rehearses the candidate window the real cutover
     # grants (interrupt.py); the idle modes keep the fixed 15-second window.
     cycle_budget=candidate_budget if interrupt_budget else 15
-    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10)
+    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10,startup_limit=limit)
     timing['recovery_total']=cycles['recovery_seconds']
     check(**timing)
     compose=compose_path(directory,token,old['Image'],image_id,original_config,staged)
-    atomic(directory/'rehearsal.json',{'results':results,'timing':timing,'complete_cycles':cycles,'compose_path':compose,'fixture_only':True,'candidate_image_id':image_id,'old_image_id':old['Image'],'removed_stale_runner_containers':removed})
+    atomic(directory/'rehearsal.json',{'results':results,'handover_start_seconds':handover_seconds,'timing':timing,'complete_cycles':cycles,'compose_path':compose,'fixture_only':True,'candidate_image_id':image_id,'old_image_id':old['Image'],'removed_stale_runner_containers':removed})
     old_again=inspect('cli-proxy-api')
     if old_again['Id']!=old['Id'] or old_again['State']['StartedAt']!=old['State']['StartedAt']:raise RuntimeError('production changed during rehearsal')
     source=Path(__file__).parent
@@ -430,7 +448,8 @@ def teardown_fixture_cycles(cycles,host_port,created,clients,fixture,original):
     return problems
 
 
-def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None,candidate_budget=15,interruption_limit=30):
+def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None,candidate_budget=15,interruption_limit=30,startup_limit=16):
+    # The old router's start only sets up the cycle; it is not part of the outage.
     created=[];reports=[];clients=[];cycles={}
     # Reserve an otherwise unused host port. Host gate code is exercised exactly,
     # but no production listener port is ever included in the host fixture rules.
@@ -441,7 +460,7 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
         for forced in (False,True):
             label=token+('f' if forced else 's');cycle=directory/('forced-cycle' if forced else 'success-cycle');cycle.mkdir(mode=0o700)
             service='cliproxy-idle-fixture-'+label+'-old'
-            old=fixture_container(fixture,service,old_image);created.append(old);startup(old,old_commit)
+            old=fixture_container(fixture,service,old_image);created.append(old);startup(old,old_commit,startup_limit)
             next_id=fixture_container(fixture,'cliproxy-idle-fixture-'+label+'-next',image,['/bin/sleep','60'] if forced else None);created.append(next_id)
             info=inspect(old)
             client=idle_fixture_client(info['State']['Pid']) if retire_idle_clients else None
