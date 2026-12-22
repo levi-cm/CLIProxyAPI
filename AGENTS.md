@@ -5,9 +5,17 @@ Go 1.26+ proxy server providing OpenAI/Gemini/Claude/Codex compatible APIs with 
 ## Repository
 - GitHub: https://github.com/router-for-me/CLIProxyAPI
 
+## Branches
+- GitHub and local keep exactly four branches (operator, 2026-12-22):
+  - `main`: the production line. It holds only deployed or deploy-approved code, plus ops tooling and docs.
+  - `develop`: the next general features and fixes, based on `main`.
+  - `develop-routing`: the stall-free Codex routing and renewal-sharing release, kept apart because it changes protected routing paths.
+  - `kubernetes-experimental`: the two-site failover lab. Never deployed.
+- Short-lived topic branches are allowed while work is in progress. Merge them into one of the four and delete them afterwards. Never push them unless the operator asks.
+
 ## Deployment
-- After verifying changes and receiving the user's explicit go-ahead, prepare and launch the automatic idle deployment using `ops/idle-deploy/README.md`. Keep the idle, active-request, state-preservation, and rollback safeguards enabled.
-- Standing exception (operator, 2026-11-15, extended 2026-11-18 and 2026-11-27): the daily upstream watch may act without a fresh go-ahead, strictly under `ops/upstream-watch/README.md`. Protected routing paths hard-block every deploy, and full gates plus Codex approval are required. Launches go only through this runner.
+- The production router is built and deployed from the `main` branch, checked out in `.worktrees/usage-split-20261111`. After verifying changes and receiving the user's explicit go-ahead, prepare and launch the automatic idle deployment using `.worktrees/usage-split-20261111/ops/idle-deploy/README.md`. Keep the idle, active-request, state-preservation, and rollback safeguards enabled.
+- Standing exception (operator, 2026-11-15, extended 2026-11-18 and 2026-11-27): the daily upstream watch may act without a fresh go-ahead, strictly under `.worktrees/usage-split-20261111/ops/upstream-watch/README.md`. Protected routing paths hard-block every deploy, and full gates plus Codex approval are required. Launches go only through this runner.
   - Class A/B upstream fixes: idle `main.py launch --now`.
   - New Codex/Claude model support: catalog refresh, Codex client upgrade, and class M fixes.
   - Advisor switch to the newer model of the same family: `prepare --config` limited to `subagent-advisor.models`.
@@ -18,6 +26,14 @@ Go 1.26+ proxy server providing OpenAI/Gemini/Claude/Codex compatible APIs with 
 - All agents route their model traffic through this proxy, so the launching agent will lose its connection during the cutover. The runner is a detached systemd unit with an independent watchdog and must never depend on the launching agent staying alive.
 - Dry runs must exercise the same compose path: the production compose files under a separate project and spare ports (`main.py compose-dryrun`, also part of `prepare`), proving the container reaches State `running` and serves.
 - Remote builds (operator, 2026-12-21): build and test on Ryzen 9 whenever it is online and `performance-overview/scripts/build.py --host ryzen9` admits the job; otherwise build locally as before. Setup: checkout `~/projects/CLIProxyAPI` (sync the deploy branch with a `git bundle` streamed over `device-ssh run`, then check out the exact commit), Go 1.26.10 in `~/.local/opt/go-1.26.10` (`PATH=$HOME/.local/opt/go-1.26.10/bin:$PATH GOTOOLCHAIN=local`), modules in `~/go/pkg/mod`, base images `golang:1.26-bookworm` and `debian:bookworm` pulled. Pass `--revision <full sha>`; the harness puts `GOCACHE`/`TMPDIR` in the `/run/buildram` tmpfs. Release images: run the unchanged `docker build` (same tag, revision label and build args) there under `build.py --jobs 16` (the Dockerfile's `go-limited.sh` uses half of Ryzen 9's 32 threads), stream `docker save` back and `docker load` it on this host, and confirm `org.opencontainers.image.revision` equals the commit before `prepare`. The image path is not yet validated end to end: verify it on first use.
+
+## Project file organization
+
+- Keep everything owned by this CLIProxyAPI project inside `/DATA/AppData/CLIProxyAPI` or its subdirectories. Do not create project files in sibling folders, elsewhere under `/home/levi`, or in `/tmp`.
+- This includes isolated checkouts and Git worktrees, project-specific tools and toolchains, configuration, credentials, durable state, logs, caches, test fixtures, temporary files, build outputs, downloads, reports, screenshots, archives, and backups. Shared system tools and their system-managed files remain in their normal locations.
+- Use appropriate subfolders instead of cluttering the project root: `.worktrees/` for isolated worktrees, `.tmp/` for scratch files and temporary fixture state, `output/` for generated artifacts, `docs/` for documentation and reports, and `scripts/` for reusable helpers. Keep generated files, credentials, state, and nested worktrees excluded from Git and Docker build contexts as appropriate.
+- Keep project-specific toolchains in `.tools/`. Set `TMPDIR=/DATA/AppData/CLIProxyAPI/.tmp` for project build and test processes so their generated scratch files stay inside the project as well.
+- This location rule does not authorize moving active production files or changing live paths. Before relocating existing files, check references, mounts, services, and ownership; preserve zero downtime, streams, WebSockets, credentials, durable conversation bindings, and automatic refills. Keep development and fixture state separate from production state, and never start a second production-state writer.
 
 ## Commands
 ```bash

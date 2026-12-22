@@ -22,6 +22,11 @@ auths
 logs
 conv
 config.yaml
+.env
+.env.*
+docker-compose.override.yml
+plugins
+static
 
 # Development/editor
 bin
@@ -39,6 +44,9 @@ bin
 .junie
 .worktrees
 ops-state
+.tools
+.tmp
+output
 .bmad
 _bmad
 _bmad-output

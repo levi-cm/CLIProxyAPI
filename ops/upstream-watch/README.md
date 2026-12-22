@@ -412,7 +412,7 @@ Compare the client statuses since the deploy with `weekly_batch.baseline`.
 6. **Deploy A or B (idle cutover).**
    - **Deploy commit:** the served commit, plus the reviewed fix, plus only the
      commits listed in `state.json` `approved_to_ride`. Never ship anything in
-     `pending_unapproved`. If the production branch `feat/usage-split-scheduler`
+     `pending_unapproved`. If the production branch `main`
      carries unapproved commits, build from the worktree above instead: the
      served commit plus cherry-picks. Afterwards, rebase the pending commits onto
      the new production commit for later approval.
