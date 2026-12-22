@@ -389,7 +389,8 @@ func responsesWebsocketErrorStatus(errMsg *interfaces.ErrorMessage) int {
 // shouldExposeResponsesUpstreamError reports whether a terminal upstream error
 // must reach the downstream client.
 //
-// Request-shape failures, permanent auth failures, and terminal 429 quota or
+// Request-shape failures, permanent auth failures, policy refusals because every
+// account is out of allowance until a known time, and terminal 429 quota or
 // model-cooldown failures (where credential failover has already exhausted all
 // eligible candidates) are exposed so the client can surface the final error
 // instead of reconnecting in a loop. Transient credential and transport failures
@@ -398,7 +399,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if errMsg == nil {
 		return false
 	}
-	if coreauth.IsCapacityError(errMsg.Error) || coreauth.IsTerminalAuthError(errMsg.Error) {
+	if coreauth.IsCapacityError(errMsg.Error) || coreauth.IsTerminalAuthError(errMsg.Error) || coreauth.IsAllowanceExhaustedError(errMsg.Error) {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)

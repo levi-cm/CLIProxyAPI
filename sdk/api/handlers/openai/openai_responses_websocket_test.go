@@ -2760,6 +2760,32 @@ func TestShouldExposeResponsesUpstreamError(t *testing.T) {
 	}
 }
 
+// A policy refusal because every account is out of allowance reaches the client
+// with its message and Retry-After instead of a silent close and reconnect.
+func TestResponsesWebsocketExposesAllowanceExhaustion(t *testing.T) {
+	err := coreauth.NewAllowanceExhaustedError("no account has allowance left until 2026-12-18 21:27 UTC; retry after then", 90*time.Minute)
+	errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: err}
+	if !shouldExposeResponsesUpstreamError(errMsg) {
+		t.Fatal("allowance exhaustion closes silently")
+	}
+	if shouldExposeResponsesUpstreamError(&interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: errors.New("no account satisfies account policy")}) {
+		t.Fatal("generic 503 became exposed")
+	}
+	payload, errBuild := buildResponsesWebsocketErrorPayload(errMsg)
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	if got := gjson.GetBytes(payload, "status").Int(); got != http.StatusServiceUnavailable {
+		t.Fatalf("status %d: %s", got, payload)
+	}
+	if got := gjson.GetBytes(payload, "headers.Retry-After").String(); got != "5400" {
+		t.Fatalf("Retry-After %q: %s", got, payload)
+	}
+	if !strings.Contains(string(payload), "no account has allowance left until 2026-12-18 21:27 UTC") {
+		t.Fatalf("message missing: %s", payload)
+	}
+}
+
 // TestResponsesUpstreamErrorBodyDrivesExposure pins that the error body, not the
 // attached status, decides whether a request-shape failure is exposed. Codex
 // reports the same cyber_policy rejection as 400 on the stream error path and as

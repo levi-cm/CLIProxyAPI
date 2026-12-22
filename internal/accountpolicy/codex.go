@@ -307,7 +307,7 @@ func (c *CodexClient) Discover(ctx context.Context, id Identity) (snapshot Snaps
 	if snapshot.WritesDisabled {
 		snapshot.LastError = "account_identity_unverified"
 	}
-	addLimit := func(scope, model string, limit *codexLimit) error {
+	addLimit := func(name, scope, model string, limit *codexLimit) error {
 		if limit == nil {
 			return nil
 		}
@@ -326,25 +326,26 @@ func (c *CodexClient) Discover(ctx context.Context, id Identity) (snapshot Snaps
 			if window.UsedPercent == nil || window.Duration == nil || window.ResetAt == nil || *window.Duration <= 0 || *window.ResetAt <= 0 || *window.UsedPercent < 0 || *window.UsedPercent > 100 {
 				return codexError("usage_schema_changed")
 			}
-			snapshot.Buckets = append(snapshot.Buckets, Bucket{Scope: scope, Model: model, DurationSeconds: *window.Duration, UsedPercent: *window.UsedPercent, Allowed: limit.Allowed, ResetAt: time.Unix(*window.ResetAt, 0).UTC(), ObservedAt: now, Source: "codex_usage"})
+			snapshot.Buckets = append(snapshot.Buckets, Bucket{Scope: scope, Model: model, DurationSeconds: *window.Duration, UsedPercent: *window.UsedPercent, Allowed: limit.Allowed, ResetAt: time.Unix(*window.ResetAt, 0).UTC(), ObservedAt: now, Source: "codex_usage", Limit: name})
 		}
 		return nil
 	}
-	if errLimit := addLimit("ordinary", "", usage.RateLimit); errLimit != nil {
+	if errLimit := addLimit("rate_limit", "ordinary", "", usage.RateLimit); errLimit != nil {
 		return snapshot, errLimit
 	}
 	ordinaryKnown := len(snapshot.Buckets) > 0
-	for _, additional := range usage.Additional {
+	for i, additional := range usage.Additional {
 		if additional.Scope == "" || additional.Name == "" {
 			return snapshot, codexError("usage_schema_changed")
 		}
-		if errLimit := addLimit(additional.Scope, additional.Model, additional.Limit); errLimit != nil {
+		// The position keeps entries apart: names need not be unique.
+		if errLimit := addLimit("additional:"+strconv.Itoa(i)+":"+additional.Name, additional.Scope, additional.Model, additional.Limit); errLimit != nil {
 			return snapshot, errLimit
 		}
 	}
 	for _, review := range []*codexLimit{usage.CodeReview, usage.CodeReviewPlural} {
 		if review != nil {
-			if errLimit := addLimit("code_review", "", review); errLimit != nil {
+			if errLimit := addLimit("code_review", "code_review", "", review); errLimit != nil {
 				return snapshot, errLimit
 			}
 			break
