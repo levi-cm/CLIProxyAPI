@@ -16,7 +16,8 @@ func (g *CodexCapacityReplayGuard) Observe(payload []byte) {
 		return
 	}
 	switch gjson.GetBytes(payload, "type").String() {
-	case "response.created", "response.in_progress", "response.queued", "rate_limits.updated", "error", "response.failed":
+	case "response.created", "response.in_progress", "response.queued", "rate_limits.updated", "error", "response.failed",
+		"codex.rate_limits", "codex.response.metadata", "response.metadata":
 	default:
 		g.unsafe = true
 	}

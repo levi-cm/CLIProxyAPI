@@ -28,26 +28,64 @@ func policyContinuationCategory(opts cliproxyexecutor.Options) string {
 			return "execution_metadata." + key
 		}
 	}
+	codex := acquisitionOf(opts) != nil
+	if codex {
+		for name, values := range opts.Headers {
+			if len(values) > 0 && values[0] != "" && (strings.EqualFold(name, "X-Codex-Turn-State") || strings.EqualFold(name, "X-Codex-Routing-Hint") && !modelRoutingHint(values[0])) {
+				return "codex_header"
+			}
+		}
+	}
 	var root map[string]any
 	if json.Unmarshal(opts.OriginalRequest, &root) != nil {
 		return ""
 	}
-	if category := responseContinuationCategory(root); category != "" {
+	if category := responseContinuationCategory(root, codex); category != "" {
 		return category
 	}
 	// Some Responses transports wrap create parameters in response. This is a
 	// single protocol envelope, not a recursive walk through application data.
 	if kind, _ := root["type"].(string); kind == "response.create" || kind == "response.append" {
 		if response, ok := root["response"].(map[string]any); ok {
-			return responseContinuationCategory(response)
+			return responseContinuationCategory(response, codex)
 		}
 	}
 	return ""
 }
 
+// Codex attaches a model and optional service tier to ordinary first turns.
+// Unrecognized hints remain conservative, as do all turn-state values.
+func modelRoutingHint(value any) bool {
+	hint, _ := value.(string)
+	parts := strings.Split(hint, ";")
+	if len(parts) > 2 {
+		return false
+	}
+	for i, part := range parts {
+		key, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || v == "" || strings.ContainsAny(v, "=, \t\n\r") || i == 0 && key != "model" || i == 1 && key != "tier" {
+			return false
+		}
+	}
+	return true
+}
+
 func stateValuePresent(v any) bool { return v != nil && v != "" }
 
-func responseContinuationCategory(root map[string]any) string {
+func responseContinuationCategory(root map[string]any, codex bool) string {
+	if codex {
+		if stateValuePresent(root["parent_response_id"]) {
+			return "parent_response_id"
+		}
+		for _, field := range []string{"client_metadata", "metadata"} {
+			fields, _ := root[field].(map[string]any)
+			for _, name := range []string{"x-codex-turn-state", "x-codex-routing-hint", "turn_state"} {
+				if stateValuePresent(fields[name]) && (name != "x-codex-routing-hint" || !modelRoutingHint(fields[name])) {
+					return "codex_metadata"
+				}
+			}
+		}
+	}
 	if reasoning, ok := root["reasoning"].(map[string]any); ok {
 		for _, key := range []string{"encrypted_content", "encrypted_reasoning"} {
 			if stateValuePresent(reasoning[key]) {
@@ -68,6 +106,9 @@ func responseContinuationCategory(root map[string]any) string {
 			if !ok {
 				continue
 			}
+			if codex && opaqueCodexItem(item) {
+				return "codex_encrypted_item"
+			}
 			if category := continuationItemCategory(item); category != "" {
 				return category
 			}
@@ -86,6 +127,26 @@ func responseContinuationCategory(root map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func opaqueCodexItem(item map[string]any) bool {
+	if item["type"] == "thinking" && stateValuePresent(item["signature"]) || item["type"] == "redacted_thinking" {
+		return true
+	}
+	for _, name := range []string{"encrypted_content", "encrypted_reasoning", "encrypted_function_args"} {
+		if stateValuePresent(item[name]) {
+			return true
+		}
+	}
+	for _, key := range []string{"content", "output"} {
+		parts, _ := item[key].([]any)
+		for _, part := range parts {
+			if obj, ok := part.(map[string]any); ok && opaqueCodexItem(obj) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func continuationItemCategory(item map[string]any) string {
@@ -213,7 +274,7 @@ func (s *EarliestDeadlineSelector) ownerCreditTarget(ctx context.Context, provid
 	s.mu.Lock()
 	idle := s.idle
 	s.mu.Unlock()
-	if pinned == "" && parent == "" && s.policy.Settings().Affinity == "deadline_at_boundary" && policyCreditRequestReplayable(ctx, opts) && idle != nil && idle(owner.ID) {
+	if acquisitionOf(opts) == nil && pinned == "" && parent == "" && s.policy.Settings().Affinity == "deadline_at_boundary" && policyCreditRequestReplayable(ctx, opts) && idle != nil && idle(owner.ID) {
 		return target, nil
 	}
 	s.decision(owner, provider, model, ownerOnCreditsCode, ownerEvaluation, false)
@@ -294,8 +355,16 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 		turn := opts
 		turn.OriginalRequest = frame
 		err = m.codexDuplexCreditConflict(ctx, model, turn, owner)
+		if _, replay := err.(*fullInputRequired); replay {
+			return fullInputFrame()
+		}
 		if refusal := CodexCreditOwnerConflict(err); refusal != nil {
 			logPolicyRejection(ctx, model, turn, refusal)
+			if a := acquisitionOf(opts); a != nil && (a.moving || a.canMove(ctx, opts)) {
+				// The active socket may still own another response. Reject just
+				// this unsent frame and ask Codex to retry with full input.
+				return fullInputFrame()
+			}
 			return json.Marshal(map[string]any{
 				"type": "error", "status": refusal.HTTPStatus,
 				"error": map[string]string{"type": "invalid_request_error", "code": refusal.Code, "message": refusal.Message},
@@ -305,30 +374,46 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 	})
 }
 
+func fullInputFrame() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"type": "error", "status": http.StatusBadRequest,
+		"error": map[string]string{"type": "invalid_request_error", "code": "previous_response_not_found", "param": "previous_response_id", "message": "Resend full input on a new connection to select an eligible account."},
+	})
+}
+
 func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) error {
 	policy, ok := m.Selector().(*EarliestDeadlineSelector)
-	if !ok || !policy.codexCreditPolicyEnabled() {
-		return nil
-	}
-	// Only an owner spending credits or at its floor needs the fleet scan.
-	if state := policy.ownerCreditState(owner.ID, owner, model); state != accountpolicy.CreditStateCredits && state != accountpolicy.CreditStateFloorReached {
+	if !ok || policy.policy == nil || !policy.policy.Settings().Enabled {
 		return nil
 	}
 	m.mu.RLock()
 	current := m.auths[owner.ID]
-	if m.selector != policy || current == nil || current.Provider != "codex" || current.RegistrationEpoch != owner.RegistrationEpoch {
+	if m.selector != policy || current == nil || current.Disabled || current.Status == StatusDisabled || current.Provider != "codex" || current.RegistrationEpoch != owner.RegistrationEpoch {
 		m.mu.RUnlock()
-		return nil
+		return &fullInputRequired{}
 	}
-	available := m.codexCreditAlternativesLocked(ctx, model, owner.ID, opts, nil, policy.now())
-	available = append(available, current.Clone())
+	current = current.Clone()
 	m.mu.RUnlock()
-
-	if err := policy.rejectOwnerCreditFloor(ctx, model, opts, owner.ID, owner); err != nil {
+	// Evaluate the current quota and controls even if the credit observation
+	// is unknown or spending is disabled. A socket is not a lasting admission.
+	if err := policy.rejectOwnerCreditFloor(ctx, model, opts, current.ID, current); err != nil {
 		return err
 	}
-	eligible, evaluations, _ := policy.evaluate("mixed", model, available)
-	return policy.rejectOwnerCredits(ctx, "mixed", model, opts, owner, eligible, evaluations)
+	_, evaluations, _ := policy.evaluate("mixed", model, []*Auth{current})
+	if !evaluations[current.ID].Eligible {
+		return &fullInputRequired{}
+	}
+	if !evaluations[current.ID].Credits {
+		return nil
+	}
+	m.mu.RLock()
+	available := m.codexCreditAlternativesLocked(ctx, model, current.ID, opts, nil, policy.now())
+	m.mu.RUnlock()
+	eligible, evaluations, _ := policy.evaluate("mixed", model, append(available, current))
+	if !evaluations[current.ID].Eligible {
+		return &fullInputRequired{}
+	}
+	return policy.rejectOwnerCredits(ctx, "mixed", model, opts, current, eligible, evaluations)
 }
 
 func policyDiagnosticHash(value string) string {

@@ -106,6 +106,38 @@ func TestAccountPolicyPartialSettingsAndInvalidPatch(t *testing.T) {
 	}
 }
 
+func TestAccountPolicyEqualRenewalPatch(t *testing.T) {
+	r, service := policyTestRouter(t, true)
+	body := `{"equal_renewal":{"enabled":false,"window_hours":24,"lead_hours":168,"slack_points":1.5}}`
+	if w := policyRequest(r, http.MethodPatch, "/settings", body, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated patch returned %d", w.Code)
+	}
+	patch := func(body string, status int) {
+		t.Helper()
+		w := policyRequest(r, http.MethodPatch, "/settings", body, "operator-test")
+		if w.Code != status {
+			t.Fatalf("patch %s returned %d: %s", body, w.Code, w.Body.String())
+		}
+	}
+	patch(body, http.StatusOK)
+	patch(`{"equal_renewal":{"lead_hours":0}}`, http.StatusOK)
+	want := accountpolicy.EqualRenewalSettings{Enabled: false, WindowHours: 24, LeadHours: 0, SlackPoints: 1.5}
+	for _, change := range []string{
+		`"enabled":null`, `"enabled":"false"`, `"unknown":1`,
+		`"window_hours":0`, `"window_hours":25`, `"window_hours":1.5`,
+		`"lead_hours":-1`, `"lead_hours":169`, `"slack_points":-0.1`, `"slack_points":100.1`,
+	} {
+		patch(`{"equal_renewal":{`+change+`}}`, http.StatusBadRequest)
+	}
+	w := policyRequest(r, http.MethodGet, "/accounts", "", "operator-test")
+	var response struct {
+		Settings accountpolicy.Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK || response.Settings.EqualRenewal != want || service.Settings().EqualRenewal != want {
+		t.Fatalf("settings round trip: %v %d %s", err, w.Code, w.Body.String())
+	}
+}
+
 func TestAccountPolicyObservationOnlySettingsPatchPreservesRoutingOff(t *testing.T) {
 	r, service := policyTestRouter(t, true)
 	w := policyRequest(r, http.MethodPatch, "/settings", `{"enabled":false,"observations_enabled":true}`, "operator-test")

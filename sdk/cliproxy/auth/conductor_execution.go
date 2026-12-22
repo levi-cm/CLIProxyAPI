@@ -148,7 +148,11 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var lastErr error
 	var preferredUpstreamErr error
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
-	for attempt := 0; ; attempt++ {
+	acquire := m.codexAcquisition(ctx, normalized, retryModel, &opts)
+	if errReplay := acquire.restoreHTTP(&req, &opts); errReplay != nil {
+		return cliproxyexecutor.Response{}, errReplay
+	}
+	for attempt := 0; ; {
 		roundAttempted := make(map[string]struct{})
 		roundOpts := withAttemptedAuthTracker(opts, roundAttempted)
 		resp, errExec := m.executeMixedOnce(ctx, normalized, req, roundOpts, maxRetryCredentials, attempt, defaultRequestRetry)
@@ -161,11 +165,17 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		if hasUpstreamExecutionAttempt(errExec) {
 			preferredUpstreamErr = errExec
 		}
+		if retry, terminal := acquire.recover(ctx, &req, &opts, errExec); terminal != nil {
+			return cliproxyexecutor.Response{}, terminal
+		} else if retry {
+			continue
+		}
 		lastErr = errExec
 		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errExec, attempt, normalized, retryModel, maxWait, -1, defaultRequestRetry, roundAttempted)
 		if !shouldRetry {
 			break
 		}
+		attempt++
 		if errWait := waitForCooldown(ctx, wait, maxWait); errWait != nil {
 			return cliproxyexecutor.Response{}, errWait
 		}
@@ -282,6 +292,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	var preferredUpstreamErr error
 	homeRetryLimit := -1
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
+	acquire := m.codexAcquisition(ctx, normalized, retryModel, &opts)
+	if errReplay := acquire.restoreHTTP(&req, &opts); errReplay != nil {
+		return nil, errReplay
+	}
 	attempt := 0
 	retryRoundPending := false
 	retryRoundWaited := false
@@ -312,6 +326,11 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		retryRoundWaited = false
 		if isRequestTerminatedError(errStream) || isRequestStopError(errStream) {
 			return nil, unwrapExecutionBoundaryError(errStream)
+		}
+		if retry, terminal := acquire.recover(ctx, &req, &opts, errStream); terminal != nil {
+			return nil, terminal
+		} else if retry {
+			continue
 		}
 		lastErr = errStream
 		wait, shouldRetry := m.shouldRetryAfterErrorWithAttempted(ctx, opts, errStream, attempt, normalized, retryModel, maxWait, homeRetryLimit, defaultRequestRetry, roundAttempted)
@@ -365,7 +384,7 @@ func isRequestTerminatedError(err error) bool {
 
 func applyRequestAfterAuthInterceptor(ctx context.Context, executor ProviderExecutor, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
 	if opts.RequestAfterAuthInterceptor == nil {
-		return req, opts, nil
+		return protectVisibleRequest(provider, req, opts)
 	}
 	toFormat := requestToFormat(provider, executor, req, opts)
 	resp := opts.RequestAfterAuthInterceptor(ctx, cliproxyexecutor.RequestAfterAuthInterceptRequest{
@@ -430,7 +449,7 @@ func applyRequestAfterAuthInterceptor(ctx context.Context, executor ProviderExec
 			}
 		}
 	}
-	return req, opts, nil
+	return protectVisibleRequest(provider, req, opts)
 }
 
 func requestToFormat(provider string, executor ProviderExecutor, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) sdktranslator.Format {
@@ -714,7 +733,13 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
+			if a := acquisitionOf(execOpts); result.CompletedResponse && a != nil && (a.moving || a.visible) {
+				a.opaque.observe(execOpts, resp.Payload)
+			}
 			m.MarkResult(execCtx, result)
+			if result.CompletedResponse {
+				acquisitionOf(execOpts).rememberHTTP(execOpts, resp.Payload)
+			}
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil

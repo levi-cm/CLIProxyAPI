@@ -43,8 +43,15 @@ type policyRequestLease struct {
 }
 
 type policyRequestDemand struct {
-	providers []string
-	model     string
+	// For Codex admission, nil means selection is still resolving ownership.
+	// Publish eligible refill targets only during an actual acquisition wait.
+	scoped      bool
+	targets     map[string]uint64
+	pin         string
+	eligibility authSelectionEligibility
+	requireWS   bool
+	providers   []string
+	model       string
 }
 
 const policyRequestLeaseMetadataKey = "account_policy_request_lease"
@@ -79,11 +86,16 @@ func (m *Manager) trackPolicyRequest(ctx context.Context, opts cliproxyexecutor.
 	}
 	meta[policyRequestLeaseMetadataKey] = lease
 	if len(demands) > 0 {
+		d := demands[0]
+		d.pin = pinnedAuthIDFromMetadata(opts.Metadata)
+		d.eligibility = authSelectionEligibilityForRequest(ctx, opts)
+		d.requireWS = cliproxyexecutor.RequiredUpstreamWebsocket(ctx)
+		d.scoped = d.model != "" && m.CodexPolicyAcquisition(m.normalizeProviders(d.providers))
 		m.policyRuntimeMu.Lock()
 		if m.policyPending == nil {
 			m.policyPending = make(map[*policyRequestLease]policyRequestDemand)
 		}
-		m.policyPending[lease] = demands[0]
+		m.policyPending[lease] = d
 		m.policyRuntimeMu.Unlock()
 	}
 	opts.Metadata = meta
@@ -217,6 +229,23 @@ func (m *Manager) PolicyRuntime(id string) PolicyRuntimeStatus {
 	return status
 }
 
+// Publish the exact request candidates under the runtime lock. Snapshots are
+// immutable so the reset controller can read them without holding this lock
+// during policy callbacks. Do not retain an old registration after replacement.
+func (m *Manager) setRefillTargets(opts cliproxyexecutor.Options, targets map[string]uint64) {
+	lease, _ := opts.Metadata[policyRequestLeaseMetadataKey].(*policyRequestLease)
+	if lease == nil {
+		return
+	}
+	m.policyRuntimeMu.Lock()
+	defer m.policyRuntimeMu.Unlock()
+	if d, ok := m.policyPending[lease]; ok && d.scoped {
+		d.targets = targets
+		d.pin = pinnedAuthIDFromMetadata(opts.Metadata)
+		m.policyPending[lease] = d
+	}
+}
+
 // PolicyHasDemand reports requests currently selected on an account, including
 // requests waiting for an eligible retry. It does not invent queued workload.
 func (m *Manager) PolicyHasDemand(id string) bool {
@@ -237,7 +266,26 @@ func (m *Manager) PolicyHasDemand(id string) bool {
 	if active > 0 {
 		return true
 	}
+	if a.Provider == "codex" {
+		if a.Disabled || a.Status == StatusDisabled {
+			return false
+		}
+		if selector, ok := m.Selector().(*EarliestDeadlineSelector); ok && selector.policy != nil {
+			settings := selector.policy.Settings()
+			if settings.Enabled && (settings.Accounts[id].Hold || settings.ForceAccount != "" && settings.ForceAccount != id) {
+				return false
+			}
+		}
+	}
 	for _, demand := range demands {
+		if a.Provider == "codex" {
+			if demand.pin != "" && demand.pin != id || !demand.eligibility.allows(a) || demand.requireWS && !authWebsocketsEnabled(a) {
+				continue
+			}
+			if epoch, ok := demand.targets[id]; demand.scoped && (!ok || epoch != a.RegistrationEpoch) {
+				continue
+			}
+		}
 		providerAllowed := false
 		for _, provider := range demand.providers {
 			if provider == a.Provider {

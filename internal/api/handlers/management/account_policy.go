@@ -299,8 +299,8 @@ func (h *Handler) PatchAccountPolicySettings(c *gin.Context) {
 					current.Accounts[id] = old
 				}
 				fields[name], _ = json.Marshal(current.Accounts)
-			} else if name == "credit_spending" {
-				// Partial updates must never reset an omitted floor to its default.
+			} else if name == "credit_spending" || name == "equal_renewal" {
+				// Preserve omitted settings, including the protected credit floor.
 				var changes map[string]json.RawMessage
 				if err := json.Unmarshal(value, &changes); err != nil || changes == nil {
 					return current, &accountpolicy.Error{Code: "invalid_settings"}

@@ -719,3 +719,21 @@ func TestCodexExecutorExecuteStream_EmptyStreamCompletionOutputUsesOutputItemDon
 		t.Fatalf("response.output[0].content[0].text = %q, want %q; completed=%s", gotContent, "ok", string(completed))
 	}
 }
+
+func TestCodexExecutorGenericFailureAfterToolStopsReplay(t *testing.T) {
+	for _, activity := range []string{"response.web_search_call.in_progress", "response.output_text.delta"} {
+		t.Run(activity, func(t *testing.T) {
+			data := "data: " + `{"type":"` + activity + `","delta":"started"}` + "\n\ndata: " + `{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"generic failure"}}}` + "\n\n"
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(data)), Request: req}, nil
+			}))
+			exec := NewCodexExecutor(&config.Config{})
+			owner := &cliproxyauth.Auth{Attributes: map[string]string{"base_url": "http://codex.test", "api_key": "test"}}
+			_, err := exec.Execute(ctx, owner, cliproxyexecutor.Request{Model: "gpt-5.5", Payload: []byte(`{"input":"hello"}`)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
+			if statusCodeFromTestError(t, err) != 502 || !cliproxyauth.IsReplayForbiddenError(err) {
+				t.Fatalf("replayable tool failure %v", err)
+			}
+			assertRequestScopedTestError(t, err)
+		})
+	}
+}

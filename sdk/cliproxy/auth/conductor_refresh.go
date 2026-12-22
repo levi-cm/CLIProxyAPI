@@ -406,6 +406,10 @@ func (m *Manager) finishRefreshJob(job *authRefreshJob, retryAt time.Time, queue
 		return
 	}
 	delete(m.refreshJobs, job.id)
+	if m.refreshChanged != nil {
+		close(m.refreshChanged)
+		m.refreshChanged = nil
+	}
 	if auth := m.auths[job.id]; auth != nil && auth.RegistrationEpoch == job.registrationEpoch && auth.NextRefreshAfter.Equal(job.pendingUntil) {
 		// Clear only this job's pending marker, preserving newer refresh outcomes.
 		auth.NextRefreshAfter = retryAt

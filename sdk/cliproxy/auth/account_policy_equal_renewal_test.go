@@ -48,7 +48,8 @@ func TestEqualRenewalsSpreadNewSessionsByRemainingAllowance(t *testing.T) {
 		{"a has more left", 5*24*time.Hour + 10*time.Minute, 10, 40, "a", "normal_weekly_reset"},
 		{"equal use keeps earliest", 5*24*time.Hour + 10*time.Minute, 30, 30, "a", "normal_weekly_reset"},
 		{"b renews slightly earlier but has less left", 5*24*time.Hour - 10*time.Minute, 10, 40, "a", "equal_renewal_balance"},
-		{"renewals two hours apart", 5*24*time.Hour + 2*time.Hour, 40, 10, "a", "normal_weekly_reset"},
+		{"exactly twelve hours apart", 5*24*time.Hour + 12*time.Hour, 40, 10, "b", "equal_renewal_balance"},
+		{"over twelve hours apart", 5*24*time.Hour + 12*time.Hour + time.Second, 40, 10, "a", "normal_weekly_reset"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, p, auths, _ := equalRenewalFixture(t, 5*24*time.Hour, tc.renewB, tc.usedA, tc.usedB)
@@ -61,6 +62,48 @@ func TestEqualRenewalsSpreadNewSessionsByRemainingAllowance(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A provider-neutral weekly snapshot can yield normal_weekly_reset even for
+// Claude. It must not opt those accounts into Codex balancing.
+func TestEqualRenewalsKeepClaudeDeadlineOrder(t *testing.T) {
+	s, p, auths, _ := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+30*time.Minute, 55, 0)
+	for _, a := range auths {
+		a.Provider = "claude"
+		snapshot := p.snapshots[a.ID]
+		snapshot.Identity.Provider = a.Provider
+		p.snapshots[a.ID] = snapshot
+	}
+	got, err := s.Pick(context.Background(), "claude", "claude-opus-5-5", cliproxyexecutor.Options{}, auths)
+	if err != nil || got.ID != "a" {
+		t.Fatalf("Claude should use the first renewal: %v %v", got, err)
+	}
+	if reason := lastDecision(t, p); reason != "normal_weekly_reset" {
+		t.Fatalf("decision %q, want normal_weekly_reset", reason)
+	}
+}
+
+func TestEqualRenewalsReadLiveSettings(t *testing.T) {
+	s, p, auths, _ := equalRenewalFixture(t, 30*time.Hour, 36*time.Hour, 55, 0)
+	check := func(want string) {
+		t.Helper()
+		got, err := s.Pick(context.Background(), "codex", "gpt-5", cliproxyexecutor.Options{}, auths)
+		if err != nil || got.ID != want {
+			t.Fatalf("settings %+v: got %v err %v, want %s", p.settings.EqualRenewal, got, err, want)
+		}
+	}
+	check("b")
+	p.settings.EqualRenewal.Enabled = false
+	check("a")
+	p.settings.EqualRenewal.Enabled = true
+	p.settings.EqualRenewal.WindowHours = 5
+	check("a")
+	p.settings.EqualRenewal.WindowHours = 6
+	check("b")
+	p.settings.EqualRenewal.LeadHours = 30
+	check("a")
+	p.settings.EqualRenewal.LeadHours = 0
+	check("b")
 }
 
 // A static priority, a stale usage reading or an expiring saved credit keeps
@@ -97,19 +140,18 @@ func TestEqualRenewalsKeepEarliestWithoutPlainEvidence(t *testing.T) {
 // With strict affinity (the owner's setting) a bound session stays on its
 // account while new sessions go to the account with more allowance left.
 func TestEqualRenewalsSplitNewSessionsAndKeepBoundOnes(t *testing.T) {
-	s, p, auths, _ := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+10*time.Minute, 10, 40)
+	const renewA = 5*24*time.Hour + 10*time.Hour + 40*time.Minute
+	const renewB = renewA + 5*time.Hour + 20*time.Minute
+	s, p, auths, _ := equalRenewalFixture(t, renewA, renewB, 55, 0)
 	p.settings.Affinity = "strict"
 	session := func(id string) cliproxyexecutor.Options {
 		return cliproxyexecutor.Options{Headers: http.Header{"Session_id": []string{id}}, OriginalRequest: []byte(`{"input":"hello"}`), Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "client-1"}}
 	}
 	first := session("first")
-	if got, err := s.Pick(context.Background(), "codex", "gpt-5", first, auths); err != nil || got.ID != "a" {
+	// Bind the first session while only A is available.
+	if got, err := s.Pick(context.Background(), "codex", "gpt-5", first, auths[:1]); err != nil || got.ID != "a" {
 		t.Fatalf("first session: %v %v", got, err)
 	}
-	// a is used more now: a new session goes to b, the first one stays on a.
-	a := p.snapshots["a"]
-	a.Buckets[0].UsedPercent = 60
-	p.snapshots["a"] = a
 	if got, err := s.Pick(context.Background(), "codex", "gpt-5", session("second"), auths); err != nil || got.ID != "b" {
 		t.Fatalf("second session: %v %v", got, err)
 	}
@@ -120,7 +162,7 @@ func TestEqualRenewalsSplitNewSessionsAndKeepBoundOnes(t *testing.T) {
 }
 
 // Balancing never skips an account that renews in between, and it stops in
-// the last hours before the first renewal.
+// the last day before the first renewal.
 func TestEqualRenewalsLeadingGroupAndApproach(t *testing.T) {
 	t.Run("intervening deadline", func(t *testing.T) {
 		s, p, auths, now := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+40*time.Minute, 40, 10)
@@ -135,12 +177,21 @@ func TestEqualRenewalsLeadingGroupAndApproach(t *testing.T) {
 			t.Fatalf("skipped the intervening account: %v %v", got, err)
 		}
 	})
-	t.Run("approaching renewal", func(t *testing.T) {
-		s, _, auths, _ := equalRenewalFixture(t, 90*time.Minute, 100*time.Minute, 40, 10)
-		if got, err := s.Pick(context.Background(), "codex", "gpt-5", cliproxyexecutor.Options{}, auths); err != nil || got.ID != "a" {
-			t.Fatalf("balanced right before renewal: %v %v", got, err)
-		}
-	})
+	for _, tc := range []struct {
+		renewA time.Duration
+		want   string
+	}{
+		{23 * time.Hour, "a"},
+		{24 * time.Hour, "a"},
+		{24*time.Hour + time.Second, "b"},
+	} {
+		t.Run(tc.renewA.String()+" before first renewal", func(t *testing.T) {
+			s, _, auths, _ := equalRenewalFixture(t, tc.renewA, tc.renewA+5*time.Hour, 40, 10)
+			if got, err := s.Pick(context.Background(), "codex", "gpt-5", cliproxyexecutor.Options{}, auths); err != nil || got.ID != tc.want {
+				t.Fatalf("got %v err %v, want %s", got, err, tc.want)
+			}
+		})
+	}
 }
 
 // The usage read re-evaluates the snapshot it reads: a newer snapshot that can
@@ -166,11 +217,11 @@ func TestEqualRenewalUsageReadMatchesEvaluation(t *testing.T) {
 	}
 }
 
-// Right after both resets usage is equal, so a burst of new sessions is split
-// by session ID instead of all landing on the earliest account; one session
-// always maps to the same account.
+// Once use is within two points, session IDs split the burst deterministically.
 func TestEqualRenewalsSplitABurstBySessionID(t *testing.T) {
-	s, _, auths, _ := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+10*time.Minute, 0, 1)
+	const renewA = 5*24*time.Hour + 10*time.Hour + 40*time.Minute
+	s, p, auths, _ := equalRenewalFixture(t, renewA, renewA+5*time.Hour+20*time.Minute, 55, 53)
+	ranker := &deadlineRankingSelector{owner: s}
 	seen := map[string]int{}
 	for i := range 16 {
 		opts := cliproxyexecutor.Options{Headers: http.Header{"Session_id": []string{"burst-" + string(rune('a'+i))}}, OriginalRequest: []byte(`{"input":"hello"}`), Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "client-1"}}
@@ -178,11 +229,18 @@ func TestEqualRenewalsSplitABurstBySessionID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, err := (&deadlineRankingSelector{owner: s}).Pick(context.Background(), "codex", "gpt-5", opts, auths)
+		again, err := ranker.Pick(context.Background(), "codex", "gpt-5", opts, auths)
 		if err != nil || again.ID != got.ID {
 			t.Fatalf("session %d mapped to %v then %v (%v)", i, got.ID, again, err)
 		}
 		seen[got.ID]++
+		// Rank without affinity to check that a narrower live slack takes
+		// effect even for IDs whose hash would have chosen A.
+		p.settings.EqualRenewal.SlackPoints = 1.5
+		if next, err := ranker.Pick(context.Background(), "codex", "gpt-5", opts, auths); err != nil || next.ID != "b" {
+			t.Fatalf("narrow slack: got %v err %v, want b", next, err)
+		}
+		p.settings.EqualRenewal.SlackPoints = 2
 	}
 	if seen["a"] == 0 || seen["b"] == 0 {
 		t.Fatalf("burst not split: %v", seen)
@@ -193,11 +251,11 @@ func TestEqualRenewalsSplitABurstBySessionID(t *testing.T) {
 // earliest account and a later one, keeps the earliest-deadline choice.
 func TestEqualRenewalsNeedConsistentEvidenceForTheWholeGroup(t *testing.T) {
 	threeAccounts := func(t *testing.T) (*EarliestDeadlineSelector, *policyTestSource, []*Auth, time.Time) {
-		s, p, auths, now := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+10*time.Minute, 40, 30)
+		s, p, auths, now := equalRenewalFixture(t, 5*24*time.Hour, 5*24*time.Hour+7*time.Hour, 40, 30)
 		c := p.snapshots["b"]
 		c.Identity.CredentialID, c.Identity.AccountID, c.Identity.WorkspaceID = "c", "account-c", "workspace-c"
 		c.Buckets = append(c.Buckets[:0:0], c.Buckets...)
-		c.Buckets[0].ResetAt = now.Add(5*24*time.Hour + 20*time.Minute)
+		c.Buckets[0].ResetAt = now.Add(5*24*time.Hour + 10*time.Hour)
 		c.Buckets[0].UsedPercent = 10
 		p.snapshots["c"] = c
 		return s, p, append(auths, &Auth{ID: "c", Provider: "codex"}), now
@@ -206,6 +264,14 @@ func TestEqualRenewalsNeedConsistentEvidenceForTheWholeGroup(t *testing.T) {
 		s, _, auths, _ := threeAccounts(t)
 		if got, err := s.Pick(context.Background(), "codex", "gpt-5", cliproxyexecutor.Options{}, auths); err != nil || got.ID != "c" {
 			t.Fatalf("got %v %v, want c", got, err)
+		}
+	})
+	t.Run("window starts at the first renewal", func(t *testing.T) {
+		s, p, auths, now := threeAccounts(t)
+		// Both adjacent gaps are seven hours, but C renews 14 hours after A.
+		p.snapshots["c"].Buckets[0].ResetAt = now.Add(5*24*time.Hour + 14*time.Hour)
+		if got, err := s.Pick(context.Background(), "codex", "gpt-5", cliproxyexecutor.Options{}, auths); err != nil || got.ID != "b" {
+			t.Fatalf("got %v %v, want b", got, err)
 		}
 	})
 	t.Run("middle account inventory incomplete", func(t *testing.T) {

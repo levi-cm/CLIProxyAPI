@@ -8063,3 +8063,13 @@ func TestResponsesWebsocketReauthorizesEachTurnAndKeepsSocketOpen(t *testing.T) 
 		}
 	}
 }
+
+func TestResponsesWebsocketPolicyRetryAfter(t *testing.T) {
+	msg := handlers.ExecutionErrorMessage(&coreauth.Error{HTTPStatus: 503, Code: "account_policy_unavailable", Message: "no account satisfies account policy (account_hold)"})
+	msg.Addon = http.Header{"Retry-After": {"999"}}
+	body, err := buildResponsesWebsocketErrorPayload(msg)
+	got := gjson.ParseBytes(body)
+	if err != nil || got.Get("type").String() != "error" || got.Get("status").Int() != 503 || got.Get("error.code").String() != "account_policy_unavailable" || got.Get("headers.Retry-After").String() != "30" {
+		t.Fatalf("unexpected policy retry frame %s: %v", body, err)
+	}
+}

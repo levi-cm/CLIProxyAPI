@@ -113,7 +113,7 @@ func isOwnerTemporaryFailure(failure *Error) bool {
 		return true
 	}
 	switch failure.HTTPStatus {
-	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 520, 521, 522, 523, 524, 525, 526:
 		return true
 	default:
 		return false
@@ -123,5 +123,5 @@ func isOwnerTemporaryFailure(failure *Error) bool {
 // IsReplayForbiddenError exposes the manager's committed-generation boundary to
 // outer bootstrap handlers, which must not start another manager request.
 func IsReplayForbiddenError(err error) bool {
-	return IsTransportRecoveryError(err) || isRequestInvalidError(err) || isRequestTerminatedError(err) || isCapacityError(err)
+	return errorCodeFromError(err) == "account_policy_unavailable" || IsTransportRecoveryError(err) || isRequestInvalidError(err) || isRequestTerminatedError(err) || isCapacityError(err)
 }

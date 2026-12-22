@@ -24,8 +24,8 @@ func (e *creditRetryExecutor) ExecuteStream(ctx context.Context, _ *Auth, _ clip
 	return nil, e.fail(ctx)
 }
 
-// A credit refusal in a retry round must reach the caller instead of the
-// earlier upstream error, so the orchestrator restarts the conversation.
+// A credit decision takes precedence over an earlier upstream error. A
+// pinned execution returns the policy block without switching credentials.
 func TestCreditConflictSurvivesRetryRound(t *testing.T) {
 	for _, mode := range []string{"execute", "count", "stream"} {
 		for _, balance := range []float64{16000, 7500} {
@@ -74,6 +74,12 @@ func TestCreditConflictSurvivesRetryRound(t *testing.T) {
 				}
 				if !sawRefusal {
 					t.Fatalf("did not reach credit rejection, calls=%d, error=%v, decisions=%+v", calls, err, p.decisions)
+				}
+				if mode != "count" {
+					if statusCodeFromError(err) != 503 || errorCodeFromError(err) != "account_policy_unavailable" || SafeResponseHeaders(err).Get("Retry-After") == "" || calls != 1 {
+						t.Fatalf("pinned credit failure: calls=%d err=%v", calls, err)
+					}
+					return
 				}
 				if refusal := CodexCreditOwnerConflict(err); refusal == nil || refusal.Code != name {
 					t.Fatalf("calls=%d, policy recorded %s but caller received %T: %v", calls, name, err, err)

@@ -106,7 +106,7 @@ func TestCodexWebsocketsExecuteRestoresClaudeAgentReasoningReplay(t *testing.T) 
 	encryptedContent := validCodexReasoningEncryptedContentForTestSeed(31)
 	cacheCodexReasoningReplayFromCompleted(codexReasoningReplayScope{
 		modelName:  "gpt-5.4",
-		sessionKey: "claude:ws-replay-session:agent:agent-a",
+		sessionKey: replayTestKey("ws-agent", "claude:ws-replay-session:agent:agent-a"),
 	}, []byte(`{"response":{"output":[`+
 		`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+encryptedContent+`"},`+
 		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"previous answer"}]}`+
@@ -134,7 +134,7 @@ func TestCodexWebsocketsExecuteRestoresClaudeAgentReasoningReplay(t *testing.T) 
 	defer server.Close()
 
 	exec := NewCodexWebsocketsExecutor(&config.Config{SDKConfig: config.SDKConfig{DisableImageGeneration: config.DisableImageGenerationAll}})
-	auth := &cliproxyauth.Auth{Provider: "codex", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
+	auth := &cliproxyauth.Auth{ID: "ws-agent", Metadata: map[string]any{"account_id": "ws-agent"}, Provider: "codex", Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL}}
 	req := cliproxyexecutor.Request{
 		Model: "gpt-5.4",
 		Payload: []byte(`{

@@ -160,8 +160,17 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			defer lease.release()
 		}
 		var failed bool
+		var transcript streamTranscript
+		cacheHTTP := acquisitionOf(opts) != nil && !cliproxyexecutor.DownstreamWebsocket(ctx) && len(opts.OriginalRequest) < maxTranscriptBytes
+		transcript.size = len(opts.OriginalRequest)
 		var sawCompleted bool
 		var sawIncomplete bool
+		a := acquisitionOf(opts)
+		var pending duplexOpaqueResponses
+		publishWhileOpen := a != nil && (a.moving || a.visible) && cliproxyexecutor.WebsocketInputFromContext(ctx) != nil
+		if publishWhileOpen {
+			pending = make(duplexOpaqueResponses)
+		}
 		forward := true
 		var rewriter *StreamRewriter
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
@@ -197,17 +206,53 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 					return true
 				}
 			}
-			if chunk.Incomplete {
+			// A steering-capable downstream can still select HTTP upstream.
+			// SSE carries just one response, possibly without response.created.
+			if pending != nil && bytes.HasPrefix(bytes.TrimSpace(chunk.Payload), []byte("data:")) {
+				pending = nil
+			}
+			if chunk.Incomplete && pending == nil {
 				sawIncomplete = true
 			}
 			if len(chunk.Payload) == 0 {
+				if chunk.Incomplete {
+					clear(pending)
+				}
 				return true
 			}
+			if pending == nil && a != nil && (a.moving || a.visible) && !failed && !sawIncomplete {
+				a.opaque.observe(opts, chunk.Payload)
+			}
+			if cacheHTTP {
+				transcript.observe(chunk.Payload)
+			}
 			completedChunk, incompleteChunk := streamPayloadCompletionFlags(chunk.Payload)
+			if pending != nil {
+				completedChunk = !failed && ctx.Err() == nil && pending.observe(&a.opaque, opts, chunk.Payload, completedChunk, incompleteChunk || chunk.Incomplete)
+			}
 			if completedChunk {
+				// A duplex stream outlives the turn and normally ends with
+				// cancellation. Publish the first validated completion while
+				// the socket is still open, without releasing its request lease.
+				if publishWhileOpen && !failed && !sawIncomplete && !incompleteChunk && m.Selector() == a.selector {
+					result := Result{AuthID: auth.ID, Provider: provider, Options: opts, Success: true, CompletedResponse: true}
+					if a.moving && !sawCompleted {
+						a.selector.commitVisible(result, a)
+					} else if !a.moving || a.published {
+						// Additional completed turns can contribute verified reasoning but
+						// must never move a newer binding back to this socket.
+						selection, ok := opts.Metadata[durableBindingSelectionKey].(durableSelection)
+						if ok {
+							result.Options.Metadata = cloneRequestMetadata(opts.Metadata)
+							selection.expected = &selection.owner
+							result.Options.Metadata[durableBindingSelectionKey] = selection
+							a.selector.persistDurableBinding(result)
+						}
+					}
+				}
 				sawCompleted = true
 			}
-			if incompleteChunk {
+			if incompleteChunk && pending == nil {
 				sawIncomplete = true
 			}
 			payload := rewriteForceMappedStreamChunk(rewriter, chunk.Payload)
@@ -247,6 +292,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
 			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
+			if sawCompleted && !sawIncomplete {
+				acquisitionOf(opts).rememberHTTP(opts, transcript.completed())
+			}
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}

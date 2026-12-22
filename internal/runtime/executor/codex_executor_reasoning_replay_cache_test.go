@@ -21,6 +21,17 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Unit fixtures for replay alignment operate directly on an isolated scope.
+func applyCodexReasoningReplayCache(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, body []byte) ([]byte, codexReasoningReplayScope) {
+	scope := codexReasoningReplayScopeFromRequest(ctx, from, req, opts, body)
+	updated, scope, _ := replayCodexReasoning(ctx, scope, body)
+	return updated, scope
+}
+
+func replayTestKey(id, session string) string {
+	return codexOwnerReplayKey(&cliproxyauth.Auth{ID: id, Provider: "codex", Metadata: map[string]any{"account_id": id}}, session)
+}
+
 func validCodexReasoningEncryptedContentForTestSeed(seed byte) string {
 	payload := make([]byte, 1+8+16+16+32)
 	payload[0] = 0x80
@@ -68,7 +79,7 @@ func TestCodexExecutorReasoningReplayCacheStoresFinalDoneAndInjectsNextClaudeReq
 
 	executor := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
-		ID: "auth-replay-1",
+		ID: "auth-replay-1", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-1"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -231,7 +242,7 @@ func TestCodexExecutorReasoningReplaySessionKeyCanonicalizesWindowHeaderWithPayl
 	}
 }
 
-func TestCodexExecutorReasoningReplayCacheSharesSameSessionAcrossCodexAuths(t *testing.T) {
+func TestCodexExecutorReasoningReplayCacheIsolatesSameSessionAcrossCodexAuths(t *testing.T) {
 	internalcache.ClearCodexReasoningReplayCache()
 	t.Cleanup(internalcache.ClearCodexReasoningReplayCache)
 
@@ -252,14 +263,14 @@ func TestCodexExecutorReasoningReplayCacheSharesSameSessionAcrossCodexAuths(t *t
 
 	executor := NewCodexExecutor(&config.Config{})
 	firstAuth := &cliproxyauth.Auth{
-		ID: "auth-replay-session-auth-a",
+		ID: "auth-replay-session-auth-a", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-session-auth-a"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test-a",
 		},
 	}
 	secondAuth := &cliproxyauth.Auth{
-		ID: "auth-replay-session-auth-b",
+		ID: "auth-replay-session-auth-b", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-session-auth-b"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test-b",
@@ -289,12 +300,17 @@ func TestCodexExecutorReasoningReplayCacheSharesSameSessionAcrossCodexAuths(t *t
 	if len(bodies) != 2 {
 		t.Fatalf("upstream request count = %d, want 2", len(bodies))
 	}
-	secondBody := bodies[1]
-	if got := gjson.GetBytes(secondBody, "input.0.type").String(); got != "reasoning" {
-		t.Fatalf("input.0.type = %q, want same-session replay across auths; body=%s", got, string(secondBody))
+	if strings.Contains(string(bodies[1]), encryptedContent) {
+		t.Fatalf("cross-account replay: %s", bodies[1])
 	}
-	if got := gjson.GetBytes(secondBody, "input.0.encrypted_content").String(); got != encryptedContent {
-		t.Fatalf("injected encrypted_content = %q, want cached value", got)
+	first := codexOwnerReplayKey(firstAuth, "same")
+	secondAuth.ID = firstAuth.ID
+	if first == "" || first == codexOwnerReplayKey(secondAuth, "same") {
+		t.Fatal("replacement credential reused old scope")
+	}
+	secondAuth.Metadata["workspace_id"] = "conflicting"
+	if codexOwnerReplayKey(secondAuth, "same") != "" {
+		t.Fatal("unverified account obtained a cache scope")
 	}
 }
 
@@ -328,7 +344,7 @@ func TestCodexExecutorReasoningReplayCacheDoesNotInjectNativeResponsesRequest(t 
 
 	executor := NewCodexExecutor(&config.Config{})
 	_, err := executor.Execute(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-native",
+		ID: "auth-replay-native", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-native"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -366,7 +382,7 @@ func TestCodexExecutorReasoningReplayCacheDoesNotStoreNativeResponsesRequest(t *
 
 	executor := NewCodexExecutor(&config.Config{})
 	_, err := executor.Execute(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-native-store",
+		ID: "auth-replay-native-store", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-native-store"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -393,7 +409,7 @@ func TestCodexExecutorReasoningReplayCacheDoesNotDuplicateClaudeClientReasoning(
 
 	cachedEncryptedContent := validCodexReasoningEncryptedContentForTestSeed(5)
 	clientEncryptedContent := validCodexReasoningEncryptedContentForTestSeed(6)
-	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", "claude:session-2:agent:main", []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
+	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-2", "claude:session-2:agent:main"), []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
 
 	var gotBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -409,7 +425,7 @@ func TestCodexExecutorReasoningReplayCacheDoesNotDuplicateClaudeClientReasoning(
 
 	executor := NewCodexExecutor(&config.Config{})
 	_, err := executor.Execute(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-2",
+		ID: "auth-replay-2", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-2"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -444,7 +460,7 @@ func TestCodexExecutorReasoningReplayCacheInsertsReasoningBeforeAssistantOutputI
 	t.Cleanup(internalcache.ClearCodexReasoningReplayCache)
 
 	cachedEncryptedContent := validCodexReasoningEncryptedContentForTestSeed(7)
-	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", "claude:session-history:agent:main", []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
+	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-history", "claude:session-history:agent:main"), []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
 
 	var gotBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,7 +476,7 @@ func TestCodexExecutorReasoningReplayCacheInsertsReasoningBeforeAssistantOutputI
 
 	executor := NewCodexExecutor(&config.Config{})
 	_, err := executor.Execute(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-history",
+		ID: "auth-replay-history", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-history"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -524,7 +540,7 @@ func TestCodexExecutorReasoningReplayCacheExecuteStreamStoresFinalDoneForClaude(
 
 	executor := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
-		ID: "auth-replay-stream",
+		ID: "auth-replay-stream", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-stream"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -572,7 +588,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnNonStreamResponseFailedInvalid
 	t.Cleanup(internalcache.ClearCodexReasoningReplayCache)
 
 	cachedEncryptedContent := validCodexReasoningEncryptedContentForTestSeed(9)
-	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", "claude:session-invalid-nonstream:agent:main", []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
+	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-invalid-nonstream", "claude:session-invalid-nonstream:agent:main"), []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
@@ -583,7 +599,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnNonStreamResponseFailedInvalid
 
 	executor := NewCodexExecutor(&config.Config{})
 	_, err := executor.Execute(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-invalid-nonstream",
+		ID: "auth-replay-invalid-nonstream", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-invalid-nonstream"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -598,7 +614,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnNonStreamResponseFailedInvalid
 	if err == nil {
 		t.Fatal("expected invalid signature error")
 	}
-	if _, ok := internalcache.GetCodexReasoningReplayItem("gpt-5.4", "claude:session-invalid-nonstream:agent:main"); ok {
+	if _, ok := internalcache.GetCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-invalid-nonstream", "claude:session-invalid-nonstream:agent:main")); ok {
 		t.Fatal("invalid signature response.failed should clear cached replay item")
 	}
 }
@@ -608,7 +624,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnStreamResponseFailedInvalidSig
 	t.Cleanup(internalcache.ClearCodexReasoningReplayCache)
 
 	cachedEncryptedContent := validCodexReasoningEncryptedContentForTestSeed(10)
-	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", "claude:session-invalid-stream:agent:main", []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
+	internalcache.CacheCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-invalid-stream", "claude:session-invalid-stream:agent:main"), []byte(`{"type":"reasoning","summary":[],"content":null,"encrypted_content":"`+cachedEncryptedContent+`"}`))
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
@@ -619,7 +635,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnStreamResponseFailedInvalidSig
 
 	executor := NewCodexExecutor(&config.Config{})
 	streamResult, err := executor.ExecuteStream(context.Background(), &cliproxyauth.Auth{
-		ID: "auth-replay-invalid-stream",
+		ID: "auth-replay-invalid-stream", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-invalid-stream"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -644,7 +660,7 @@ func TestCodexExecutorReasoningReplayCacheClearsOnStreamResponseFailedInvalidSig
 	if !gotChunkErr {
 		t.Fatal("expected stream chunk error for invalid signature response.failed")
 	}
-	if _, ok := internalcache.GetCodexReasoningReplayItem("gpt-5.4", "claude:session-invalid-stream:agent:main"); ok {
+	if _, ok := internalcache.GetCodexReasoningReplayItem("gpt-5.4", replayTestKey("auth-replay-invalid-stream", "claude:session-invalid-stream:agent:main")); ok {
 		t.Fatal("invalid signature response.failed should clear cached replay item")
 	}
 }
@@ -672,7 +688,7 @@ func TestCodexExecutorReasoningReplayCacheReplaysFunctionCallForClaudeToolResult
 
 	executor := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
-		ID: "auth-replay-claude-tool",
+		ID: "auth-replay-claude-tool", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-claude-tool"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",
@@ -1027,7 +1043,7 @@ func TestCodexExecutorReasoningReplayCacheMatchesShortenedClaudeToolResultCallID
 
 	executor := NewCodexExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
-		ID: "auth-replay-claude-short-tool",
+		ID: "auth-replay-claude-short-tool", Provider: "codex", Metadata: map[string]any{"account_id": "auth-replay-claude-short-tool"},
 		Attributes: map[string]string{
 			"base_url": server.URL,
 			"api_key":  "test",

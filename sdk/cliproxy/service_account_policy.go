@@ -259,6 +259,9 @@ func validatePolicyOwnership(cfg *config.Config, settings accountpolicy.Settings
 func normalizedPolicySettings(settings accountpolicy.Settings) accountpolicy.Settings {
 	if settings.Mode == "" {
 		defaults := accountpolicy.DefaultSettings()
+		if settings.EqualRenewal == (accountpolicy.EqualRenewalSettings{}) {
+			settings.EqualRenewal = defaults.EqualRenewal
+		}
 		settings.Mode = defaults.Mode
 		if settings.Automation == "" {
 			settings.Automation = defaults.Automation

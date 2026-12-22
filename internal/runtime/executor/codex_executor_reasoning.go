@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"hash"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
@@ -32,13 +34,28 @@ func (s codexReasoningReplayScope) valid() bool {
 	return strings.TrimSpace(s.modelName) != "" && strings.TrimSpace(s.sessionKey) != ""
 }
 
-func applyCodexReasoningReplayCache(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, body []byte) ([]byte, codexReasoningReplayScope) {
-	updated, scope, _ := applyCodexReasoningReplayCacheRequired(ctx, from, req, opts, body)
-	return updated, scope
+// Do not use auth.ID alone. The registered credential can be replaced
+// without changing its filename. Unverified identities cannot read or seed
+// encrypted replay data, including entries written before this namespace.
+func codexOwnerReplayKey(auth *cliproxyauth.Auth, session string) string {
+	identity, err := cliproxyauth.PolicyAccountIdentity(auth)
+	if err != nil || session == "" {
+		return ""
+	}
+	data, _ := json.Marshal([4]string{identity.CredentialID, identity.AccountID, identity.WorkspaceID, session})
+	sum := sha256.Sum256(data)
+	return "codex-owner:" + hex.EncodeToString(sum[:])
 }
 
-func applyCodexReasoningReplayCacheRequired(ctx context.Context, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, body []byte) ([]byte, codexReasoningReplayScope, error) {
+func applyCodexReasoningReplayCacheRequired(ctx context.Context, auth *cliproxyauth.Auth, from sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, body []byte) ([]byte, codexReasoningReplayScope, error) {
 	scope := codexReasoningReplayScopeFromRequest(ctx, from, req, opts, body)
+	if scope.valid() {
+		scope.sessionKey = codexOwnerReplayKey(auth, scope.sessionKey)
+	}
+	return replayCodexReasoning(ctx, scope, body)
+}
+
+func replayCodexReasoning(ctx context.Context, scope codexReasoningReplayScope, body []byte) ([]byte, codexReasoningReplayScope, error) {
 	if !scope.valid() {
 		return body, scope, nil
 	}

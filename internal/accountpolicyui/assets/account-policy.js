@@ -745,6 +745,17 @@
     $("affinity").value = s.affinity || "strict";
     $("guard").value = s.expiry_guard_seconds ?? 600;
     $("saved-reserve").value = s.saved_credit_reserve ?? 1;
+    // An open dashboard can outlive a rollback to a server without this setting.
+    const renewal = s.equal_renewal;
+    $("renewal-settings").hidden = !renewal;
+    for (const input of $("renewal-settings").querySelectorAll("input"))
+      input.disabled = !renewal;
+    if (renewal) {
+      $("renewal-enabled").checked = renewal.enabled;
+      $("renewal-window").value = renewal.window_hours;
+      $("renewal-lead").value = renewal.lead_hours;
+      $("renewal-slack").value = renewal.slack_points;
+    }
     const credit = dashboard.creditSettings(s);
     $("credit-enabled").checked = credit.enabled;
     $("credit-floor").value = credit.floor_credits;
@@ -1589,6 +1600,12 @@
         affinity: $("affinity").value,
         expiry_guard_seconds: Number($("guard").value),
         saved_credit_reserve: Number($("saved-reserve").value),
+        equal_renewal: state.settings.equal_renewal && {
+          enabled: $("renewal-enabled").checked,
+          window_hours: Number($("renewal-window").value),
+          lead_hours: Number($("renewal-lead").value),
+          slack_points: Number($("renewal-slack").value),
+        },
         credit_spending: {
           ...(state.settings.credit_spending || {}),
           enabled: $("credit-enabled").checked,

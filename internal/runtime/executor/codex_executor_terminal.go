@@ -2,7 +2,7 @@ package executor
 
 import (
 	"bytes"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexcapacity"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexcapacity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -594,8 +595,7 @@ func newCodexBootstrapOverloadErr(body []byte) statusErr {
 
 // isCodexOverloadBootstrapFailure reports whether a terminal failure delivered inside an HTTP 200
 // stream is a transient capacity rejection that a different credential may be able to serve.
-// Only these failures justify replacing the whole attempt during bootstrap; every other terminal
-// failure keeps the original in-stream delivery semantics so downstream behaviour is unchanged.
+// Policy acquisition can also recover generic 5xx failures before any business activity.
 func isCodexOverloadBootstrapFailure(body []byte) bool {
 	if isCodexModelCapacityError(body) {
 		return true
@@ -637,9 +637,40 @@ func newCodexHTTPStatusErr(status int, body []byte, headers http.Header, cooling
 	return err
 }
 
+// A successful tool invocation can precede any failure class, including
+// a transport error. Preserve the underlying status and cause while vetoing
+// account fallback, refresh, request rules and outer bootstrap retries.
+type codexCommittedError struct{ error }
+
+func (e codexCommittedError) Unwrap() error       { return e.error }
+func (codexCommittedError) IsRequestScoped() bool { return true }
+func (codexCommittedError) IsRequestStop() bool   { return true }
+func (e codexCommittedError) StatusCode() int {
+	if status, ok := errors.AsType[interface {
+		error
+		StatusCode() int
+	}](e.error); ok {
+		return status.StatusCode()
+	}
+	return http.StatusBadGateway
+}
+
+func protectCodexAttempt(err error, safe bool) error {
+	if err == nil || safe || isCodexCapacityErrorValue(err) {
+		return err
+	}
+	if _, ok := err.(codexCommittedError); ok {
+		return err
+	}
+	return codexCommittedError{err}
+}
+
 // withCodexCapacitySafety adds retry metadata only after the caller has tracked
 // the entire attempt for business output and possible server tool execution.
 func withCodexCapacitySafety(err error, headers http.Header, safe bool) error {
+	if !safe && !isCodexCapacityErrorValue(err) {
+		return protectCodexAttempt(err, false)
+	}
 	switch e := err.(type) {
 	case statusErr:
 		if e.capacity {

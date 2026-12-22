@@ -237,7 +237,10 @@ type Manager struct {
 	refreshCancel context.CancelFunc
 	refreshLoop   *authAutoRefreshLoop
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
-	refreshJobs map[string]*authRefreshJob
+	refreshJobs    map[string]*authRefreshJob
+	refreshChanged chan struct{}
+	policyWaiters  atomic.Int32
+	codexReplay    codexReplayCache
 
 	requestPrepareLocks sync.Map
 	// refreshLocks serializes credential refresh per auth ID so concurrent

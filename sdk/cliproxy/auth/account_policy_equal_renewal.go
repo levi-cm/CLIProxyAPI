@@ -11,43 +11,25 @@ import (
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
-// Equal renewals (owner decision, 2026-12-11): accounts whose plain weekly
-// allowance renews within equalRenewalWindow count as one deadline. Their
-// unused allowance is lost at about the same time, so new sessions are spread
-// across them instead of draining the earliest first; bound sessions keep
-// their owner under the affinity setting. This is part of the deadline order,
-// not the forecast-based automatic spreading that
-// automatic-spreading-enabled controls.
-const equalRenewalWindow = time.Hour
-
-// equalRenewalApproach restores earliest-first ordering this long before the
-// first renewal, so the account that renews first is used up first at the end.
-const equalRenewalApproach = 2 * time.Hour
-
-// equalRenewalSlack is how close (percentage points of weekly use) accounts
-// must be to share new sessions by session ID; a wider gap sends new sessions
-// to the account with the most allowance left until they even out.
-const equalRenewalSlack = 2.0
-
-// sameRenewal reports whether two deadlines are within equalRenewalWindow.
-func sameRenewal(first, deadline time.Time) bool {
-	return !first.IsZero() && !deadline.IsZero() && deadline.Sub(first) <= equalRenewalWindow && first.Sub(deadline) <= equalRenewalWindow
-}
-
-// balanceEqualRenewals returns the account a new session should use instead of
-// best, the earliest-deadline choice. The group is the leading run of accounts
-// in deadline order that share best's provider and priority and whose plain
-// weekly allowance renews within equalRenewalWindow of best's; the first
-// account outside it ends the group, so no other deadline is skipped. Every
-// member must have consistent, fresh evidence (see equalRenewalUsed); if one
-// does not, recheckFailed asks the caller to rank again from fresh evidence
-// without balancing, since a member may have just been blocked. Members within
-// equalRenewalSlack of the least used one share new sessions by session ID;
-// without a session ID the least used one wins.
+// balanceEqualRenewals shares new Codex sessions while there is time to keep
+// both accounts usable. The extra allowance at risk is at most the work that
+// could be done between renewals, a small part of a week at a steady pace.
+// The lead time restores earliest-first ordering to limit waste and preserve
+// later allowance for failover. Bound sessions still follow affinity.
+//
+// Only the leading run of same-priority Codex accounts with plain weekly
+// renewals participates. Measure the window from the first deadline for every
+// member, never from the previous member. The first mismatch ends the group.
+// If any member lacks fresh, consistent evidence, recheckFailed asks the caller
+// to rank again without balancing in case a member has just been blocked.
 func (s *EarliestDeadlineSelector) balanceEqualRenewals(model string, opts cliproxyexecutor.Options, best *Auth, ranked []*Auth, evaluations map[string]accountpolicy.Evaluation) (chosen *Auth, recheckFailed bool) {
 	first := evaluations[best.ID]
+	if best.Provider != "codex" || !plainWeeklyRenewal(first) {
+		return best, false
+	}
+	renewal := s.policy.Settings().EqualRenewal
 	now := s.now()
-	if !plainWeeklyRenewal(first) || first.Deadline.Sub(now) <= equalRenewalApproach {
+	if !renewal.Enabled || first.Deadline.Sub(now) <= time.Duration(renewal.LeadHours)*time.Hour {
 		return best, false
 	}
 	ordered := append([]*Auth(nil), ranked...)
@@ -55,12 +37,13 @@ func (s *EarliestDeadlineSelector) balanceEqualRenewals(model string, opts clipr
 	if len(ordered) == 0 || ordered[0] != best {
 		return best, false
 	}
+	last := first.Deadline.Add(time.Duration(renewal.WindowHours) * time.Hour)
 	var group []*Auth
 	var used []float64
 	least := math.Inf(1)
 	for _, a := range ordered {
 		e := evaluations[a.ID]
-		if a.Provider != best.Provider || authPriority(a) != authPriority(best) || !plainWeeklyRenewal(e) || !sameRenewal(first.Deadline, e.Deadline) {
+		if a.Provider != best.Provider || authPriority(a) != authPriority(best) || !plainWeeklyRenewal(e) || e.Deadline.After(last) {
 			break
 		}
 		u, ok := s.equalRenewalUsed(a, model, e.Deadline, now)
@@ -73,9 +56,10 @@ func (s *EarliestDeadlineSelector) balanceEqualRenewals(model string, opts clipr
 	if len(group) < 2 {
 		return best, false
 	}
+	// Only accounts within slack of the least used share sessions by ID.
 	var even []*Auth
 	for i, a := range group {
-		if used[i] <= least+equalRenewalSlack {
+		if used[i] <= least+renewal.SlackPoints {
 			even = append(even, a)
 		}
 	}

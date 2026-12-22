@@ -17,7 +17,12 @@ func (e *Error) FailureCode() string         { return e.Code }
 func policyError(code, message string) error { return &Error{Code: code, Message: message} }
 
 func DefaultSettings() Settings {
-	return Settings{Mode: "earliest_deadline", Automation: "off", Fallback: "round-robin", Affinity: "deadline_at_boundary", TimeZone: "Europe/Berlin", ExpiryGuardSeconds: 600, FreshnessSeconds: 120, SavedCreditReserve: 1, CreditTypes: []string{"codex_rate_limits"}, Accounts: map[string]AccountControl{}}
+	return Settings{
+		Mode: "earliest_deadline", Automation: "off", Fallback: "round-robin", Affinity: "deadline_at_boundary",
+		TimeZone: "Europe/Berlin", ExpiryGuardSeconds: 600, FreshnessSeconds: 120, SavedCreditReserve: 1,
+		CreditTypes: []string{"codex_rate_limits"}, Accounts: map[string]AccountControl{},
+		EqualRenewal: EqualRenewalSettings{Enabled: true, WindowHours: 12, LeadHours: 24, SlackPoints: 2},
+	}
 }
 
 func ValidateSettings(s Settings) error {
@@ -35,6 +40,11 @@ func ValidateSettings(s Settings) error {
 		if kind != "codex_rate_limits" {
 			return bad()
 		}
+	}
+	renewal := s.EqualRenewal
+	if renewal.WindowHours < 1 || renewal.WindowHours > 24 || renewal.LeadHours < 0 || renewal.LeadHours > 168 ||
+		math.IsNaN(renewal.SlackPoints) || renewal.SlackPoints < 0 || renewal.SlackPoints > 100 {
+		return bad()
 	}
 	if !validCreditSpending(s.CreditSpending) {
 		return bad()
@@ -126,4 +136,67 @@ func Evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evalua
 	}
 	result.Known = true
 	return result
+}
+
+// AllowanceRenewal returns a retry hint only when every applicable denial is
+// explained by a fresh full window. An aggregate Allowed flag alone cannot
+// distinguish a five-hour limit from a weekly one.
+func AllowanceRenewal(snapshot Snapshot, model string, settings Settings, now time.Time) time.Time {
+	if snapshot.LastError != "" || !fresh(snapshot.ObservedAt, now, settings.FreshnessSeconds) {
+		return time.Time{}
+	}
+	var renewal time.Time
+	ordinaryFull := false
+	for _, bucket := range snapshot.Buckets {
+		if !applicable(bucket, model) {
+			continue
+		}
+		if bucket.Model != "" && bucket.Allowed != nil && !*bucket.Allowed {
+			return time.Time{}
+		}
+		if bucket.UsedPercent < 100 {
+			continue
+		}
+		if !fresh(bucket.ObservedAt, now, settings.FreshnessSeconds) || !bucket.ResetAt.After(now) {
+			return time.Time{}
+		}
+		if bucket.Model == "" {
+			ordinaryFull = true
+		}
+		if bucket.ResetAt.After(renewal) {
+			renewal = bucket.ResetAt
+		}
+	}
+	if !ordinaryFull {
+		return time.Time{}
+	}
+	return renewal
+}
+
+// ResetPendingOrAvailable is only a reason to listen for new observations.
+// Redemption and its guard conditions remain exclusively with the controller.
+func ResetPendingOrAvailable(snapshot Snapshot, settings Settings, now time.Time) bool {
+	if settings.ReadOnly || snapshot.WritesDisabled || settings.Automation != "auto_all_saved" && settings.Automation != "auto_expiring" {
+		return false
+	}
+	for _, c := range snapshot.Credits {
+		if !usableCredit(c, settings, now) {
+			continue
+		}
+		// Match the controller's window and reserve requirements. A short
+		// window alone does not permit early weekly redemption.
+		if inExpiryGuard(c, settings, now) && coveredUsed(snapshot) {
+			return true
+		}
+		if weeklyExhausted(snapshot) {
+			if c.ExpiresAt != nil && naturalWeeklyReset(snapshot, now).After(*c.ExpiresAt) {
+				return true
+			}
+			if c.ExpiresAt == nil && settings.Automation == "auto_all_saved" && snapshot.InventoryComplete &&
+				snapshot.AvailableCredits > settings.SavedCreditReserve && CreditState(snapshot, "", settings, now).State != CreditStateCredits {
+				return true
+			}
+		}
+	}
+	return false
 }

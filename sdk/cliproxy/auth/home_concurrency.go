@@ -328,6 +328,11 @@ func SafeResponseHeaders(err error) http.Header {
 	if errors.As(err, &unavailable) && unavailable != nil {
 		return unavailable.Headers()
 	}
+	// Policy refusals outside the Codex admission loop (for example a
+	// selector-only call) have no more precise local eligibility evidence.
+	if errorCodeFromError(err) == "account_policy_unavailable" {
+		return safeRetryAfterHeader(30 * time.Second)
+	}
 	// A terminal 429 carrying the upstream's own reset hint (quota body reset
 	// or Retry-After parsed by the executor) is forwarded as a bounded
 	// Retry-After instead of a raw header passthrough.

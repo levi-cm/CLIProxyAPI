@@ -1915,3 +1915,36 @@ func TestCodexWebsocketsExecutor_PreOutputUpstreamErrorDoesNotNotifyDisconnect(t
 		}
 	}
 }
+
+func TestCodexStreamToolFailureStopsReplayAfterBootstrap(t *testing.T) {
+	for _, buffering := range []bool{false, true} {
+		for _, ws := range []bool{false, true} {
+			t.Run(fmt.Sprintf("buffering=%t/ws=%t", buffering, ws), func(t *testing.T) {
+				frames := []string{codexCreatedEvent, codexModerationMetadataEvent,
+					`{"type":"response.web_search_call.in_progress","item_id":"search"}`,
+					`{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"generic failure"}}}`}
+				cfg := codexBufferingConfig(buffering)
+				var server *httptest.Server
+				var exec cliproxyauth.ProviderExecutor
+				req, opts := codexTestRequest()
+				if ws {
+					server = codexWebsocketServer(t, frames...)
+					exec = NewCodexWebsocketsExecutor(cfg)
+					req, opts = codexWebsocketRequest()
+				} else {
+					server = codexSSEServer(frames...)
+					exec = NewCodexExecutor(cfg)
+				}
+				defer server.Close()
+				result, err := exec.ExecuteStream(context.Background(), codexTestAuth(server.URL), req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = drainChunks(result)
+				if !cliproxyauth.IsReplayForbiddenError(err) || statusCodeFromTestError(t, err) != http.StatusBadGateway {
+					t.Fatalf("expected non-replayable 502, got %T %v", err, err)
+				}
+			})
+		}
+	}
+}

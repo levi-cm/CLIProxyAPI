@@ -3,6 +3,8 @@ package accountpolicy
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +59,42 @@ func fixtureService(t *testing.T, p *fakeProvider, now *time.Time, settings Sett
 		t.Fatal(err)
 	}
 	return s, opts
+}
+
+func TestEqualRenewalSettingsAcrossRestarts(t *testing.T) {
+	settings := DefaultSettings()
+	settings.Enabled = true
+	settings.StateDir = t.TempDir()
+	opts := Options{Settings: settings, Provider: &fakeProvider{}, Accounts: func() []Identity { return nil }}
+	load := func() *Service {
+		t.Helper()
+		service, err := NewService(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service
+	}
+	defaults := EqualRenewalSettings{Enabled: true, WindowHours: 12, LeadHours: 24, SlackPoints: 2}
+	if got := load().Settings().EqualRenewal; got != defaults {
+		t.Fatalf("new state: got %+v, want %+v", got, defaults)
+	}
+	// The v1 loader overlays saved fields on the startup settings.
+	legacy := []byte(`{"version":1,"settings":{"time_zone":"UTC","affinity":"strict"}}`)
+	if err := os.WriteFile(filepath.Join(settings.StateDir, "state.json"), legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	service := load()
+	next := service.Settings()
+	if next.EqualRenewal != defaults || next.Affinity != "strict" || next.TimeZone != "UTC" {
+		t.Fatalf("old state: %+v", next)
+	}
+	next.EqualRenewal = EqualRenewalSettings{Enabled: false, WindowHours: 1, LeadHours: 0, SlackPoints: 0}
+	if err := service.UpdateSettings(next); err != nil {
+		t.Fatal(err)
+	}
+	if got := load().Settings().EqualRenewal; got != next.EqualRenewal {
+		t.Fatalf("restart: got %+v, want %+v", got, next.EqualRenewal)
+	}
 }
 
 func TestRedemptionDurableLostResponseAndRestart(t *testing.T) {
@@ -260,5 +298,39 @@ func TestReadOnlyIdentityAndDistinctOutcomes(t *testing.T) {
 	}
 	if _, err := s.Redeem(context.Background(), "b", "credit"); err == nil || len(p.requests) != 0 {
 		t.Fatal("identity mismatch wrote")
+	}
+}
+
+func TestRoutingChangesBroadcastAfterObservation(t *testing.T) {
+	now := testTime()
+	settings := DefaultSettings()
+	settings.Enabled = true
+	snapshot := testSnapshot("b", 7)
+	p := &fakeProvider{snapshots: map[string]Snapshot{"b": snapshot}}
+	service, _ := fixtureService(t, p, &now, settings)
+	first, second := service.RoutingChanges(), service.RoutingChanges()
+	now = now.Add(time.Minute)
+	snapshot.ObservedAt = now
+	p.snapshots["b"] = snapshot
+	if err := service.Refresh(context.Background(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range []<-chan struct{}{first, second} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("observation did not wake every subscriber")
+		}
+	}
+	if current, _ := service.Snapshot("b"); !current.ObservedAt.Equal(now) {
+		t.Fatal("signal preceded publication")
+	}
+	select {
+	case <-service.RoutingChanges():
+		t.Fatal("new subscriber saw old signal")
+	default:
+	}
+	if len(p.requests) != 0 {
+		t.Fatal("listening must never redeem a reset")
 	}
 }

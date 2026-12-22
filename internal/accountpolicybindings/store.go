@@ -4,12 +4,14 @@ package accountpolicybindings
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -151,41 +153,167 @@ func load(root *os.Root) (map[string]record, error) {
 }
 
 func (s *Store) Lookup(key Key) (Owner, bool, error) {
+	owner, found, _, err := s.LookupContinuation(key, "")
+	return owner, found, err
+}
+
+// Keep the v1 disk format readable by rollback builds. A separate provider
+// namespace records that full history can contain multiple accounts' opaque
+// items. It does not participate in exact or cross-model ownership lookups.
+func visibleKey(key Key) Key {
+	key.Provider += "-visible-history"
+	key.Model = "*"
+	return key
+}
+
+// LookupContinuation reads ownership and the session-wide replay restriction
+// in the same snapshot, including inherited history from a fork parent.
+func (s *Store) LookupContinuation(key Key, parent string) (Owner, bool, bool, error) {
+	owner, found, history, err := s.LookupHistory(key, parent)
+	return owner, found, history.Mixed, err
+}
+
+// Fingerprints identify only opaque values observed in verified owner output.
+// The bounded companion record uses a private v1 key namespace. Only the
+// existing marker controls whether history needs filtering on rollback.
+type Fingerprint [16]byte
+
+// 48 such values fit in a single base64url-encoded v1 model field.
+const MaxFingerprints = 48
+
+// Reserve one tag bit to distinguish summaries from ordinary reasoning.
+// Keep the most recent compaction even after many more reasoning steps.
+func NewFingerprint(data []byte, summary bool) Fingerprint {
+	digest := sha256.Sum256(data)
+	f := Fingerprint(digest[:16])
+	f[0] &= 0x7f
+	if summary {
+		f[0] |= 0x80
+	}
+	return f
+}
+func (f Fingerprint) summary() bool { return f[0]&0x80 != 0 }
+
+type History struct {
+	Mixed    bool
+	Verified []Fingerprint
+}
+
+func (h *History) Add(f Fingerprint) {
+	for _, known := range h.Verified {
+		if known == f {
+			return
+		}
+	}
+	if len(h.Verified) == MaxFingerprints {
+		evict := 0
+		if h.Verified[0].summary() && !f.summary() && !slices.ContainsFunc(h.Verified[1:], Fingerprint.summary) {
+			evict = 1
+		}
+		h.Verified = slices.Delete(h.Verified, evict, evict+1)
+	}
+	h.Verified = append(h.Verified, f)
+}
+
+func (h *History) decode(encoded string) {
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(data)%16 != 0 {
+		return
+	}
+	for len(data) >= 16 {
+		h.Add(Fingerprint(data[:16]))
+		data = data[16:]
+	}
+}
+
+// Include the full owner identity in the companion namespace. Even identical
+// fingerprints on different accounts must have distinct v1 keys.
+func verifiedProvider(provider string, owner Owner) string {
+	data, _ := json.Marshal(owner)
+	return provider + "-verified-items-" + hash(string(data))
+}
+
+func verifiedRecord(r record, key Key) bool {
+	k := r.Key
+	if k.CallerHash != key.CallerHash || k.SessionHash != key.SessionHash || k.Provider == key.Provider {
+		return false
+	}
+	// Read the original single-owner v1 companion until its next update.
+	return k.Provider == key.Provider+"-verified-items" || k.Provider == verifiedProvider(key.Provider, r.Owner)
+}
+
+func (s *Store) LookupHistory(key Key, parent string) (Owner, bool, History, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() {
-		return Owner{}, false, ErrUnavailable
+		return Owner{}, false, History{}, ErrUnavailable
 	}
 	root, err := s.open(false)
 	if err != nil {
-		return Owner{}, false, err
+		return Owner{}, false, History{}, err
 	}
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
 	items, err := load(root)
 	item, found := items[key.id()]
-	return item.Owner, found, err
+	_, marked := items[visibleKey(key).id()]
+	h := History{Mixed: marked}
+	var parentHash string
+	if parent != "" {
+		parentHash = hash(parent)
+		pk := key
+		pk.SessionHash = parentHash
+		_, inherited := items[visibleKey(pk).id()]
+		h.Mixed = h.Mixed || inherited
+	}
+	// A v1 snapshot can predate markers entirely. Inspect the same locked
+	// snapshot even on an exact hit, including history inherited from a fork.
+	var first Owner
+	for _, r := range items {
+		k := r.Key
+		if k.CallerHash != key.CallerHash {
+			continue
+		}
+		if k.Provider == key.Provider && (k.SessionHash == key.SessionHash || k.SessionHash == parentHash) {
+			if first != (Owner{}) && first != r.Owner {
+				h.Mixed = true
+			}
+			first = r.Owner
+		}
+		if marked && found && r.Owner == item.Owner && verifiedRecord(r, key) {
+			h.decode(k.Model)
+		}
+	}
+	return item.Owner, found, h, err
 }
 
 // LookupSessionOwner returns the unanimous owner across models for the primary
 // and optional parent within one caller and provider. It reads one snapshot.
 func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Owner, error) {
+	owner, _, err := s.LookupSessionHistory(caller, provider, primary, parent)
+	return owner, err
+}
+
+// LookupSessionHistory reads the unanimous owner and its verified output
+// from one snapshot. A parent participates in the ownership check but cannot
+// contribute another session's fingerprints.
+func (s *Store) LookupSessionHistory(caller, provider, primary, parent string) (Owner, History, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if caller == "" || provider == "" || primary == "" {
-		return Owner{}, ErrUnavailable
+		return Owner{}, History{}, ErrUnavailable
 	}
 	root, err := s.open(false)
 	if err != nil {
-		return Owner{}, err
+		return Owner{}, History{}, err
 	}
 	if root != nil {
 		defer func() { _ = root.Close() }()
 	}
 	items, err := load(root)
 	if err != nil {
-		return Owner{}, err
+		return Owner{}, History{}, err
 	}
 	callerHash, primaryHash := hash(caller), hash(primary)
 	var parentHash string
@@ -199,16 +327,37 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 			continue
 		}
 		if owner != (Owner{}) && owner != item.Owner {
-			return Owner{}, ErrConflict
+			return Owner{}, History{}, ErrConflict
 		}
 		owner = item.Owner
 	}
-	return owner, nil
+	key := Key{CallerHash: callerHash, Provider: provider, SessionHash: primaryHash}
+	_, marked := items[visibleKey(key).id()]
+	history := History{Mixed: marked}
+	if marked && owner != (Owner{}) {
+		for _, r := range items {
+			if r.Owner == owner && verifiedRecord(r, key) {
+				history.decode(r.Key.Model)
+			}
+		}
+	}
+	return owner, history, nil
 }
 
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
 // newer owner. Never evict established ownership just to admit a new session.
 func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
+	return s.PutContinuation(key, owner, expected, false)
+}
+
+// PutContinuation atomically marks mixed-origin history with its new owner.
+// An ordinary subsequent completion cannot remove the restriction.
+func (s *Store) PutContinuation(key Key, owner Owner, expected *Owner, visible bool) error {
+	return s.PutHistory(key, owner, expected, History{Mixed: visible})
+}
+
+func (s *Store) PutHistory(key Key, owner Owner, expected *Owner, history History) error {
+	visible := history.Mixed
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !key.valid() || !owner.valid() {
@@ -240,6 +389,58 @@ func (s *Store) Put(key Key, owner Owner, expected *Owner) error {
 		return ErrUnavailable
 	}
 	items[id] = record{Key: key, Owner: owner, CompletedAt: time.Now().UTC()}
+	// Even a self-contained first turn on a different model can introduce
+	// a second owner. Future full histories can include items from both.
+	if !visible && !found && key.Provider == "codex" {
+		for _, other := range items {
+			if other.Key.CallerHash == key.CallerHash && other.Key.Provider == key.Provider && other.Key.SessionHash == key.SessionHash && other.Owner != owner {
+				visible = true
+				break
+			}
+		}
+	}
+	if visible || found && previous.Owner != owner {
+		marker := visibleKey(key)
+		items[marker.id()] = record{Key: marker, Owner: owner, CompletedAt: items[id].CompletedAt}
+		// Merge racing completions from the same owner under the ownership
+		// lock. Eviction loses permission to replay, never protection.
+		// Different models may still have different owners. Retire a
+		// companion only when its last authoritative binding is gone.
+		bound := make(map[Owner]bool)
+		for _, r := range items {
+			if r.Key.Provider == key.Provider && r.Key.CallerHash == key.CallerHash && r.Key.SessionHash == key.SessionHash {
+				bound[r.Owner] = true
+			}
+		}
+		var merged History
+		for k, r := range items {
+			if !verifiedRecord(r, key) || r.Owner != owner && bound[r.Owner] {
+				continue
+			}
+			delete(items, k)
+			if r.Owner == owner {
+				merged.decode(r.Key.Model)
+			}
+		}
+		for _, fp := range history.Verified {
+			merged.Add(fp)
+		}
+		if len(merged.Verified) > 0 && len(items) < maxRecords {
+			var data []byte
+			for _, fp := range merged.Verified {
+				data = append(data, fp[:]...)
+			}
+			verified := key
+			verified.Provider = verifiedProvider(key.Provider, owner)
+			verified.Model = base64.RawURLEncoding.EncodeToString(data)
+			if verified.valid() {
+				items[verified.id()] = record{Key: verified, Owner: owner, CompletedAt: items[id].CompletedAt}
+			}
+		}
+		if len(items) > maxRecords {
+			return ErrUnavailable
+		}
+	}
 	keys := make([]string, 0, len(items))
 	for id := range items {
 		keys = append(keys, id)

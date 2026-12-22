@@ -187,6 +187,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if allowed, keepOpen := authorizePayload(payload, false); !allowed {
 				return keepOpen
 			}
+			payload, errProject := cliproxyauth.CodexSocketInput(opts, payload)
+			if errProject != nil {
+				return reject("resend full input without server-only references")
+			}
 			metadataMu.Lock()
 			isAppend := gjson.GetBytes(payload, "type").String() == "response.append"
 			prevID := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
@@ -342,6 +346,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						}
 						continue
 					}
+					payload, errProject := cliproxyauth.CodexSocketInput(opts, payload)
+					if errProject != nil {
+						if !reject("resend full input without server-only references") {
+							return
+						}
+						continue
+					}
 					// Steering carries business input but must not inherit response.create defaults.
 					steerReq := req
 					steerReq.Payload = payload
@@ -354,6 +365,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					payload = steerReq.Payload
 					if codexUseSIWCForRequest(ctx, auth, opts.Headers) {
 						payload = thinking.StripConfigurationUpdates(payload)
+					}
+					payload, errProject = cliproxyauth.ProjectCodexInput(opts, payload)
+					if errProject != nil {
+						if !reject("resend full input without server-only references") {
+							return
+						}
+						continue
 					}
 					payload = helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", payload, steerReq, opts)(payload)
 					payload, _ = sjson.SetBytes(payload, "type", "response.steer")

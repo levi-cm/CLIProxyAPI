@@ -97,6 +97,16 @@ func excludeExecutionProvider(providers []string, excluded string) []string {
 	return out
 }
 
+// WaitsForCodexPolicy lets Responses handlers defer the first byte (and HTTP
+// status) while the manager can still return a credential acquisition error.
+func (h *BaseAPIHandler) WaitsForCodexPolicy(modelName string) bool {
+	if h == nil || h.AuthManager == nil || !h.AuthManager.CodexPolicyAcquisition([]string{"codex"}) {
+		return false
+	}
+	providers, _, err := h.getRequestDetails(modelName)
+	return err == nil && len(providers) == 1 && providers[0] == "codex"
+}
+
 func (h *BaseAPIHandler) getRequestDetails(modelName string) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
 	return h.getRequestDetailsWithOptions(modelName, false, false)
 }
