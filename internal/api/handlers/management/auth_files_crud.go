@@ -288,12 +288,33 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	if err != nil {
 		return err
 	}
+	// Resolve the plugin ID before anything is removed: a plugin that owns this
+	// file registers it under its own ID, and an identical re-upload leaves the
+	// file unchanged, so the watcher would never add that credential back.
+	pluginAuth := h.pluginReplacementAuth(dst, data)
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 	if errWrite := h.writeAuthFileBytes(dst, data, auth); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
-	if err := h.upsertAuthRecord(ctx, auth); err != nil {
+	// An upload for the same file replaces the old credential, as if it had been
+	// removed in the management UI first. Rebuild the record so it does not carry
+	// the removed credential's refresh schedule or runtime state.
+	registerCtx := ctx
+	if pluginAuth != nil {
+		// The plugin record is freshly parsed, so it carries no old runtime state.
+		h.removeReplacedAuths(ctx, pluginAuth.ID, dst)
+		auth = pluginAuth
+		// The uploaded bytes are already on disk. Persisting the plugin record
+		// again would rewrite the file from plugin storage and could drop host
+		// settings (proxy, prefix, weight, excluded models) from the upload.
+		registerCtx = coreauth.WithSkipPersist(ctx)
+	} else if h.removeReplacedAuths(ctx, auth.ID, dst) {
+		if auth, err = h.buildAuthFromFileData(dst, data); err != nil {
+			return err
+		}
+	}
+	if err := h.upsertAuthRecord(registerCtx, auth); err != nil {
 		return err
 	}
 	if h.postAuthPersistHook != nil {
@@ -596,6 +617,67 @@ func (h *Handler) buildAuthFromFileData(path string, data []byte) (*coreauth.Aut
 	}
 	coreauth.ApplyCustomHeadersFromMetadata(auth)
 	return auth, nil
+}
+
+// pluginReplacementAuth returns the record a plugin parses from an uploaded auth
+// file when the plugin owns that file as a single credential under its own ID
+// (not the file-name ID). It returns nil when no plugin handles the file, when
+// the plugin expands it into virtual auths (their source file manages them), or
+// when the plugin keeps the file-name ID, which the built-in record already uses.
+func (h *Handler) pluginReplacementAuth(path string, data []byte) *coreauth.Auth {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	host := h.pluginHost
+	cfg := h.cfg
+	h.mu.Unlock()
+	if host == nil || cfg == nil {
+		return nil
+	}
+	// Uploads use absolute paths even when auth-dir is configured relatively.
+	// Keep both absolute, as the watcher does, so synthesis keeps file-relative IDs.
+	authDir, errResolve := util.ResolveAuthDir(cfg.AuthDir)
+	if errResolve != nil {
+		return nil
+	}
+	absoluteAuthDir, errAbsDir := filepath.Abs(authDir)
+	absolutePath, errAbsPath := filepath.Abs(path)
+	if errAbsDir != nil || errAbsPath != nil {
+		return nil
+	}
+	synthesize := func(parser synthesizer.PluginAuthParser) []*coreauth.Auth {
+		auths, errSynthesize := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{
+			Config:           cfg,
+			AuthDir:          filepath.Clean(absoluteAuthDir),
+			Now:              time.Now(),
+			IDGenerator:      synthesizer.NewStableIDGenerator(),
+			PluginAuthParser: parser,
+		}, filepath.Clean(absolutePath), data)
+		if errSynthesize != nil {
+			return nil
+		}
+		return auths
+	}
+	auths := synthesize(host)
+	if len(auths) != 1 || auths[0] == nil || coreauth.IsPluginVirtualAuth(auths[0]) {
+		return nil
+	}
+	// Keep the ID exactly as the watcher registers it.
+	id := auths[0].ID
+	if strings.TrimSpace(id) == "" || id == h.authIDForPath(path) {
+		return nil
+	}
+	// Only a plugin that handled the file changes the ID: built-in parsing in the
+	// same context must yield a different one, or nothing at all.
+	if builtIn := synthesize(nil); len(builtIn) == 1 && builtIn[0] != nil && builtIn[0].ID == id {
+		return nil
+	}
+	auth := auths[0].Clone()
+	if strings.TrimSpace(auth.FileName) == "" {
+		auth.FileName = filepath.Base(path)
+	}
+	return auth
 }
 
 func (h *Handler) upsertAuthRecord(ctx context.Context, auth *coreauth.Auth) error {
