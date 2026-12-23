@@ -1,0 +1,23 @@
+# Start the existing CLIProxyAPI production container after boot once its
+# published host addresses exist, and verify it serves.
+# Install: sudo install -m 0644 scripts/cliproxy-boot-start.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now cliproxy-boot-start
+# Remove:  sudo systemctl disable --now cliproxy-boot-start && sudo rm /etc/systemd/system/cliproxy-boot-start.service
+[Unit]
+Description=Ensure CLIProxyAPI container is started and serving after boot
+After=docker.service network-online.target tailscaled.service
+Wants=docker.service network-online.target tailscaled.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/env bash /DATA/AppData/CLIProxyAPI/scripts/ensure-cliproxy-start.sh
+Environment=TMPDIR=/DATA/AppData/CLIProxyAPI/.tmp
+TimeoutStartSec=360
+Restart=on-failure
+RestartSec=15
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

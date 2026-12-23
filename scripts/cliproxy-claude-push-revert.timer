@@ -1,0 +1,12 @@
+# Fires once when the first Claude account's weekly window renews (Fri 2026-12-11 16:00 Berlin).
+# Persistent: runs at the next boot if the host was down at that time.
+[Unit]
+Description=Revert the temporary CLIProxy Claude push on Fri 2026-12-11 15:00 UTC
+
+[Timer]
+OnCalendar=2026-12-11 15:00:00 UTC
+Persistent=true
+Unit=cliproxy-claude-push-revert.service
+
+[Install]
+WantedBy=timers.target

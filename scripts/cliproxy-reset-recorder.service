@@ -1,0 +1,29 @@
+# Read-only recorder of reset and usage events for CLIProxyAPI (see scripts/reset-recorder.py).
+# It reads the reset journals, the usage dashboard and main.log, and appends what changed to
+# ops-state/reset-log/events-YYYY-MM.jsonl. It never writes proxy state.
+# Install: sudo install -m 0644 scripts/cliproxy-reset-recorder.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now cliproxy-reset-recorder
+# Remove:  sudo systemctl disable --now cliproxy-reset-recorder && sudo rm /etc/systemd/system/cliproxy-reset-recorder.service
+[Unit]
+Description=CLIProxyAPI reset and usage event recorder (read-only)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /DATA/AppData/CLIProxyAPI/scripts/reset-recorder.py run --interval 60
+Environment=TMPDIR=/DATA/AppData/CLIProxyAPI/.tmp
+Restart=always
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=10%
+MemoryMax=256M
+ProtectSystem=strict
+ReadWritePaths=/DATA/AppData/CLIProxyAPI/ops-state/reset-log
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

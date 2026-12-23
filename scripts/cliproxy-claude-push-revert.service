@@ -1,0 +1,8 @@
+# One-shot revert of the temporary Claude push in config.yaml (see scripts/claude-push.py).
+[Unit]
+Description=Revert the temporary CLIProxy Claude subagent-advice push
+
+[Service]
+Type=oneshot
+User=levi
+ExecStart=/usr/bin/python3 /DATA/AppData/CLIProxyAPI/scripts/claude-push.py revert

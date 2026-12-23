@@ -1,0 +1,26 @@
+# Read-only local error capture for CLIProxyAPI (see scripts/error-capture.py).
+# Install: sudo install -m 0644 scripts/cliproxy-error-capture.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now cliproxy-error-capture
+# Remove:  sudo systemctl disable --now cliproxy-error-capture && sudo rm /etc/systemd/system/cliproxy-error-capture.service
+[Unit]
+Description=CLIProxyAPI local error capture (read-only)
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /DATA/AppData/CLIProxyAPI/scripts/error-capture.py run --interval 1
+Environment=TMPDIR=/DATA/AppData/CLIProxyAPI/.tmp
+Restart=always
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=25%
+MemoryMax=512M
+ProtectSystem=strict
+ReadWritePaths=/DATA/AppData/CLIProxyAPI/output/error-capture /DATA/AppData/CLIProxyAPI/ops-state/error-capture
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
