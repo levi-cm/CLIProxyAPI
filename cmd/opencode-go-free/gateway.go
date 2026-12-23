@@ -14,6 +14,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type gateway struct {
@@ -148,6 +151,20 @@ func (s *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.infer(w, r, body, sel)
 }
 
+// Native Chat Completions routes reject the OpenRouter reasoning object. Send
+// its effort as reasoning_effort, and leave every other request byte-identical.
+func chatEffort(body []byte) ([]byte, error) {
+	r := gjson.GetBytes(body, "reasoning")
+	if !r.Exists() {
+		return body, nil
+	}
+	out, err := sjson.DeleteBytes(body, "reasoning")
+	if effort := r.Get("effort").String(); err == nil && effort != "" && gjson.GetBytes(body, "reasoning_effort").String() == "" {
+		out, err = sjson.SetBytes(out, "reasoning_effort", effort)
+	}
+	return out, err
+}
+
 func (s *gateway) infer(w http.ResponseWriter, r *http.Request, original []byte, sel selection) {
 	path := r.URL.Path
 	id, upstream := sel.served, sel.upstream
@@ -169,6 +186,11 @@ func (s *gateway) infer(w http.ResponseWriter, r *http.Request, original []byte,
 			return
 		}
 		wire = conversion.wire
+	} else if path == chat {
+		if wire, err = chatEffort(body); err != nil {
+			reject(w, 400)
+			return
+		}
 	}
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, inferenceBase+strings.TrimPrefix(upstream, "/v1"), bytes.NewReader(wire))
 	req.Header.Set("X-Opencode-Session", s.session(r.Header, body))

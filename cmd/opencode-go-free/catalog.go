@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,36 @@ type model struct {
 	Training       bool     `json:"training"`
 	ZDR            bool     `json:"zdr"`
 	LimitedRegions bool     `json:"limited_regions"`
+
+	// The same live metadata in two shapes: OpenCode's and OpenRouter's.
+	Capabilities capabilities `json:"capabilities"`
+	Reasoning    *efforts     `json:"reasoning,omitempty"`
+	Parameters   []string     `json:"supported_parameters,omitempty"`
+}
+
+type capabilities struct {
+	Tools     *support   `json:"tools,omitempty"`
+	Reasoning *reasoning `json:"reasoning,omitempty"`
+}
+
+type support struct {
+	Supported bool `json:"supported"`
+}
+
+type reasoning struct {
+	Supported bool           `json:"supported"`
+	Default   *defaultEffort `json:"default,omitempty"`
+	Effort    []string       `json:"effort,omitempty"`
+}
+
+type defaultEffort struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+
+type efforts struct {
+	Supported []string `json:"supported_efforts,omitempty"`
+	Default   string   `json:"default_effort,omitempty"`
 }
 
 type catalog struct {
@@ -118,6 +149,48 @@ func freePricing(cost object) bool {
 	return true
 }
 
+// describe copies the published tool and reasoning support. Levels are never
+// guessed: without a valid list the model advertises reasoning alone. Unknown
+// support omits supported_parameters, since clients read absence there as a no.
+func (m *model) describe(caps object) {
+	flag := func(key string) *support {
+		switch string(caps.child(key)["supported"]) {
+		case "true":
+			return &support{Supported: true}
+		case "false":
+			return &support{}
+		}
+		return nil
+	}
+	tools, think := flag("tools"), flag("reasoning")
+	m.Capabilities.Tools = tools
+	if think != nil {
+		r := &reasoning{Supported: think.Supported}
+		m.Capabilities.Reasoning = r
+		if r.Supported {
+			raw := caps.child("reasoning")
+			var levels []string
+			if json.Unmarshal(raw["effort"], &levels) == nil && len(levels) <= 16 && !slices.Contains(levels, "") {
+				r.Effort = levels
+			}
+			m.Reasoning = &efforts{Supported: r.Effort}
+			if d := raw.child("default"); d.str("type") == "effort" && slices.Contains(r.Effort, d.str("value")) {
+				r.Default = &defaultEffort{Type: "effort", Value: d.str("value")}
+				m.Reasoning.Default = r.Default.Value
+			}
+		}
+	}
+	if tools == nil || think == nil {
+		return
+	}
+	if tools.Supported {
+		m.Parameters = append(m.Parameters, "tools")
+	}
+	if think.Supported {
+		m.Parameters = append(m.Parameters, "reasoning", "reasoning_effort")
+	}
+}
+
 // Current Go ∞ entries have an explicit null monthly_usage. Missing is unknown.
 func eligible(row object) (model, bool) {
 	m := model{ID: row.str("id"), Object: "model", Owner: "opencode-go"}
@@ -140,6 +213,7 @@ func eligible(row object) (model, bool) {
 			m.APIs = append(m.APIs, route.path)
 		}
 	}
+	m.describe(row.child("capabilities"))
 	return m, len(m.APIs) > 0
 }
 

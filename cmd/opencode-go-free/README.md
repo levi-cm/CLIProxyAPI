@@ -18,7 +18,7 @@ native client session header. Keep the upstream key on the gateway host.
 
 | Method and path | Behavior |
 | --- | --- |
-| GET /v1/models | Exact Go IDs, supported_endpoints, training, zdr and limited_regions flags |
+| GET /v1/models | Exact Go IDs, supported_endpoints, training, zdr and limited_regions flags, reasoning levels |
 | POST /v1/chat/completions | Chat Completions for every eligible model, including SSE |
 | POST /v1/responses | Responses for every eligible model, including SSE |
 
@@ -40,6 +40,19 @@ send a conversation-specific value. Without a session identifier, the
 gateway derives an opaque cache hint from the prompt cache key or first
 user input, or generates a single-use ID when neither is available. Identical
 openings can share a cache hint. It never grants access or recovers history.
+
+### Reasoning levels
+
+Discovery copies tool and reasoning support from the live Go catalog, in
+OpenCode's shape (`capabilities.reasoning.effort` and `default`) and in
+OpenRouter's (`supported_parameters`, `reasoning.supported_efforts` and
+`default_effort`). Levels are never guessed. A model that publishes none, such
+as Iceman on 2026-12-23, advertises reasoning without a level list. Some models
+accept unpublished levels without an error, so HTTP 200 does not prove support.
+
+Set the level with `reasoning_effort` or `reasoning: {"effort": ...}`. On native
+Chat Completions routes the gateway sends the object form as `reasoning_effort`,
+because Beam rejects the object. Other fields of the object are dropped there.
 
 ### Retired model fallback
 
