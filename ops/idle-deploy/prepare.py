@@ -270,7 +270,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     # An interrupting cutover rehearses the candidate window the real cutover
     # grants (interrupt.py); the idle modes keep the fixed 15-second window.
     cycle_budget=candidate_budget if interrupt_budget else 15
-    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10,startup_limit=limit)
+    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10,startup_limit=limit,rollback_wait=timing.get('rollback_wait'))
     timing['recovery_total']=cycles['recovery_seconds']
     check(**timing)
     compose=compose_path(directory,token,old['Image'],image_id,original_config,staged)
@@ -448,7 +448,9 @@ def teardown_fixture_cycles(cycles,host_port,created,clients,fixture,original):
     return problems
 
 
-def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None,candidate_budget=15,interruption_limit=30,startup_limit=16):
+def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire_idle_clients=False,staged=None,original=None,candidate_budget=15,interruption_limit=30,startup_limit=16,rollback_wait=None):
+    # rollback_wait is the recovery window an interrupting cutover grants the
+    # original (backend.recover); without it the fixed fixture margin applies.
     # The old router's start only sets up the cycle; it is not part of the outage.
     created=[];reports=[];clients=[];cycles={}
     # Reserve an otherwise unused host port. Host gate code is exercised exactly,
@@ -470,7 +472,7 @@ def full_cycles(directory,fixture,token,image,commit,old_image,old_commit,retire
                 write_in_place(fixture/'config.yaml',original);(cycle/'config.before').write_bytes(original)
             if staged is not None:(cycle/'config.after').write_bytes(staged)
             unit='cliproxy-idle-fixture-worker-'+label
-            manifest={'token':label,'retire_idle_clients':retire_idle_clients,'fixture_repo':str(fixture),'service_name':service,'watcher_unit':unit,'old_id':old,'candidate_id':next_id,'old_pid':info['State']['Pid'],'old_commit':old_commit,'candidate_commit':commit,'candidate_image_id':image,'ports':[8317],'host_ports':[host_port],'fixture_candidate_budget':5 if forced else candidate_budget,'force_watchdog':forced,'timing':{'rollback':8},'config.yaml_sha256':digest(fixture/'config.yaml'),'.env_sha256':digest(fixture/'.env')}
+            manifest={'token':label,'retire_idle_clients':retire_idle_clients,'fixture_repo':str(fixture),'service_name':service,'watcher_unit':unit,'old_id':old,'candidate_id':next_id,'old_pid':info['State']['Pid'],'old_commit':old_commit,'candidate_commit':commit,'candidate_image_id':image,'ports':[8317],'host_ports':[host_port],'fixture_candidate_budget':5 if forced else candidate_budget,'force_watchdog':forced,'timing':dict({'rollback':8},**({'rollback_wait':rollback_wait} if rollback_wait else {})),'config.yaml_sha256':digest(fixture/'config.yaml'),'.env_sha256':digest(fixture/'.env')}
             if staged is not None:manifest['config_after_sha256']=hashlib.sha256(staged).hexdigest()
             atomic(cycle/'release.json',manifest)
             cycles[label]=(old,[old,next_id])

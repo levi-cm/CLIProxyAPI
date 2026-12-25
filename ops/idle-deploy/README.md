@@ -175,7 +175,8 @@ recovering original, measures rehearsal startups up to 45 seconds, and can only
 be deployed by this interrupt controller; the idle and maintenance modes reject
 any budget above 40 seconds. Its full fixture cutover cycle gives the candidate
 the same window this controller grants (`validate_interrupt_timing`, 55 seconds
-at budget 90) and requires a fixture interruption below the budget minus 10
+at budget 90), gives a recovering original the same wait as the real rollback
+(`rollback_wait`, 31 seconds), and requires a fixture interruption below the budget minus 10
 seconds; the idle modes keep the fixed 15-second window and 30-second limit.
 
 The serving router saves its open history segment indexes only on a clean stop,

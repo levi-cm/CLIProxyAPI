@@ -121,6 +121,12 @@ class FixtureCycleCleanupTests(unittest.TestCase):
         self.assertEqual(self.manifests[0]['fixture_candidate_budget'], 55)
         self.assertEqual(self.sleeps - idle_sleeps, 1)
 
+    def test_a_recovering_original_gets_the_real_rollback_wait(self):
+        self.run_cycles()
+        self.assertEqual(self.manifests[0]['timing'], {'rollback': 8})
+        self.run_cycles(cycle_kwargs={'rollback_wait': 31})
+        self.assertEqual(self.manifests[0]['timing'], {'rollback': 8, 'rollback_wait': 31})
+
     def test_units_stopped_and_verified_then_rules_then_config_and_containers(self):
         calls, error, note, writes, state = self.run_cycles()
         self.assertIn('fixture cutover/watchdog cycle exceeded budget', error)
