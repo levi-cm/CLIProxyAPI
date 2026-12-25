@@ -125,3 +125,6 @@ require (
 
 // Same results as v1.18.0 with faster skipping over long strings, see third_party/gjson/README.md.
 replace github.com/tidwall/gjson v1.18.0 => ./third_party/gjson
+
+// Same results as v1.2.5 with one copy per edit instead of two, see third_party/sjson/README.md.
+replace github.com/tidwall/sjson v1.2.5 => ./third_party/sjson
