@@ -47,6 +47,23 @@ func (r *Registry) Register(from, to Format, request RequestTransform, response 
 	r.responses[from][to] = response
 }
 
+// RegisterModelOnlyStream is like Register for a response whose Stream needs
+// nothing of the request but its model name, passed as the model argument.
+func (r *Registry) RegisterModelOnlyStream(from, to Format, request RequestTransform, response ResponseTransform) {
+	response.modelOnlyStream = true
+	r.Register(from, to, request, response)
+}
+
+// StreamNeedsOnlyModel reports whether TranslateStream may be called without
+// the request bodies, so that a caller can release them while the response is
+// still streaming. A plugin that handles responses may read them.
+func (r *Registry) StreamNeedsOnlyModel(from, to Format) bool {
+	r.mu.RLock()
+	transform, hooks := r.responses[to][from], r.hooks
+	r.mu.RUnlock()
+	return transform.modelOnlyStream && !hasResponseNormalizerBefore(hooks) && !hasResponseTranslator(hooks) && !hasResponseNormalizerAfter(hooks)
+}
+
 // RegisterRequestEnvelope stores a request transform that consumes the complete
 // request envelope, including request-scoped model metadata.
 func (r *Registry) RegisterRequestEnvelope(from, to Format, request RequestEnvelopeTransform) {

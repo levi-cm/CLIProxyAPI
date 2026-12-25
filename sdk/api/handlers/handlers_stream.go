@@ -484,8 +484,10 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		responseSSEValidator = &sseJSONValidationState{}
 	}
 
+	// Header initialization and retries happen before this function returns. The
+	// transformer lives as long as the stream and must not hold req and opts.
+	streamMetadata := opts.Metadata
 	transformStreamPayload := func(payload []byte, chunkIndex *int, historyChunks [][]byte) ([]byte, bool, *interfaces.ErrorMessage) {
-		applyStreamHeaderInit()
 		payload = cloneBytes(payload)
 		if streamInterceptorsActive {
 			chunkReq := pluginapi.StreamChunkInterceptRequest{
@@ -497,7 +499,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				ResponseHeaders: cloneHeader(rawStreamHeaders),
 				Body:            payload,
 				ChunkIndex:      *chunkIndex,
-				Metadata:        opts.Metadata,
+				Metadata:        streamMetadata,
 			}
 			// Re-evaluate each chunk so mid-stream plugin reloads stay correct.
 			// Schema v5+ omits history here.
@@ -565,6 +567,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			if len(chunk.Payload) == 0 {
 				continue
 			}
+			applyStreamHeaderInit()
 			payload, deliverable, errMsg := transformStreamPayload(chunk.Payload, &bootstrapChunkIndex, bootstrapHistoryChunks)
 			if errMsg != nil {
 				bootstrapErr = errMsg

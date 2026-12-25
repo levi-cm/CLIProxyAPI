@@ -92,3 +92,38 @@ func TestInactivePluginHooksDoNotCopyBodies(t *testing.T) {
 		t.Fatal("request body was copied")
 	}
 }
+
+func TestStreamNeedsOnlyModelRequiresOptInAndNoResponseHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatOpenAIResponse, FormatCodex
+	transform := ResponseTransform{Stream: func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} }}
+	if r.StreamNeedsOnlyModel(to, from) {
+		t.Fatal("nothing is registered")
+	}
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if !r.StreamNeedsOnlyModel(to, from) {
+		t.Fatal("missing model-only transform")
+	}
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.StreamNeedsOnlyModel(to, from) {
+		t.Fatal("hooks that do not say what they provide may read the request")
+	}
+	for hook, want := range map[string]bool{
+		"":                          true,
+		"normalize-request":         true,
+		"translate-request":         true,
+		"normalize-response-before": false,
+		"translate-response":        false,
+		"normalize-response-after":  false,
+	} {
+		r.SetPluginHooks(&optionalFakeHooks{active: map[string]bool{hook: true}})
+		if got := r.StreamNeedsOnlyModel(to, from); got != want {
+			t.Errorf("hook %q: StreamNeedsOnlyModel = %v, want %v", hook, got, want)
+		}
+	}
+	r.SetPluginHooks(nil)
+	r.Register(from, to, nil, transform)
+	if r.StreamNeedsOnlyModel(to, from) {
+		t.Fatal("a replacement transform inherited the previous opt-in")
+	}
+}
