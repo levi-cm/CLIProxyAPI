@@ -144,6 +144,51 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 	m.recordExecutionResult(context.WithoutCancel(ctx), result, auth, ephemeral)
 }
 
+// releaseStreamRequest drops the request body from the options that a stream
+// keeps for its result, which can be minutes away. Only session affinity reads
+// the body then, to find the session of the client; that is looked up now. A
+// request without such an identity keeps its body, and so does one whose result
+// goes to a hook, policy or selector of an embedding program. The caller still
+// has the complete options for retries.
+func (m *Manager) releaseStreamRequest(opts cliproxyexecutor.Options) (cliproxyexecutor.Options, *explicitSession) {
+	if len(opts.OriginalRequest) == 0 || m.ResultPolicy() != nil {
+		return opts, nil
+	}
+	if _, noop := m.hook.(NoopHook); !noop {
+		return opts, nil
+	}
+	if !resultNeedsOnlySession(m.Selector()) {
+		return opts, nil
+	}
+	session := lookUpExplicitSession(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	if session.primary == "" {
+		return opts, nil
+	}
+	opts.OriginalRequest = nil
+	return opts, &session
+}
+
+// resultNeedsOnlySession reports whether a selector is one of ours that reads
+// nothing of a request body in OnResult but the session identities.
+func resultNeedsOnlySession(selector Selector) bool {
+	switch selector := selector.(type) {
+	case *SessionAffinitySelector:
+		return true
+	case *EarliestDeadlineSelector:
+		selector.mu.Lock()
+		disabledFallback := selector.disabledFallback
+		selector.mu.Unlock()
+		for _, fallback := range []Selector{disabledFallback, selector.fallback} {
+			if _, affinity := fallback.(*SessionAffinitySelector); fallback != nil && !affinity && !isBuiltInSelector(fallback) {
+				return false
+			}
+		}
+		return true
+	default:
+		return isBuiltInSelector(selector)
+	}
+}
+
 func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
 	if lease, ok := ctx.Value(policyRequestLeaseKey{}).(*policyRequestLease); ok {
 		lease.mu.Lock()
@@ -152,6 +197,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 	}
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	accessToken := authAccessTokenForRequest(ctx, auth, opts.Headers)
+	var session *explicitSession
+	if !ephemeralResult {
+		opts, session = m.releaseStreamRequest(opts)
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	go func() {
@@ -174,7 +223,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), chunk.Err)
 				rerr := resultErrorFromError(chunk.Err)
 				action, okAction := matchRequestScopedErrorAction(auth, chunk.Err, m.runtimeConfigSnapshot())
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, session: session}
 				result.RetryAfter = retryAfterFromError(chunk.Err)
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(action, okAction, &result)
@@ -246,7 +295,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		}
 		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
-			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
+			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, session: session}, auth, ephemeralResult)
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}

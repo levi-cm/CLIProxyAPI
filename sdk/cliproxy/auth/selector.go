@@ -1713,7 +1713,13 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		return
 	}
 
-	explicitID, explicitFallbackID := extractExplicitSessionIDs(res.Options.Headers, res.Options.OriginalRequest, res.Options.Metadata)
+	session := res.session
+	if session == nil {
+		found := lookUpExplicitSession(res.Options.Headers, res.Options.OriginalRequest, res.Options.Metadata)
+		session = &found
+	}
+	session.record(res.Options.Metadata)
+	explicitID, explicitFallbackID := session.primary, session.fallback
 	if explicitID != "" {
 		explicitID = cliproxysession.BoundSessionIdentity(explicitID)
 		if explicitFallbackID != "" {
@@ -1904,23 +1910,40 @@ func extractConversationAlias(payload []byte) string {
 // extractExplicitSessionIDs returns only client- or execution-provided identities.
 // LCP fallback must run after this function so explicit harness sessions remain authoritative.
 func extractExplicitSessionIDs(headers http.Header, payload []byte, metadata map[string]any) (string, string) {
+	ids := lookUpExplicitSession(headers, payload, metadata)
+	ids.record(metadata)
+	return ids.primary, ids.fallback
+}
+
+// explicitSession is a client- or execution-provided identity of a request.
+type explicitSession struct {
+	primary, fallback, parent string
+	fork                      bool
+}
+
+func lookUpExplicitSession(headers http.Header, payload []byte, metadata map[string]any) explicitSession {
 	info, ok := cliproxysession.ExtractSessionInfo(headers, payload, metadata)
 	if !ok || info.ClientType == "lcp" {
-		return "", ""
-	}
-	if metadata != nil {
-		if info.IsFork {
-			metadata[cliproxyexecutor.IsForkMetadataKey] = true
-		}
-		if info.ParentSessionID != "" {
-			metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = info.ParentSessionID
-		}
+		return explicitSession{}
 	}
 	fallback := info.ParentSessionID
 	if fallback == "" && strings.HasPrefix(info.SessionID, "pck:") && len(payload) > 0 {
 		fallback = extractConversationAlias(payload)
 	}
-	return info.SessionID, fallback
+	return explicitSession{primary: info.SessionID, fallback: fallback, parent: info.ParentSessionID, fork: info.IsFork}
+}
+
+// record notes the lineage of the session in the metadata of its request.
+func (e explicitSession) record(metadata map[string]any) {
+	if metadata == nil {
+		return
+	}
+	if e.fork {
+		metadata[cliproxyexecutor.IsForkMetadataKey] = true
+	}
+	if e.parent != "" {
+		metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = e.parent
+	}
 }
 
 // extractSessionIDs returns (primaryID, fallbackID) for session affinity.
