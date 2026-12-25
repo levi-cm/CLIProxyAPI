@@ -147,8 +147,18 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 	if len(payload) == 0 {
 		return "", "", ""
 	}
-	root := util.ParseGJSONBytesNoCopy(payload)
-	userID := strings.TrimSpace(root.Get("metadata.user_id").String())
+	return newSessionObject(util.ParseGJSONBytesNoCopy(payload)).claudeMetadataIdentities()
+}
+
+// claudeMetadataIdentities is ClaudeMetadataIdentities for a payload whose
+// top-level fields are already indexed.
+func (root sessionObject) claudeMetadataIdentities() (sessionID, parentSessionID, agentID string) {
+	get := root.Get
+	if root.fields["metadata"].Type == gjson.String {
+		// Do not look for fields inside the text of a metadata string.
+		get = root.result.Get
+	}
+	userID := strings.TrimSpace(get("metadata.user_id").String())
 	if userID == "" {
 		req := root.Get("request")
 		if req.Exists() && !root.Get("contents").Exists() {
@@ -176,16 +186,16 @@ func ClaudeMetadataIdentities(payload []byte) (sessionID, parentSessionID, agent
 	}
 	if matches := legacyClaudeSessionPattern.FindStringSubmatch(userID); len(matches) >= 2 {
 		sid := NormalizeExplicitID(matches[1])
-		pAgent := NormalizeExplicitID(root.Get("metadata.parent_agent_id").String())
+		pAgent := NormalizeExplicitID(get("metadata.parent_agent_id").String())
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_session_id").String())
+			pAgent = NormalizeExplicitID(get("metadata.parent_session_id").String())
 		}
 		if pAgent == "" {
-			pAgent = NormalizeExplicitID(root.Get("metadata.parent_id").String())
+			pAgent = NormalizeExplicitID(get("metadata.parent_id").String())
 		}
-		ag := NormalizeExplicitID(root.Get("metadata.agent_id").String())
+		ag := NormalizeExplicitID(get("metadata.agent_id").String())
 		if ag == "" {
-			ag = NormalizeExplicitID(root.Get("metadata.subagent_id").String())
+			ag = NormalizeExplicitID(get("metadata.subagent_id").String())
 		}
 		return sid, pAgent, ag
 	}
@@ -454,7 +464,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 			return true
 		}
 	}
-	if ClaudeMetadataSessionID(payload) != "" {
+	if claudeSessionID, _, _ := root.claudeMetadataIdentities(); claudeSessionID != "" {
 		return true
 	}
 	userID := strings.TrimSpace(root.Get("metadata.user_id").String())

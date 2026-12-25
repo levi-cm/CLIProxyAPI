@@ -192,6 +192,7 @@ func generateBillingHeader(cchSigning bool, version, messageText, entrypoint, wo
 	return b.String()
 }
 
+// resolveClaudeContinuityTags expects an ordinary request, not a probe or helper.
 func resolveClaudeContinuityTags(
 	ctx context.Context,
 	cfg *config.Config,
@@ -211,7 +212,7 @@ func resolveClaudeContinuityTags(
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
-	isNewTurn := helps.IsClaudeNewPromptTurn(payload)
+	isNewTurn := helps.ClaudeMessagesStartPromptTurn(payload)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID := helps.BeginClaudeContinuity(credIdentity, sessionID, isNewTurn, existingPromptID)
 
 	// The currentDate reminder is pinned to the session on its first request so
@@ -1776,7 +1777,8 @@ func applyCloaking(
 	confirmedClaudeCode bool,
 	cchSigning bool,
 ) ([]byte, bool, error) {
-	return applyCloakingInternal(ctx, cfg, auth, payload, apiKey, confirmedClaudeCode, cchSigning, true)
+	return applyCloakingInternal(ctx, cfg, auth, payload, apiKey, confirmedClaudeCode, cchSigning, true,
+		func() bool { return helps.IsClaudeProbeOrHelperRequest(payload) })
 }
 
 func applyCloakingInternal(
@@ -1788,6 +1790,7 @@ func applyCloakingInternal(
 	confirmedClaudeCode bool,
 	cchSigning bool,
 	obfuscateSensitiveWords bool,
+	probeOrHelper func() bool,
 	explicitCacheMode ...bool,
 ) ([]byte, bool, error) {
 	policy, settings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
@@ -1809,7 +1812,7 @@ func applyCloakingInternal(
 	billingVersion := helps.DefaultClaudeVersion(cfg)
 	workload := getWorkloadFromContext(ctx)
 
-	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(payload)
+	isProbeOrHelper := probeOrHelper()
 	isSubagent := false
 	prevReq := ""
 	promptID := ""
@@ -2022,7 +2025,9 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 		return payload
 	}
 
-	upgrade := func(path string, block gjson.Result) {
+	// Collect the edits and copy the body once, not once per breakpoint.
+	var edits []claudeRawJSONEdit
+	upgrade := func(_ string, block gjson.Result) {
 		cacheControl := block.Get("cache_control")
 		if !cacheControl.IsObject() || cacheControl.Get("ttl").Exists() {
 			return
@@ -2039,14 +2044,13 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 			upgraded += `,"scope":` + scope.Raw
 		}
 		upgraded += "}"
-		updated, errSet := sjson.SetRawBytes(payload, path+".cache_control", []byte(upgraded))
-		if errSet != nil {
-			return
-		}
-		payload = updated
+		edits = append(edits, claudeRawJSONEdit{start: cacheControl.Index, end: cacheControl.Index + len(cacheControl.Raw), replacement: upgraded})
 	}
 
 	forEachClaudeCacheControlBlock(payload, upgrade)
+	if updated, ok := applyClaudeRawJSONEdits(payload, edits); ok {
+		return updated
+	}
 	return payload
 }
 

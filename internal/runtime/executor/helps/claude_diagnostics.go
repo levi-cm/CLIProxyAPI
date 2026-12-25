@@ -452,9 +452,12 @@ func resetClaudeDiagnosticsForTest() {
 // this request starts a new user prompt turn (requiring a new cc_prompt_id)
 // versus a tool continuation step (which reuses the current cc_prompt_id).
 func IsClaudeNewPromptTurn(body []byte) bool {
-	if IsClaudeProbeOrHelperRequest(body) {
-		return false
-	}
+	return !IsClaudeProbeOrHelperRequest(body) && ClaudeMessagesStartPromptTurn(body)
+}
+
+// ClaudeMessagesStartPromptTurn is IsClaudeNewPromptTurn for a request already
+// known to be neither a probe nor a helper.
+func ClaudeMessagesStartPromptTurn(body []byte) bool {
 	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if !messages.IsArray() {
 		return true
