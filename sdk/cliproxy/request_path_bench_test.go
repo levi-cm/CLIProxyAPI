@@ -20,6 +20,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	claudehandler "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -102,6 +103,14 @@ func benchAgentBody(tb testing.TB, size int, session string) []byte {
 	return []byte(body.String())
 }
 
+type usageDrain chan struct{}
+
+func (d usageDrain) HandleUsage(_ context.Context, record coreusage.Record) {
+	if d != nil && record.Provider == "bench-drain" {
+		close(d)
+	}
+}
+
 type benchRouter struct {
 	engine *gin.Engine
 	bodies [][]byte
@@ -160,6 +169,13 @@ func newBenchRouter(tb testing.TB, sessions, size, events int) *benchRouter {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() {
+		// Records are written one after the other, so all of them are on disk
+		// when this last one arrives and the directory can be removed.
+		drained := usageDrain(make(chan struct{}))
+		coreusage.RegisterNamedPlugin("bench-drain", drained)
+		coreusage.PublishRecord(context.Background(), coreusage.Record{Provider: "bench-drain"})
+		<-drained
+		coreusage.RegisterNamedPlugin("bench-drain", usageDrain(nil))
 		cancel()
 		service.stopAccountPolicy()
 	})
