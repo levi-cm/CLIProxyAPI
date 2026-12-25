@@ -57,6 +57,9 @@ func TestRequestLogContent(t *testing.T) {
 				}
 				ctx := context.WithValue(context.Background(), "gin", c)
 				helps.RecordAPIRequest(ctx, cfg, helps.UpstreamRequestLog{URL: "http://upstream", Method: http.MethodPost, Body: []byte(upstreamBody)})
+				if entries, errDir := os.ReadDir(logsDir); errDir != nil || len(entries) != 0 {
+					t.Errorf("request logging touched the disk before the upstream call: %v, error %v", entries, errDir)
+				}
 				helps.RecordAPIResponseMetadata(ctx, cfg, tt.status, http.Header{"X-Up": {"1"}})
 				c.Header("Content-Type", tt.contentType)
 				c.Status(tt.status)
