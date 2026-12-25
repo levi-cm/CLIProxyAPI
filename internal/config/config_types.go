@@ -121,6 +121,8 @@ type ClaudeConfig struct {
 	// translation elsewhere, and per-credential search advertising in the Codex
 	// catalog. Default false keeps the translation that predates tool_search support.
 	ToolSearch bool `yaml:"tool-search" json:"tool-search"`
+	// UpstreamRequestCompression enables gzip request bodies for https://api.anthropic.com.
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
 	// this many days, independently of continuity expiry and credential
 	// switches. A nil value (unset) defaults to 7 days; an explicit 0 keeps
@@ -228,7 +230,9 @@ type AntigravityConnectionPoolConfig struct {
 
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
-	CapacityRetry CodexCapacityRetryConfig `yaml:"capacity-retry,omitempty" json:"capacity-retry"`
+	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
+	UpstreamRequestCompression bool                     `yaml:"upstream-request-compression" json:"upstream-request-compression"`
+	CapacityRetry              CodexCapacityRetryConfig `yaml:"capacity-retry,omitempty" json:"capacity-retry"`
 	// DisableCodexCloaking disables forcing the official Codex identity headers on HTTP/SSE and WebSocket requests.
 	DisableCodexCloaking bool `yaml:"disable-codex-cloaking" json:"disable-codex-cloaking"`
 	// StreamBootstrapBuffering holds back the frames that arrive before generation starts, none of

@@ -419,6 +419,7 @@ func (r *UsageReporter) ObserveResponse(resp *http.Response) {
 		mark: func() {
 			r.MarkFirstResponseByte()
 		},
+		markAt: r.markFirstResponseByteAt,
 	}
 }
 
@@ -436,6 +437,7 @@ func (r *UsageReporter) ObserveResponsePacketOnly(resp *http.Response) {
 		mark: func() {
 			r.RecordFirstPacket()
 		},
+		markAt: r.recordFirstPacketAt,
 	}
 }
 
@@ -471,6 +473,19 @@ func (r *UsageReporter) IsFirstPacketSet() bool {
 // RecordFirstPacket records the arrival time of the first packet/chunk from upstream as a fallback.
 func (r *UsageReporter) RecordFirstPacket() {
 	r.ObserveTokenEvent(false)
+}
+
+func (r *UsageReporter) recordFirstPacketAt(at time.Time) {
+	if r == nil {
+		return
+	}
+	r.ttftMu.Lock()
+	defer r.ttftMu.Unlock()
+	if r.ttftSet || r.firstPacketSet || r.ttftStart.IsZero() {
+		return
+	}
+	r.firstPacketDuration = max(0, at.Sub(r.ttftStart))
+	r.firstPacketSet = true
 }
 
 // ObserveTokenEvent records the first packet fallback time on the first frame,
@@ -515,6 +530,10 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 }
 
 func (r *UsageReporter) MarkFirstResponseByte() {
+	r.markFirstResponseByteAt(time.Now())
+}
+
+func (r *UsageReporter) markFirstResponseByteAt(at time.Time) {
 	if r == nil {
 		return
 	}
@@ -529,7 +548,7 @@ func (r *UsageReporter) MarkFirstResponseByte() {
 	if start.IsZero() {
 		return
 	}
-	r.setTTFT(time.Since(start))
+	r.setTTFT(at.Sub(start))
 }
 
 func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.Detail) (usage.Record, bool) {
@@ -809,8 +828,17 @@ func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 type usageTTFTReadCloser struct {
 	io.ReadCloser
-	once sync.Once
-	mark func()
+	once   sync.Once
+	mark   func()
+	markAt func(time.Time)
+}
+
+// commitAt records a first byte that was read beneath the tracker.
+func (r *usageTTFTReadCloser) commitAt(at time.Time) {
+	if r == nil || at.IsZero() || r.markAt == nil {
+		return
+	}
+	r.once.Do(func() { r.markAt(at) })
 }
 
 func (r *usageTTFTReadCloser) Read(p []byte) (int, error) {

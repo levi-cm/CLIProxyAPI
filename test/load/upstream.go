@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"crypto/ecdsa"
@@ -24,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // fakeHosts resolve to loopback inside the namespace. The router therefore uses
@@ -33,7 +36,8 @@ var fakeHosts = []string{"api.anthropic.com", "platform.claude.com", "console.an
 // record is one request as seen by the client and by the mock upstream. Both
 // run in this process, so all times come from one clock.
 type record struct {
-	size, upstreamSize      int
+	size, upstreamSize      int       // plain body bytes: sent by the client, received by the upstream
+	wireSize                int       // upstream body bytes as they travelled
 	sent                    time.Time // client finished sending the body
 	upHead, upFirst, upLast time.Time // upstream got the header, first and last body byte
 	upReply, reply, done    time.Time // upstream wrote, client got the first event; client finished
@@ -169,38 +173,79 @@ func (u *upstream) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func accountUUID(account string) string { return "00000000-0000-4000-a000-00000000000" + account }
 
+// wireBody passes a body through the shared line as it arrives, still encoded.
+type wireBody struct {
+	u     *upstream
+	body  io.Reader
+	total int
+	first time.Time
+}
+
+func (b *wireBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if n > 0 {
+		if b.first.IsZero() {
+			b.first = time.Now()
+		}
+		b.total += n
+		b.u.received.Add(int64(n))
+		b.u.line.take(n)
+	}
+	return n, err
+}
+
+// zstdDecoders keeps the decoder's buffers out of the generator's memory.
+var zstdDecoders = sync.Pool{New: func() any {
+	d, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		panic(err)
+	}
+	return d
+}}
+
 // messages reads the whole body and remembers only its last mark.
 func (u *upstream) messages(w http.ResponseWriter, req *http.Request, head time.Time, account string, reset time.Time) {
 	pooled := readBuffers.Get().(*[]byte)
 	buf := *pooled
 	keep, total := 0, 0
 	mark := make([]byte, 0, markLen)
-	var first time.Time
-	for {
-		n, err := req.Body.Read(buf[keep:])
+	wire := &wireBody{u: u, body: req.Body}
+	plain, errDecode := io.Reader(wire), error(nil)
+	switch encoding := req.Header.Get("Content-Encoding"); encoding {
+	case "":
+	case "gzip":
+		plain, errDecode = gzip.NewReader(bufio.NewReaderSize(wire, 64<<10))
+	case "zstd":
+		decoder := zstdDecoders.Get().(*zstd.Decoder)
+		defer func() { _ = decoder.Reset(nil); zstdDecoders.Put(decoder) }()
+		plain, errDecode = decoder, decoder.Reset(wire)
+	default:
+		errDecode = fmt.Errorf("unknown encoding %q", encoding)
+	}
+	for errDecode == nil {
+		var n int
+		n, errDecode = plain.Read(buf[keep:])
 		if n > 0 {
-			if first.IsZero() {
-				first = time.Now()
-			}
 			total += n
-			u.received.Add(int64(n))
-			u.line.take(n)
 			window := buf[:keep+n]
 			if i := bytes.LastIndex(window, []byte(markPrefix)); i >= 0 && len(window)-i >= markLen {
 				mark = append(mark[:0], window[i:i+markLen]...)
 			}
 			keep = copy(buf, window[max(0, len(window)-markLen):])
 		}
-		if err != nil {
-			break
-		}
+	}
+	if errDecode != io.EOF {
+		readBuffers.Put(pooled)
+		http.Error(w, `{"type":"error","error":{"type":"invalid_request_error","message":"load test: unreadable body"}}`, http.StatusBadRequest)
+		return
 	}
 	last := time.Now()
 	readBuffers.Put(pooled)
 	var r *record
 	u.ledger.set(func() {
 		if r = u.ledger.mark[string(mark)]; r != nil {
-			r.upHead, r.upFirst, r.upLast, r.upstreamSize, r.account = head, first, last, total, account
+			r.upHead, r.upFirst, r.upLast, r.account = head, wire.first, last, account
+			r.upstreamSize, r.wireSize = total, wire.total
 		}
 	})
 

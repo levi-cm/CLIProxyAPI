@@ -268,6 +268,9 @@ var claudeCodeRoundTripperCache = internalcache.NewBoundedLRU[string, http.Round
 var claudeCodeMessagesHeaderOrder = []string{
 	"Accept",
 	"Authorization",
+	// Only on compressed bodies. Not captured from a native client: this is its
+	// place in the bytewise order that all other names in this block follow.
+	"Content-Encoding",
 	"Content-Type",
 	"User-Agent",
 	"X-Claude-Code-Session-Id",
