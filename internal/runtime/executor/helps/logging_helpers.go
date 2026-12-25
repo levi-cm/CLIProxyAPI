@@ -34,7 +34,7 @@ type UpstreamRequestLog struct {
 	URL       string
 	Method    string
 	Headers   http.Header
-	Body      []byte
+	Body      []byte // Body must not be modified after it was recorded.
 	Provider  string
 	AuthID    string
 	AuthLabel string
@@ -87,7 +87,7 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	if source, ok := apiRequestSource(ginCtx); ok {
 		if errWrite := source.AppendBytes([]byte(builder.String())); errWrite == nil {
 			if len(info.Body) > 0 {
-				if errBody := source.AppendBytes(info.Body); errBody != nil {
+				if errBody := source.AppendShared(info.Body); errBody != nil {
 					log.WithError(errBody).Warn("failed to append api request body log part")
 				}
 			} else if errEmpty := source.AppendBytes([]byte("<empty>")); errEmpty != nil {
