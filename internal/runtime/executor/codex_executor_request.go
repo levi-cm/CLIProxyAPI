@@ -58,6 +58,16 @@ func translateCodexRequestPairWithUpdateIntent(from, to sdktranslator.Format, mo
 	return originalTranslated, body, changed, err
 }
 
+// codexRuleOriginal returns the payload to translate as the original side of a
+// request pair. Without a rule that reads the original, the payload itself is
+// used, which saves translating a second conversation.
+func (e *CodexExecutor) codexRuleOriginal(original, payload []byte) []byte {
+	if helps.PayloadRulesReadOriginal(e.cfg) {
+		return original
+	}
+	return payload
+}
+
 // PrepareRequest injects Codex credentials into the outgoing HTTP request.
 func (e *CodexExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
@@ -577,12 +587,16 @@ func normalizeCodexParallelToolCallsForTools(body []byte) []byte {
 }
 
 func publishCodexImageToolUsage(ctx context.Context, reporter *helps.UsageReporter, body []byte, completedData []byte) {
+	publishCodexImageToolUsageForModel(ctx, reporter, codexImageGenerationToolModel(body), completedData)
+}
+
+func publishCodexImageToolUsageForModel(ctx context.Context, reporter *helps.UsageReporter, model string, completedData []byte) {
 	detail, ok := helps.ParseCodexImageToolUsage(completedData)
 	if !ok {
 		return
 	}
 	reporter.EnsurePublished(ctx)
-	reporter.PublishAdditionalModel(ctx, codexImageGenerationToolModel(body), detail)
+	reporter.PublishAdditionalModel(ctx, model, detail)
 }
 
 func codexImageGenerationToolModel(body []byte) string {

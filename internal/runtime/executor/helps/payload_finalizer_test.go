@@ -5,6 +5,7 @@ import (
 	"context"
 	"mime/multipart"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -28,6 +29,42 @@ func TestPayloadFinalizerDefaultsUseOriginalAndNormalizeBeforeRules(t *testing.T
 	out := FinalizePayload(WithPayloadFinalizer(context.Background(), finalize), body)
 	if gjson.GetBytes(out, "missing").String() != "user default" || gjson.GetBytes(out, "present").String() != "caller" || gjson.GetBytes(out, "late").Exists() || gjson.GetBytes(out, "tools.0.function.parameters.properties.count.type").String() != "number" {
 		t.Fatalf("unexpected final payload: %s", out)
+	}
+}
+
+func TestPayloadFinalizerCopiesOriginalOnlyForDefaultRules(t *testing.T) {
+	model := []config.PayloadModelRule{{Name: "m"}}
+	original := []byte(`{"kept":"client","text":"` + strings.Repeat("x", 1<<20) + `"}`)
+	allocated := func(payload config.PayloadConfig) (int64, PayloadFinalizer) {
+		cfg := &config.Config{Payload: payload}
+		var finalize PayloadFinalizer
+		result := testing.Benchmark(func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				finalize = NewPayloadFinalizer(cfg, "codex", "m", "codex", "", original, cliproxyexecutor.Request{Model: "m"}, cliproxyexecutor.Options{})
+			}
+		})
+		return result.AllocedBytesPerOp(), finalize
+	}
+	bytesUsed, finalize := allocated(config.PayloadConfig{Override: []config.PayloadRule{{Models: model, Params: map[string]any{"kept": "rule"}}}})
+	if bytesUsed > 4096 {
+		t.Errorf("override rules copied the original: %d bytes", bytesUsed)
+	}
+	if out := finalize([]byte(`{"kept":"built-in"}`)); gjson.GetBytes(out, "kept").String() != "rule" {
+		t.Errorf("override not applied: %s", out)
+	}
+	for name, payload := range map[string]config.PayloadConfig{
+		"default":     {Default: []config.PayloadRule{{Models: model, Params: map[string]any{"kept": "rule", "new": "rule"}}}},
+		"default-raw": {DefaultRaw: []config.PayloadRule{{Models: model, Params: map[string]any{"kept": `"rule"`, "new": `"rule"`}}}},
+	} {
+		bytesUsed, finalize = allocated(payload)
+		if bytesUsed < 1<<20 {
+			t.Errorf("%s: the original must be a snapshot, %d bytes", name, bytesUsed)
+		}
+		out := finalize([]byte(`{"kept":"built-in"}`))
+		if gjson.GetBytes(out, "kept").String() != "built-in" || gjson.GetBytes(out, "new").String() != "rule" {
+			t.Errorf("%s: unexpected result %s", name, out)
+		}
 	}
 }
 
