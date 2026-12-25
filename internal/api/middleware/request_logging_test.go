@@ -938,3 +938,45 @@ func TestResponseWriterLogOnErrorOnlyZeroBufferUntilActionableError(t *testing.T
 		t.Fatalf("wrapper.body.String() = %q, want %q", got, errFrame)
 	}
 }
+
+type failingBody struct{ err error }
+
+func (b failingBody) Read([]byte) (int, error) { return 0, b.err }
+
+func TestReadSizedRequestBody(t *testing.T) {
+	const body = "0123456789"
+	for _, length := range []int64{-1, 0, 4, 10, 20, maxPresizedRequestBodyBytes + 1} {
+		got, errRead := readSizedRequestBody(strings.NewReader(body), length)
+		if errRead != nil || string(got) != body {
+			t.Fatalf("declared length %d: got %q, error %v", length, got, errRead)
+		}
+	}
+	for _, errWant := range []error{&http.MaxBytesError{Limit: 5}, io.ErrUnexpectedEOF} {
+		for _, prefix := range []string{"", body} {
+			if _, errRead := readSizedRequestBody(io.MultiReader(strings.NewReader(prefix), failingBody{errWant}), 20); !errors.Is(errRead, errWant) {
+				t.Fatalf("after %d bytes: error = %v, want %v", len(prefix), errRead, errWant)
+			}
+		}
+	}
+}
+
+func TestCapturedRequestBodyIsNotSharedWithHandlers(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader("original"))
+	info := &RequestInfo{}
+	if errCapture := captureRequestInfoBody(c, info); errCapture != nil {
+		t.Fatal(errCapture)
+	}
+	body := c.Request.Body.(*capturedRequestBody)
+	got := body.CopyUnread()
+	if string(got) != "original" {
+		t.Fatalf("handler body = %q", got)
+	}
+	clear(got)
+	if string(info.Body) != "original" {
+		t.Fatalf("logged body changed to %q", info.Body)
+	}
+	if rest, errRest := io.ReadAll(body); errRest != nil || len(rest) != 0 {
+		t.Fatalf("body was not consumed: %q, %v", rest, errRest)
+	}
+}

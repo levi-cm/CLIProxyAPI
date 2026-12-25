@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 )
 
 type discardResponseWriter struct{ header http.Header }
@@ -61,7 +62,7 @@ func BenchmarkStreamingRequestLog(b *testing.B) {
 	router.POST("/v1/messages", func(c *gin.Context) {
 		start := time.Now()
 		middleware.CaptureAuthenticatedRequestBody(c)
-		raw, errRead := c.GetRawData()
+		raw, errRead := handlers.ReadRawRequestBody(c)
 		if errRead != nil {
 			b.Error(errRead)
 		}

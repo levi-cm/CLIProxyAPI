@@ -17,6 +17,18 @@ import (
 // MaxRequestBodyBytesContextKey stores the configured request body size limit (in bytes) on the Gin context.
 const MaxRequestBodyBytesContextKey = "maxRequestBodyBytes"
 
+// ReadRawRequestBody reads the incoming request body without decoding it. A body
+// the request logger already holds is copied once instead of being read again
+// through growing buffers.
+func ReadRawRequestBody(c *gin.Context) ([]byte, error) {
+	if c != nil && c.Request != nil {
+		if captured, ok := c.Request.Body.(interface{ CopyUnread() []byte }); ok {
+			return captured.CopyUnread(), nil
+		}
+	}
+	return c.GetRawData()
+}
+
 // ReadRequestBody reads the incoming request body and decodes supported
 // Content-Encoding values before handlers inspect JSON fields.
 func ReadRequestBody(c *gin.Context) ([]byte, error) {
@@ -24,7 +36,7 @@ func ReadRequestBody(c *gin.Context) ([]byte, error) {
 	if c != nil {
 		maxBytes = c.GetInt64(MaxRequestBodyBytesContextKey)
 	}
-	raw, err := c.GetRawData()
+	raw, err := ReadRawRequestBody(c)
 	if err != nil {
 		return nil, err
 	}
