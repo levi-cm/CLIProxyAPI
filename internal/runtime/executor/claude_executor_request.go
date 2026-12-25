@@ -1613,9 +1613,16 @@ func applyClaudeHeadersWithNativeProfile(
 // call. Folding the wire-casing pass in here makes it structurally impossible
 // for one of the three request paths to drift away from the others, which is
 // exactly how the streaming and non-streaming beta sets diverged before.
-func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+//
+// body is the finished plaintext body of req. Compression only changes how it
+// travels, so payload rules and the request log stay ahead of it. It covers
+// /v1/messages alone: token counts are rare and small.
+func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	if cfg != nil && cfg.Claude.UpstreamRequestCompression && isAnthropicUpstreamURL(req.URL) && req.URL.Path == "/v1/messages" {
+		return helps.ClaudeRequestGzip.Do(client, req, body)
+	}
 	return client.Do(req)
 }
 
