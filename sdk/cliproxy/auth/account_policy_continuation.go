@@ -23,79 +23,101 @@ func policyRequestHasLocalState(opts cliproxyexecutor.Options) bool {
 }
 
 func policyContinuationCategory(opts cliproxyexecutor.Options) string {
+	if category := metadataContinuationCategory(opts); category != "" {
+		return category
+	}
+	root, ok := validJSONText(opts.OriginalRequest)
+	if !ok {
+		return ""
+	}
+	return requestContinuationCategory(root)
+}
+
+func metadataContinuationCategory(opts cliproxyexecutor.Options) string {
 	for _, key := range []string{"turn_state", "previous_response_id", "encrypted_reasoning", "encrypted_content"} {
 		if stateValuePresent(opts.Metadata[key]) {
 			return "execution_metadata." + key
 		}
 	}
-	var root map[string]any
-	if json.Unmarshal(opts.OriginalRequest, &root) != nil {
-		return ""
-	}
+	return ""
+}
+
+func requestContinuationCategory(root string) string {
 	if category := responseContinuationCategory(root); category != "" {
 		return category
 	}
 	// Some Responses transports wrap create parameters in response. This is a
 	// single protocol envelope, not a recursive walk through application data.
-	if kind, _ := root["type"].(string); kind == "response.create" || kind == "response.append" {
-		if response, ok := root["response"].(map[string]any); ok {
-			return responseContinuationCategory(response)
-		}
+	var envelope [2]string
+	jsonFields(root, []string{"type", "response"}, envelope[:])
+	if kind := jsonString(envelope[0]); kind == "response.create" || kind == "response.append" {
+		return responseContinuationCategory(envelope[1])
 	}
 	return ""
 }
 
 func stateValuePresent(v any) bool { return v != nil && v != "" }
 
-func responseContinuationCategory(root map[string]any) string {
-	if reasoning, ok := root["reasoning"].(map[string]any); ok {
-		for _, key := range []string{"encrypted_content", "encrypted_reasoning"} {
-			if stateValuePresent(reasoning[key]) {
-				return "reasoning." + key
-			}
+func rawStateValuePresent(raw string) bool { return jsonPresent(raw) && raw != `""` }
+
+var (
+	continuationReasoningFields = []string{"encrypted_content", "encrypted_reasoning"}
+	continuationRootFields      = []string{"previous_response_id", "conversation_id", "conversation", "turn_state", "encrypted_reasoning", "encrypted_content", "reasoning", "input", "messages"}
+	continuationItemFields      = []string{"encrypted_content", "encrypted_reasoning", "type", "role", "content"}
+)
+
+func responseContinuationCategory(root string) string {
+	var fields [9]string
+	jsonFields(root, continuationRootFields, fields[:])
+	const states = 6
+	var reasoning [2]string
+	jsonFields(fields[states], continuationReasoningFields, reasoning[:])
+	for i, key := range continuationReasoningFields {
+		if rawStateValuePresent(reasoning[i]) {
+			return "reasoning." + key
 		}
 	}
-
-	for _, key := range []string{"previous_response_id", "conversation_id", "conversation", "turn_state", "encrypted_reasoning", "encrypted_content"} {
-		if stateValuePresent(root[key]) {
+	for i, key := range continuationRootFields[:states] {
+		if rawStateValuePresent(fields[i]) {
 			return key
 		}
 	}
-	for _, key := range []string{"input", "messages"} {
-		items, _ := root[key].([]any)
-		for _, value := range items {
-			item, ok := value.(map[string]any)
-			if !ok {
-				continue
+	category := ""
+	for _, items := range fields[states+1:] {
+		forEachJSONElement(items, func(value string) bool {
+			var item [5]string
+			jsonFields(value, continuationItemFields, item[:])
+			if category = continuationItemCategory(item); category != "" {
+				return false
 			}
-			if category := continuationItemCategory(item); category != "" {
-				return category
-			}
-			kind, _ := item["type"].(string)
-			role, _ := item["role"].(string)
+			kind, role := jsonString(item[2]), jsonString(item[3])
 			if kind == "message" || kind == "" && (role == "assistant" || role == "user") {
-				content, _ := item["content"].([]any)
-				for _, part := range content {
-					if obj, ok := part.(map[string]any); ok {
-						if category := continuationItemCategory(obj); category != "" {
-							return category
-						}
-					}
-				}
+				forEachJSONElement(item[4], func(value string) bool {
+					var part [5]string
+					jsonFields(value, continuationItemFields, part[:])
+					category = continuationItemCategory(part)
+					return category == ""
+				})
 			}
+			return category == ""
+		})
+		if category != "" {
+			return category
 		}
 	}
 	return ""
 }
 
-func continuationItemCategory(item map[string]any) string {
-	kind, _ := item["type"].(string)
-	switch kind {
-	case "item_reference", "compaction":
-		return kind
+// continuationItemCategory takes the values of continuationItemFields.
+func continuationItemCategory(item [5]string) string {
+	switch jsonString(item[2]) {
+	case "item_reference":
+		return "item_reference"
+	case "compaction":
+		return "compaction"
 	case "reasoning":
-		for _, key := range []string{"encrypted_content", "encrypted_reasoning"} {
-			if stateValuePresent(item[key]) {
+		for i, key := range continuationReasoningFields {
+			if rawStateValuePresent(item[i]) {
 				return "reasoning." + key
 			}
 		}

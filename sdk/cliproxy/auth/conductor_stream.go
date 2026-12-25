@@ -331,24 +331,28 @@ func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
 	return completed, incomplete
 }
 
+var completionFields = []string{"error", "type", "status", "response", "delta", "choices", "candidates"}
+
 func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
-	var obj map[string]any
-	if err := json.Unmarshal(rawJSON, &obj); err != nil || len(obj) == 0 {
+	object, ok := validJSONText(rawJSON)
+	if !ok {
 		return false, false
 	}
-	if obj["error"] != nil {
+	var fields [7]string
+	jsonFields(object, completionFields, fields[:])
+	if jsonPresent(fields[0]) {
 		return false, true
 	}
-	eventType, _ := obj["type"].(string)
-	eventType = strings.TrimSpace(eventType)
-	status, _ := obj["status"].(string)
-	status = strings.ToLower(strings.TrimSpace(status))
-	if respObj, ok := obj["response"].(map[string]any); ok {
-		if respObj["error"] != nil || respObj["incomplete_details"] != nil {
+	eventType := strings.TrimSpace(jsonString(fields[1]))
+	status := strings.ToLower(strings.TrimSpace(jsonString(fields[2])))
+	if response := fields[3]; response != "" {
+		var values [3]string
+		jsonFields(response, []string{"error", "incomplete_details", "status"}, values[:])
+		if jsonPresent(values[0]) || jsonPresent(values[1]) {
 			incomplete = true
 		}
-		if respStatus, _ := respObj["status"].(string); strings.TrimSpace(respStatus) != "" {
-			status = strings.ToLower(strings.TrimSpace(respStatus))
+		if respStatus := strings.TrimSpace(jsonString(values[2])); respStatus != "" {
+			status = strings.ToLower(respStatus)
 		}
 	}
 	switch status {
@@ -364,53 +368,37 @@ func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
 		}
 		return false, true
 	case "message_delta":
-		if deltaObj, ok := obj["delta"].(map[string]any); ok {
-			if sr, okSR := deltaObj["stop_reason"].(string); okSR {
-				switch strings.ToLower(strings.TrimSpace(sr)) {
-				case "max_tokens", "StopSequenceMaxTokens":
-					incomplete = true
-				case "end_turn", "stop_sequence", "tool_use":
-					completed = true
-				}
-			}
+		var stopReason [1]string
+		jsonFields(fields[4], []string{"stop_reason"}, stopReason[:])
+		switch strings.ToLower(strings.TrimSpace(jsonString(stopReason[0]))) {
+		case "max_tokens", "StopSequenceMaxTokens":
+			incomplete = true
+		case "end_turn", "stop_sequence", "tool_use":
+			completed = true
 		}
 	}
-	if choices, ok := obj["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, okChoice := item.(map[string]any)
-			if !okChoice {
-				continue
-			}
-			fr, okFR := choice["finish_reason"].(string)
-			if !okFR {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(fr)) {
-			case "length", "content_filter":
-				incomplete = true
-			case "stop", "tool_calls", "function_call", "end_turn":
-				completed = true
-			}
+	forEachJSONElement(fields[5], func(choice string) bool {
+		var reason [1]string
+		jsonFields(choice, []string{"finish_reason"}, reason[:])
+		switch strings.ToLower(strings.TrimSpace(jsonString(reason[0]))) {
+		case "length", "content_filter":
+			incomplete = true
+		case "stop", "tool_calls", "function_call", "end_turn":
+			completed = true
 		}
-	}
-	if candidates, ok := obj["candidates"].([]any); ok {
-		for _, item := range candidates {
-			cand, okCand := item.(map[string]any)
-			if !okCand {
-				continue
-			}
-			fr, okFR := cand["finishReason"].(string)
-			if !okFR {
-				continue
-			}
-			switch strings.ToUpper(strings.TrimSpace(fr)) {
-			case "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER":
-				incomplete = true
-			case "STOP":
-				completed = true
-			}
+		return true
+	})
+	forEachJSONElement(fields[6], func(candidate string) bool {
+		var reason [1]string
+		jsonFields(candidate, []string{"finishReason"}, reason[:])
+		switch strings.ToUpper(strings.TrimSpace(jsonString(reason[0]))) {
+		case "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER":
+			incomplete = true
+		case "STOP":
+			completed = true
 		}
-	}
+		return true
+	})
 	return completed, incomplete
 }
 
