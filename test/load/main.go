@@ -15,6 +15,7 @@
 //	-think 1s -stream 3s   closed loop close to saturation
 //	-rate 10               open loop, 10 requests/s in total
 //	-line-mbit 21.4        a shared upstream line of that speed
+//	-compress              compressed upstream request bodies
 //	-profile DIR           CPU, mutex, block and heap profiles (slows the router a little)
 //	-agents 300 -measure 10m -router-cpus 0-7 -gen-cpus 8-15 -max-mem-mb 8000   a large host
 //
@@ -52,7 +53,7 @@ type options struct {
 	mutexFraction, blockRateNS                     int
 	bodyMB, bindingsMB, rate, lineMbit             float64
 	warmup, measure, think, stream, ttft           time.Duration
-	keepLogs                                       bool
+	keepLogs, compress                             bool
 }
 
 const insideEnv = "LOADTEST_INSIDE_NAMESPACE"
@@ -79,6 +80,7 @@ func main() {
 	flag.IntVar(&o.events, "events", 170, "content events per answer")
 	flag.Float64Var(&o.rate, "rate", 0, "open loop: total requests per second (0 = closed loop with -think)")
 	flag.Float64Var(&o.lineMbit, "line-mbit", 0, "shared upstream line speed in Mbit/s (0 = unlimited)")
+	flag.BoolVar(&o.compress, "compress", false, "let the router compress its upstream request bodies")
 	flag.IntVar(&o.maxMemMB, "max-mem-mb", 700, "stop when router plus generator use more")
 	flag.IntVar(&o.minAvailMB, "min-avail-mb", 1200, "stop when the host has less memory available")
 	flag.BoolVar(&o.keepLogs, "keep-logs", false, "do not delete finished request logs during the run")
@@ -167,6 +169,9 @@ server: {host: "127.0.0.1", port: 18317, trusted-proxies: []}
 management: {allow-remote: false, disable-control-panel: true, disable-auto-update-panel: true}
 oauth: {auth-dir: %q}
 `, filepath.Join(dir, "state"), o.profile != "", apiKey, filepath.Join(dir, "auths"))
+	if o.compress { // older routers do not know these keys
+		config += "upstream: {claude: {upstream-request-compression: true}, codex: {upstream-request-compression: true}}\n"
+	}
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0o600); err != nil {
 		return err
 	}
@@ -542,7 +547,7 @@ func summarize(o *options, led *ledger, a, b usage, t0, t1 time.Time) map[string
 	in := func(t time.Time) bool { return !t.IsZero() && !t.Before(t0) && t.Before(t1) }
 	seconds := t1.Sub(t0).Seconds()
 	var offered, forwarded, finished, stuck, sending int
-	var got, want float64
+	var got, want, wire float64
 	var head, first, last, upload, back []float64
 	bySize := map[string][]float64{}
 	halves := [2][]float64{}
@@ -552,6 +557,7 @@ func summarize(o *options, led *ledger, a, b usage, t0, t1 time.Time) map[string
 			forwarded++
 			got += float64(r.upstreamSize)
 			want += float64(r.size)
+			wire += float64(r.wireSize)
 			accounts[r.account]++
 			upload = append(upload, r.upLast.Sub(r.upFirst).Seconds())
 		}
@@ -601,7 +607,8 @@ func summarize(o *options, led *ledger, a, b usage, t0, t1 time.Time) map[string
 		"agents": o.agents, "seconds": round(seconds), "think": o.think.String(), "stream": o.stream.String(), "rate": o.rate, "line_mbit": o.lineMbit,
 		"router_cpus": o.routerCPUs, "generator_cpus": o.genCPUs, "profiled": o.profile != "",
 		"sent_per_s": round(float64(offered) / seconds), "forwarded_per_s": round(float64(forwarded) / seconds), "finished_per_s": round(float64(finished) / seconds),
-		"mbit_per_s": round(got * 8 / 1e6 / seconds), "mean_body_mb": round(got / per / 1e6), "forwarded_to_sent_bytes": round(got / max(1, want)),
+		"mbit_per_s": round(wire * 8 / 1e6 / seconds), "mean_body_mb": round(got / per / 1e6), "forwarded_to_sent_bytes": round(got / max(1, want)),
+		"compress": o.compress, "mean_wire_body_mb": round(wire / per / 1e6), "wire_to_plain_bytes": round(wire / max(1, got)),
 		"added_delay_header_s": quantiles(head), "added_delay_first_byte_s": quantiles(first), "added_delay_last_byte_s": quantiles(last),
 		"added_delay_last_byte_by_size_s": sizes, "added_delay_first_half_s": quantiles(halves[0]), "added_delay_second_half_s": quantiles(halves[1]),
 		"upload_s": quantiles(upload), "first_event_delay_s": quantiles(back),
