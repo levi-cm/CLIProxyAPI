@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -161,6 +162,23 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 		httpReq.Header.Set("Session-Id", cache.ID)
 	}
 	return httpReq, rawJSON, nil
+}
+
+// doResponsesRequest sends one /responses request whose finished plaintext body
+// is body. Like the native client it compresses only ChatGPT-backend requests
+// with an OAuth login; API keys, Sign in with ChatGPT, custom base URLs and
+// /responses/compact stay uncompressed.
+func (e *CodexExecutor) doResponsesRequest(client *http.Client, req *http.Request, body []byte, auth *cliproxyauth.Auth, clientHeaders http.Header) (*http.Response, error) {
+	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
+		isCodexBackendResponsesURL(req.URL) && !codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(req.Context(), auth, clientHeaders) {
+		return helps.CodexRequestZstd.Do(client, req, body)
+	}
+	return client.Do(req)
+}
+
+func isCodexBackendResponsesURL(u *url.URL) bool {
+	return u != nil && u.User == nil && u.Scheme == "https" && strings.EqualFold(u.Hostname(), "chatgpt.com") &&
+		(u.Port() == "" || u.Port() == "443") && u.Path == "/backend-api/codex/responses"
 }
 
 func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, clientHeaders ...http.Header) {
