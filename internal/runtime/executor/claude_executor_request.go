@@ -653,7 +653,7 @@ func claudeBodyUsesAdvancedToolUse(body []byte) bool {
 // claudeBodyHasAdvisorTool reports whether the request body declares an
 // advisor server tool.
 func claudeBodyHasAdvisorTool(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
+	tools := util.GetGJSONBytesNoCopy(body, "tools")
 	if !tools.IsArray() {
 		return false
 	}
@@ -1028,35 +1028,42 @@ func disableThinkingIfToolChoiceForced(body []byte) []byte {
 //   - thinking active: temperature must be 1, top_p must be >= 0.95, top_k unset
 //   - otherwise: temperature and top_p cannot both be specified
 func normalizeClaudeSamplingForUpstream(body []byte, nativeOwned bool) []byte {
+	// These fields are usually absent, so look before editing the whole body.
+	fields := helps.ClaudeBodyWithoutMessages(body)
+	remove := func(path string) {
+		if gjson.GetBytes(fields, path).Exists() {
+			body, _ = sjson.DeleteBytes(body, path)
+		}
+	}
 	thinkingActive := false
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String())) {
+	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(fields, "thinking.type").String())) {
 	case "enabled", "adaptive", "auto":
 		thinkingActive = true
 	}
 
 	if !nativeOwned {
-		body, _ = sjson.DeleteBytes(body, "temperature")
-		body, _ = sjson.DeleteBytes(body, "top_p")
+		remove("temperature")
+		remove("top_p")
 		if thinkingActive {
-			body, _ = sjson.DeleteBytes(body, "top_k")
+			remove("top_k")
 		}
 		return body
 	}
 
 	if thinkingActive {
-		if temperature := gjson.GetBytes(body, "temperature"); temperature.Exists() && temperature.Num != 1 {
-			body, _ = sjson.DeleteBytes(body, "temperature")
+		if temperature := gjson.GetBytes(fields, "temperature"); temperature.Exists() && temperature.Num != 1 {
+			remove("temperature")
 		}
-		if topP := gjson.GetBytes(body, "top_p"); topP.Exists() && topP.Num < 0.95 {
-			body, _ = sjson.DeleteBytes(body, "top_p")
+		if topP := gjson.GetBytes(fields, "top_p"); topP.Exists() && topP.Num < 0.95 {
+			remove("top_p")
 		}
-		body, _ = sjson.DeleteBytes(body, "top_k")
+		remove("top_k")
 		return body
 	}
 	// Anthropic accepts either one but not both; temperature is the knob native
 	// Claude Code actually sends, so top_p is the one that gives way.
-	if gjson.GetBytes(body, "temperature").Exists() && gjson.GetBytes(body, "top_p").Exists() {
-		body, _ = sjson.DeleteBytes(body, "top_p")
+	if gjson.GetBytes(fields, "temperature").Exists() && gjson.GetBytes(fields, "top_p").Exists() {
+		remove("top_p")
 	}
 	return body
 }

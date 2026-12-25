@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -618,7 +619,7 @@ func extractThinkingConfig(body []byte, provider string) ThinkingConfig {
 
 	switch provider {
 	case "claude":
-		return extractClaudeConfig(body)
+		return extractClaudeConfig(claudeThinkingFields(body))
 	case "gemini", "antigravity":
 		return extractGeminiConfig(body, provider)
 	case "interactions":
@@ -724,6 +725,26 @@ func reasoningEffortFromConfig(config ThinkingConfig) string {
 	default:
 		return ""
 	}
+}
+
+// claudeThinkingFields copies the fields extractClaudeConfig reads, so that its
+// lookups do not each walk the conversation. Repeated keys are all kept, because
+// a path lookup may skip one that is not an object.
+func claudeThinkingFields(body []byte) []byte {
+	fields := []byte("{")
+	util.ParseGJSONBytesNoCopy(body).ForEach(func(key, value gjson.Result) bool {
+		if key.Str == "thinking" || key.Str == "output_config" {
+			if len(fields) > 1 {
+				fields = append(fields, ',')
+			}
+			fields = append(fields, '"')
+			fields = append(fields, key.Str...)
+			fields = append(fields, `":`...)
+			fields = append(fields, value.Raw...)
+		}
+		return true
+	})
+	return append(fields, '}')
 }
 
 // extractClaudeConfig extracts thinking configuration from Claude format request body.

@@ -33,8 +33,14 @@ func ClaudeAgentSessionUUIDForRequest(headers http.Header, originalPayload, tran
 				delete(headers, key)
 			}
 		}
+		// Without translation both are the same slice.
+		same := len(originalPayload) > 0 && len(originalPayload) == len(translatedPayload) && &originalPayload[0] == &translatedPayload[0]
 		originalPayload = withoutClaudeMetadataUserID(originalPayload)
-		translatedPayload = withoutClaudeMetadataUserID(translatedPayload)
+		if same {
+			translatedPayload = originalPayload
+		} else {
+			translatedPayload = withoutClaudeMetadataUserID(translatedPayload)
+		}
 	}
 	return claudeAgentSessionUUID(headers, originalPayload, translatedPayload, metadataSets...)
 }

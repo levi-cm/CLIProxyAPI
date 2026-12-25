@@ -121,7 +121,7 @@ var prefilterSeeds = []string{
 
 func checkPrefilterEquivalence(t *testing.T, body []byte) {
 	t.Helper()
-	if got, want := isClaudeTitleHelperRequest(body), referenceIsClaudeTitleHelperRequest(body); got != want {
+	if got, want := isClaudeTitleHelperRequest(body, ClaudeBodyWithoutMessages(body)), referenceIsClaudeTitleHelperRequest(body); got != want {
 		t.Fatalf("isClaudeTitleHelperRequest(%q) = %v, reference %v", body, got, want)
 	}
 	if got, want := ClaudePayloadHas1hTTL(body), referenceClaudePayloadHas1hTTL(body); got != want {
