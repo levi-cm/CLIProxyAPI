@@ -11,7 +11,7 @@ import uuid
 import socket
 import sys
 from gates import Gates
-from backend import Backend
+from backend import Backend,DrainConnection
 from core import Cutover,IdleWindow
 
 from common import ROOT,STATE_DIR,LOCKS,RUNNER_SUFFIXES,atomic,compose_leftovers,digest,inspect,key,lock_available,owners,preserve_owners,probe,run,single_flight_held,write_in_place,writers
@@ -149,7 +149,11 @@ def handover_stop(fixture,name,old_image,old_commit,before,created,original_conf
     write_in_place(fixture/'config.yaml',original_config)
     c=create(fixture,name,old_image);created.append(c)
     elapsed,_=start(c,old_commit,HANDOVER_LIMIT_SECONDS);writers(fixture/STATE_SOURCE,True)
-    preserve_owners(before,fixture/STATE_SOURCE);halt(c,fixture/STATE_SOURCE)
+    preserve_owners(before,fixture/STATE_SOURCE)
+    # This first start imports for up to a minute. Flush that now: on a busy disk
+    # its writeback otherwise outlasts the bounded stop below.
+    run(['sync','-f',str(fixture/STATE_SOURCE)],timeout=HANDOVER_LIMIT_SECONDS)
+    halt(c,fixture/STATE_SOURCE)
     return round(elapsed,3)
 
 
@@ -295,6 +299,11 @@ class FixtureBackend(Backend):
         if not self.m.get('fixture_repo') or self.repo==ROOT:raise RuntimeError('fixture worker cannot target production')
         if not inspect(self.m['old_id'])['State']['Running']:raise RuntimeError('fixture original not running')
         writers(self.state,True)
+        # The gate below allows one second for the activity read. Production
+        # answers it from warm data all day; the fixture's first answer is cold.
+        warm=DrainConnection(self.m['old_pid'])
+        try:warm.socket.settimeout(10);warm.activity()
+        finally:warm.close()
         if getattr(self,'evidence',None) is not None:
             run(['nsenter','-t',str(self.m['old_pid']),'-n','/usr/bin/python3',Path(__file__).parent/'main.py','probe','--commit',self.m['old_commit']],timeout=3)
             after=time.monotonic();deadline=after+3

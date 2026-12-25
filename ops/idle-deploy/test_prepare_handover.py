@@ -26,12 +26,13 @@ class HandoverStopTest(unittest.TestCase):
                 calls.append(('stop', c, state))
                 return 2.0
 
-            with mock.patch.object(prepare, 'writers') as writers, mock.patch.object(prepare, 'preserve_owners') as preserve:
+            with mock.patch.object(prepare, 'writers') as writers, mock.patch.object(prepare, 'preserve_owners') as preserve, \
+                    mock.patch.object(prepare, 'run', side_effect=lambda args, timeout: calls.append(tuple(args[:2]))):
                 seconds = prepare.handover_stop(fixture, 'n-handover', 'old-image', 'a' * 40, {'x': 1}, created, b'original',
                                                 create=create, start=start, halt=halt)
             self.assertEqual(seconds, 41.234)
             self.assertEqual(created, ['cid'])
-            self.assertEqual([c[0] for c in calls], ['create', 'start', 'stop'])
+            self.assertEqual([c[0] for c in calls], ['create', 'start', 'sync', 'stop'])
             self.assertEqual(calls[0], ('create', 'n-handover', 'old-image', b'original'))
             self.assertEqual(calls[1], ('start', 'cid', 'a' * 40, prepare.HANDOVER_LIMIT_SECONDS))
             writers.assert_called_once_with(fixture / prepare.STATE_SOURCE, True)

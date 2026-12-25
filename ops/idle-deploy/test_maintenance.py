@@ -79,11 +79,13 @@ class FixtureRetirementTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             b=FixtureMaintenanceBackend.__new__(FixtureMaintenanceBackend)
             b.repo=Path(tmp);b.state=Path(tmp);(b.state/'redemption.lock').touch();b.redemption=None
-            b.m={'fixture_repo':tmp,'old_id':'fixture','fixture_candidate_budget':15}
+            b.m={'fixture_repo':tmp,'old_id':'fixture','old_pid':42,'fixture_candidate_budget':15}
             b.snapshot=MagicMock();b.phase=MagicMock()
             try:
-                with patch('maintenance.inspect',return_value={'HostConfig':{'NetworkMode':'none'}}),patch('prepare.inspect',return_value={'State':{'Running':True}}),patch('prepare.writers'):
+                with patch('maintenance.inspect',return_value={'HostConfig':{'NetworkMode':'none'}}),patch('prepare.inspect',return_value={'State':{'Running':True}}),patch('prepare.writers'),patch('prepare.DrainConnection') as warm:
                     try:b.preflight()
                     except TypeError as error:self.fail('fixture retirement preflight must support the production gate: '+str(error))
                 b.snapshot.assert_called_once()
+                # The cold first activity read happens before the gate, and its socket is closed.
+                warm.assert_called_once_with(42);warm.return_value.activity.assert_called_once_with();warm.return_value.close.assert_called_once_with()
             finally:b.release_redemption()
