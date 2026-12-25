@@ -432,6 +432,12 @@ upstream:
     # Experimental full-duplex Codex Responses WebSocket steering (default: false).
     # Keeps one upstream account/model per socket; accepted input is never replayed.
     response-steering: false
+    # Compress /responses request bodies with zstd, as the official Codex client does. Applies only
+    # to OAuth credentials on https://chatgpt.com/backend-api/codex; API-key credentials, custom base
+    # URLs and Sign in with ChatGPT requests are never compressed. If the backend rejects the
+    # encoding, the request is sent once more uncompressed and compression pauses for ten minutes.
+    # Hot-reloadable. Default: false.
+    upstream-request-compression: false
     # Disable forcing the official Codex User-Agent and Originator headers on HTTP/SSE and WebSocket requests.
     disable-codex-cloaking: false
     # Hold back the frames that carry nothing the client has seen - the handshake (response.created,
@@ -521,6 +527,12 @@ upstream:
     # credential serving it supports native tool search.
     # Default false keeps the translation and catalog behavior that predate tool_search support.
     tool-search: false
+
+    # Compress /v1/messages request bodies of 4096 bytes or more with gzip, as Claude Code does.
+    # Applies only to https://api.anthropic.com, which accepts gzip but neither zstd nor br; custom
+    # base URLs are never compressed. A 415, or a 400 whose error names the encoding, is sent once
+    # more uncompressed and pauses compression for ten minutes. Hot-reloadable. Default: false.
+    upstream-request-compression: false
 
     # Days to retain the cloaked currentDate pin per session, so an idle gap or a credential
     # switch cannot re-anchor the date and invalidate earlier thinking signatures and the
