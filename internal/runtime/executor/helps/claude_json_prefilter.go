@@ -44,15 +44,21 @@ func RawJSONMayContainASCII(raw, needle string) bool {
 // a 2-7 digit followed by a non-hex character, an escape truncated after that
 // digit, and an escaped backslash followed by literal text such as `\\u0041`.
 // Each of those only makes the caller fall back to a full walk.
+//
+// It steps from backslash to backslash. bytes.Index for the whole prefix gives
+// up on that where backslashes are frequent, as in the source code and tool
+// output of a conversation, and compares at every byte from there on.
 func hasPrintableASCIIUnicodeEscape(body []byte) bool {
 	for rest := body; ; {
-		i := bytes.Index(rest, []byte(`\u00`))
+		i := bytes.IndexByte(rest, '\\')
 		if i < 0 || i+4 >= len(rest) {
 			return false
 		}
-		if c := rest[i+4]; c >= '2' && c <= '7' {
-			return true
+		if rest[i+1] == 'u' && rest[i+2] == '0' && rest[i+3] == '0' {
+			if c := rest[i+4]; c >= '2' && c <= '7' {
+				return true
+			}
 		}
-		rest = rest[i+4:]
+		rest = rest[i+1:]
 	}
 }

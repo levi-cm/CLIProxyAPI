@@ -598,8 +598,9 @@ func isClaudeTitleHelperRequest(body, fields []byte) bool {
 	found := false
 	if messages := util.GetGJSONBytesNoCopy(body, "messages"); messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
-			// Most messages cannot have the system role, so do not parse them.
-			if !RawJSONMayContainASCII(msg.Raw, `"system"`) || msg.Get("role").String() != "system" {
+			// The role usually comes first, so this lookup ends there instead of
+			// scanning the content.
+			if msg.Get("role").String() != "system" {
 				return true
 			}
 			content := msg.Get("content")
