@@ -34,7 +34,19 @@ type SummaryConfig struct {
 func ExtractSummaryConfig(body []byte, format string) SummaryConfig {
 	normalized := strings.ToLower(strings.TrimSpace(format))
 	// Check the format first so unsupported targets skip whole-body validation.
-	if !summaryFormatSupported(normalized) || len(body) == 0 || !gjson.ValidBytes(body) {
+	if !summaryFormatSupported(normalized) || len(body) == 0 {
+		return SummaryConfig{}
+	}
+	if normalized == "claude" {
+		// Validating a long conversation costs more than this lookup, and most
+		// requests carry no display at all.
+		config := extractClaudeSummaryConfig(body)
+		if config.Mode != SummaryUnspecified && !gjson.ValidBytes(body) {
+			return SummaryConfig{}
+		}
+		return config
+	}
+	if !gjson.ValidBytes(body) {
 		return SummaryConfig{}
 	}
 
@@ -58,14 +70,6 @@ func ExtractSummaryConfig(body []byte, format string) SummaryConfig {
 			return config
 		}
 		if config, ok := responsesSummaryConfig(body, "reasoning.generate_summary"); ok {
-			return config
-		}
-	case "claude":
-		// Anthropic only accepts display alongside active adaptive/manual thinking.
-		if !claudeThinkingAcceptsDisplay(body) {
-			return SummaryConfig{}
-		}
-		if config, ok := claudeSummaryConfig(body, "thinking.display"); ok {
 			return config
 		}
 	case "gemini":
@@ -262,6 +266,16 @@ func summaryFormatSupported(format string) bool {
 	default:
 		return false
 	}
+}
+
+// extractClaudeSummaryConfig reads thinking.display, which Anthropic only
+// accepts alongside active adaptive or manual thinking.
+func extractClaudeSummaryConfig(body []byte) SummaryConfig {
+	config, ok := claudeSummaryConfig(body, "thinking.display")
+	if !ok || !claudeThinkingAcceptsDisplay(body) {
+		return SummaryConfig{}
+	}
+	return config
 }
 
 // claudeThinkingAcceptsDisplay reports whether the body carries an active

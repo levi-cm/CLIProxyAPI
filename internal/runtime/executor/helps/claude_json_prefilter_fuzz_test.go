@@ -8,7 +8,7 @@ import (
 )
 
 // referenceIsClaudeTitleHelperRequest is isClaudeTitleHelperRequest without
-// the jsonMayContainASCII pre-filter (the v8.0.11 implementation).
+// the JSONMayContainASCII pre-filter (the v8.0.11 implementation).
 func referenceIsClaudeTitleHelperRequest(body []byte) bool {
 	props := gjson.GetBytes(body, "output_config.format.schema.properties")
 	if props.Exists() {
@@ -53,7 +53,7 @@ func referenceIsClaudeTitleHelperRequest(body []byte) bool {
 }
 
 // referenceClaudePayloadHas1hTTL is ClaudePayloadHas1hTTL without the
-// jsonMayContainASCII pre-filter (the v8.0.11 implementation).
+// JSONMayContainASCII pre-filter (the v8.0.11 implementation).
 func referenceClaudePayloadHas1hTTL(payload []byte) bool {
 	if len(payload) == 0 || !gjson.ValidBytes(payload) {
 		return false
@@ -121,7 +121,7 @@ var prefilterSeeds = []string{
 
 func checkPrefilterEquivalence(t *testing.T, body []byte) {
 	t.Helper()
-	if got, want := isClaudeTitleHelperRequest(body), referenceIsClaudeTitleHelperRequest(body); got != want {
+	if got, want := isClaudeTitleHelperRequest(body, ClaudeBodyWithoutMessages(body)), referenceIsClaudeTitleHelperRequest(body); got != want {
 		t.Fatalf("isClaudeTitleHelperRequest(%q) = %v, reference %v", body, got, want)
 	}
 	if got, want := ClaudePayloadHas1hTTL(body), referenceClaudePayloadHas1hTTL(body); got != want {

@@ -27,8 +27,8 @@ func TestJSONMayContainASCII(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := jsonMayContainASCII([]byte(tt.body), tt.needles...); got != tt.want {
-				t.Fatalf("jsonMayContainASCII(%s, %q) = %v, want %v", tt.body, tt.needles, got, tt.want)
+			if got := JSONMayContainASCII([]byte(tt.body), tt.needles...); got != tt.want {
+				t.Fatalf("JSONMayContainASCII(%s, %q) = %v, want %v", tt.body, tt.needles, got, tt.want)
 			}
 		})
 	}
@@ -39,20 +39,20 @@ func TestJSONMayContainASCII(t *testing.T) {
 func TestPrefilteredClassifiersKeepEscapedMatches(t *testing.T) {
 	escapedTitle := `{"model":"m","system":[{"type":"text","text":"You are naming a\u0020coding session."}],` +
 		`"messages":[{"role":"user","content":"hi"}]}`
-	if !isClaudeTitleHelperRequest([]byte(escapedTitle)) {
+	if !isClaudeTitleHelperRequest([]byte(escapedTitle), ClaudeBodyWithoutMessages([]byte(escapedTitle))) {
 		t.Fatal("escaped system title instruction must still be detected")
 	}
 	plainTitle := `{"model":"m","system":"Return a short title for this.","messages":[{"role":"user","content":"hi"}]}`
-	if !isClaudeTitleHelperRequest([]byte(plainTitle)) {
+	if !isClaudeTitleHelperRequest([]byte(plainTitle), ClaudeBodyWithoutMessages([]byte(plainTitle))) {
 		t.Fatal("plain system title instruction must be detected")
 	}
 	schemaTitle := `{"model":"m","output_config":{"format":{"schema":{"properties":{"title":{"type":"string"}}}}},` +
 		`"messages":[{"role":"user","content":"<session>x</session>"}]}`
-	if !isClaudeTitleHelperRequest([]byte(schemaTitle)) {
+	if !isClaudeTitleHelperRequest([]byte(schemaTitle), ClaudeBodyWithoutMessages([]byte(schemaTitle))) {
 		t.Fatal("title schema request must be detected")
 	}
 	ordinary := `{"model":"m","system":"You are Claude Code.","messages":[{"role":"user","content":"Return a short answer"}]}`
-	if isClaudeTitleHelperRequest([]byte(ordinary)) {
+	if isClaudeTitleHelperRequest([]byte(ordinary), ClaudeBodyWithoutMessages([]byte(ordinary))) {
 		t.Fatal("ordinary request must not be a title helper")
 	}
 	escaped1h := `{"messages":[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral","ttl":"\u0031h"}}]}]}`

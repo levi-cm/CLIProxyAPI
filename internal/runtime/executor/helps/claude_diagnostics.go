@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -450,10 +451,13 @@ func resetClaudeDiagnosticsForTest() {
 // this request starts a new user prompt turn (requiring a new cc_prompt_id)
 // versus a tool continuation step (which reuses the current cc_prompt_id).
 func IsClaudeNewPromptTurn(body []byte) bool {
-	if IsClaudeProbeOrHelperRequest(body) {
-		return false
-	}
-	messages := gjson.GetBytes(body, "messages")
+	return !IsClaudeProbeOrHelperRequest(body) && ClaudeMessagesStartPromptTurn(body)
+}
+
+// ClaudeMessagesStartPromptTurn is IsClaudeNewPromptTurn for a request already
+// known to be neither a probe nor a helper.
+func ClaudeMessagesStartPromptTurn(body []byte) bool {
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if !messages.IsArray() {
 		return true
 	}
@@ -482,16 +486,18 @@ var (
 	claudePromptIDBillingPattern = regexp.MustCompile(`\s*cc_prompt_id=[^;]+;`)
 )
 
-func isClaudeProbeRequest(body []byte) bool {
-	maxTokens := gjson.GetBytes(body, "max_tokens")
+// isClaudeProbeRequest looks up everything but the messages in fields, which is
+// body itself or its ClaudeBodyWithoutMessages.
+func isClaudeProbeRequest(body, fields []byte) bool {
+	maxTokens := gjson.GetBytes(fields, "max_tokens")
 	if !maxTokens.Exists() || maxTokens.Int() != 1 {
 		return false
 	}
-	tools := gjson.GetBytes(body, "tools")
+	tools := gjson.GetBytes(fields, "tools")
 	if tools.Exists() && len(tools.Array()) > 0 {
 		return false
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if !messages.Exists() || !messages.IsArray() || len(messages.Array()) == 0 {
 		return true // headless preflight probe without messages
 	}
@@ -543,7 +549,7 @@ func isClaudeTitleHelperInstruction(body []byte) bool {
 	} else if matchesTitlePrompt(system.String()) {
 		return true
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.IsArray() {
 		for _, msg := range messages.Array() {
 			content := msg.Get("content")
@@ -561,14 +567,8 @@ func isClaudeTitleHelperInstruction(body []byte) bool {
 	return false
 }
 
-func isClaudeTitleHelperRequest(body []byte) bool {
-	// Without an output_config key the request is a helper only if one of the
-	// system title instructions below appears, so skip the walks when none can.
-	if !jsonMayContainASCII(body, "output_config", "naming a coding session", "Return a short title",
-		"Write the title in the predominant language") {
-		return false
-	}
-	props := gjson.GetBytes(body, "output_config.format.schema.properties")
+func isClaudeTitleHelperRequest(body, fields []byte) bool {
+	props := gjson.GetBytes(fields, "output_config.format.schema.properties")
 	if props.Exists() {
 		if props.Get("title").Exists() && len(props.Map()) == 1 {
 			return isClaudeTitleHelperInstruction(body)
@@ -584,7 +584,7 @@ func isClaudeTitleHelperRequest(body []byte) bool {
 			strings.Contains(t, "Return a short title") ||
 			strings.Contains(t, "Write the title in the predominant language")
 	}
-	system := gjson.GetBytes(body, "system")
+	system := gjson.GetBytes(fields, "system")
 	if system.IsArray() {
 		for _, part := range system.Array() {
 			if matchesSystemTitleInstruction(part.Get("text").String()) {
@@ -595,37 +595,39 @@ func isClaudeTitleHelperRequest(body []byte) bool {
 		return true
 	}
 
-	messages := gjson.GetBytes(body, "messages")
-	if messages.IsArray() {
-		for _, msg := range messages.Array() {
-			if msg.Get("role").String() == "system" {
-				content := msg.Get("content")
-				if content.IsArray() {
-					for _, part := range content.Array() {
-						if matchesSystemTitleInstruction(part.Get("text").String()) {
-							return true
-						}
-					}
-				} else if matchesSystemTitleInstruction(content.String()) {
-					return true
-				}
+	found := false
+	if messages := util.GetGJSONBytesNoCopy(body, "messages"); messages.IsArray() {
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			// Most messages cannot have the system role, so do not parse them.
+			if !RawJSONMayContainASCII(msg.Raw, `"system"`) || msg.Get("role").String() != "system" {
+				return true
 			}
-		}
+			content := msg.Get("content")
+			if content.IsArray() {
+				for _, part := range content.Array() {
+					found = found || matchesSystemTitleInstruction(part.Get("text").String())
+				}
+			} else {
+				found = matchesSystemTitleInstruction(content.String())
+			}
+			return !found
+		})
 	}
-	return false
+	return found
 }
 
 // IsClaudeProbeOrHelperRequest reports whether the request is a minimal
 // probe/preflight (max_tokens: 1) or an automated title generation helper,
 // which in native Claude Code do not emit cc_prompt_id or cc_prev_req.
 func IsClaudeProbeOrHelperRequest(body []byte) bool {
-	return isClaudeProbeRequest(body) || isClaudeTitleHelperRequest(body)
+	fields := ClaudeBodyWithoutMessages(body)
+	return isClaudeProbeRequest(body, fields) || isClaudeTitleHelperRequest(body, fields)
 }
 
 // IsClaudeQuotaProbeRequest reports the max_tokens=1 quota probe alone,
 // excluding the session-title helper that IsClaudeProbeOrHelperRequest also covers.
 func IsClaudeQuotaProbeRequest(body []byte) bool {
-	return isClaudeProbeRequest(body)
+	return isClaudeProbeRequest(body, body)
 }
 
 // IsClaudeSubagentRequest reports whether the incoming request originates from
@@ -637,16 +639,17 @@ func IsClaudeSubagentRequest(headers http.Header, body []byte) bool {
 	if val := HeaderValueCaseInsensitive(headers, "X-Claude-Code-Parent-Agent-Id"); val != "" {
 		return true
 	}
-	if gjson.GetBytes(body, "metadata.user_id.parent_session_id").Exists() {
+	fields := ClaudeBodyWithoutMessages(body)
+	if gjson.GetBytes(fields, "metadata.user_id.parent_session_id").Exists() {
 		return true
 	}
-	if userID := gjson.GetBytes(body, "metadata.user_id").String(); userID != "" {
+	if userID := gjson.GetBytes(fields, "metadata.user_id").String(); userID != "" {
 		if strings.Contains(userID, `"parent_session_id"`) {
 			return true
 		}
 	}
 	// Only inspect system[0].text or billing header for cc_is_subagent, never raw user message content
-	system := gjson.GetBytes(body, "system")
+	system := gjson.GetBytes(fields, "system")
 	if system.IsArray() && len(system.Array()) > 0 {
 		if strings.Contains(system.Array()[0].Get("text").String(), "cc_is_subagent=true") {
 			return true
@@ -662,7 +665,7 @@ func IsClaudeSubagentRequest(headers http.Header, body []byte) bool {
 func ClaudePayloadHas1hTTL(payload []byte) bool {
 	// A ttl of "1h" is the JSON string "1h"; its quotes are structural and never
 	// escaped, so a payload without that token cannot match.
-	if len(payload) == 0 || !jsonMayContainASCII(payload, `"1h"`) || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 || !JSONMayContainASCII(payload, `"1h"`) || !gjson.ValidBytes(payload) {
 		return false
 	}
 	has1h := false
@@ -690,7 +693,7 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 			return true
 		}
 	}
-	if messages := gjson.GetBytes(payload, "messages"); messages.IsArray() {
+	if messages := util.GetGJSONBytesNoCopy(payload, "messages"); messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
 			content := msg.Get("content")
 			if content.IsArray() {
@@ -708,9 +711,11 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 // 1h cache TTL either via a cache_control block with ttl="1h" in the payload or via
 // extended-cache-ttl-2025-04-11 in incoming Anthropic-Beta headers.
 func ClaudeSubagentRequests1h(headers http.Header, body []byte) bool {
-	if ClaudePayloadHas1hTTL(body) {
-		return true
-	}
+	return ClaudePayloadHas1hTTL(body) || ClaudeHeadersRequest1h(headers)
+}
+
+// ClaudeHeadersRequest1h reports the header half of ClaudeSubagentRequests1h.
+func ClaudeHeadersRequest1h(headers http.Header) bool {
 	betas := strings.Join(HeaderValuesCaseInsensitive(headers, "Anthropic-Beta"), ",")
 	return strings.Contains(betas, "extended-cache-ttl-2025-04-11")
 }
