@@ -245,7 +245,7 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
 	}
-	if claudeRequestSupportsEffort(body, requested) {
+	if claudeRequestSupportsEffort(body, requested, isProbeOrHelper) {
 		betas = append(betas, claudeEffortBeta)
 	}
 	if requested[claudeDangerousToolUseBeta] || gjson.GetBytes(body, "safeguards").Exists() {
@@ -586,9 +586,9 @@ func claudeIncludeMidConvClearAt(body []byte, requested map[string]bool) bool {
 	return found
 }
 
-func claudeRequestSupportsEffort(body []byte, requested map[string]bool) bool {
+func claudeRequestSupportsEffort(body []byte, requested map[string]bool, isProbeOrHelper bool) bool {
 	if len(body) > 0 {
-		if helps.IsClaudeProbeOrHelperRequest(body) {
+		if isProbeOrHelper {
 			return false
 		}
 		model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
@@ -1352,6 +1352,15 @@ func applyClaudeHeadersWithNativeProfile(
 			helperProfile = helperProfile || (!det.BetasPresent && !countTokens)
 		}
 	}
+	// The body is final and never changes below. Each of these checks walks the
+	// whole conversation, so run them once instead of at every use.
+	reqProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
+	reqSupportsEffort := claudeRequestSupportsEffort(body, nil, reqProbeOrHelper)
+	reqSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
+	reqSubagent1h := reqSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
+	reqHas1hTTL := helps.ClaudePayloadHas1hTTL(body)
+	reqThinkingType := gjson.GetBytes(body, "thinking.type").String()
+	reqBlockBinding := gjson.GetBytes(body, "thinking.block_binding").Exists()
 	requestedMap := claudeRequestedBetas(incomingBetas, extraBetas)
 	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body)
 
@@ -1379,10 +1388,7 @@ func applyClaudeHeadersWithNativeProfile(
 			if countTokens {
 				baseBetas = withClaudeCountTokensOAuthBeta(baseBetas)
 			} else {
-				isSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
-				isProbe := helps.IsClaudeProbeOrHelperRequest(body)
-				subagent1h := isSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
-				includeExtendedCacheTTL := !helperProfile && (!isSubagent || subagent1h) && !isProbe
+				includeExtendedCacheTTL := !helperProfile && (!reqSubagent || reqSubagent1h) && !reqProbeOrHelper
 				baseBetas = withClaudeOAuthCredentialBetas(baseBetas, includeExtendedCacheTTL)
 			}
 		}
@@ -1396,7 +1402,7 @@ func applyClaudeHeadersWithNativeProfile(
 	if preserveCallerFingerprint && advisorNeeded {
 		baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 	}
-	if !claudeRequestSupportsEffort(body, nil) {
+	if !reqSupportsEffort {
 		baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 	}
 	existingSet := make(map[string]bool)
@@ -1465,28 +1471,26 @@ func applyClaudeHeadersWithNativeProfile(
 			if !gjson.GetBytes(body, "fallback_credit_token").Exists() {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeFallbackCreditBeta)
 			}
-			if !helps.ClaudePayloadHas1hTTL(body) {
+			if !reqHas1hTTL {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 			}
 		}
 		// Enforce strict native Claude Code 2.1.321 model & turn beta gating:
-		if !claudeRequestSupportsEffort(body, nil) {
+		if !reqSupportsEffort {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeEffortBeta)
 		}
-		reqProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
 		if reqProbeOrHelper && !helperProfile {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		reqThinkingType := gjson.GetBytes(body, "thinking.type").String()
 		if reqThinkingType == "disabled" {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeThinkingDisplayUpdatesBeta)
 		}
-		if helps.IsClaudeSubagentRequest(incomingHeaders, body) && !helps.ClaudeSubagentRequests1h(incomingHeaders, body) {
+		if reqSubagent && !reqSubagent1h {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeExtendedCacheTTLBeta)
 		}
-		if !reqProbeOrHelper && !countTokens && helps.ClaudePayloadHas1hTTL(body) {
+		if !reqProbeOrHelper && !countTokens && reqHas1hTTL {
 			baseBetas = withClaudeExtendedCacheTTLBeta(baseBetas)
 		}
 		reqModel := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
@@ -1496,7 +1500,7 @@ func applyClaudeHeadersWithNativeProfile(
 		// A body carrying thinking.block_binding is rejected upstream unless
 		// the binding-controls beta travels with it, in every fingerprint
 		// mode (cloaked, caller-owned, and confirmed passthrough alike).
-		if gjson.GetBytes(body, "thinking.block_binding").Exists() {
+		if reqBlockBinding {
 			baseBetas = withClaudeBetaAppended(baseBetas, claudeThinkingBindingBeta)
 		}
 		// Operator overrides get the last word over the derived and caller betas:

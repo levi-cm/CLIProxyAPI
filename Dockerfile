@@ -5,6 +5,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential git util-linux && rm -rf /var/lib/apt/lists/*
 
 COPY go.mod go.sum ./
+COPY third_party ./third_party
 
 RUN go mod download
 

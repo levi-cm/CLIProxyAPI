@@ -122,3 +122,6 @@ require (
 	google.golang.org/protobuf v1.34.1
 	gopkg.in/ini.v1 v1.67.0 // indirect
 )
+
+// Same results as v1.18.0 with faster skipping over long strings, see third_party/gjson/README.md.
+replace github.com/tidwall/gjson v1.18.0 => ./third_party/gjson
