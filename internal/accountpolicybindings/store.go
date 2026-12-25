@@ -63,6 +63,15 @@ type Store struct {
 	loadMu sync.Mutex   // one reload or replacement at a time
 	snapMu sync.RWMutex // guards snap
 	snap   *snapshot
+
+	pendMu  sync.Mutex // guards pending; never held while waiting
+	pending map[*pendingPut]struct{}
+}
+
+// pendingPut is a Put that has started and not yet returned.
+type pendingPut struct {
+	key  Key
+	done chan struct{}
 }
 
 // New is lazy to preserve disabled-policy startup and avoids a second lifecycle
@@ -234,10 +243,47 @@ func decode(f io.Reader) (map[string]record, error) {
 	return items, nil
 }
 
+// begin announces a Put to the lookups of its conversation until end is called.
+func (s *Store) begin(key Key) (end func()) {
+	put := &pendingPut{key: key, done: make(chan struct{})}
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	if s.pending == nil {
+		s.pending = map[*pendingPut]struct{}{}
+	}
+	s.pending[put] = struct{}{}
+	return func() {
+		s.pendMu.Lock()
+		delete(s.pending, put)
+		s.pendMu.Unlock()
+		close(put.done)
+	}
+}
+
+// settle waits for the matching Puts that have already started. A conversation's
+// next turn can arrive while the owner chosen for the previous one is still
+// being written; reading the old owner then would refuse that turn.
+func (s *Store) settle(match func(Key) bool) {
+	var started []*pendingPut
+	s.pendMu.Lock()
+	for put := range s.pending {
+		if match(put.key) {
+			started = append(started, put)
+		}
+	}
+	s.pendMu.Unlock()
+	for _, put := range started {
+		<-put.done
+	}
+}
+
+// Lookup returns the owner of one conversation, including every Put for it that
+// started earlier. Puts for other conversations do not delay it.
 func (s *Store) Lookup(key Key) (Owner, bool, error) {
 	if !key.valid() {
 		return Owner{}, false, ErrUnavailable
 	}
+	s.settle(func(put Key) bool { return put == key })
 	root, err := s.open(false)
 	if err != nil {
 		return Owner{}, false, err
@@ -256,6 +302,15 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 	if caller == "" || provider == "" || primary == "" {
 		return Owner{}, ErrUnavailable
 	}
+	callerHash, primaryHash := hash(caller), hash(primary)
+	var parentHash string
+	if parent != "" {
+		parentHash = hash(parent)
+	}
+	matches := func(key Key) bool {
+		return key.CallerHash == callerHash && key.Provider == provider && (key.SessionHash == primaryHash || key.SessionHash == parentHash)
+	}
+	s.settle(matches)
 	root, err := s.open(false)
 	if err != nil {
 		return Owner{}, err
@@ -267,15 +322,9 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 	if err != nil {
 		return Owner{}, err
 	}
-	callerHash, primaryHash := hash(caller), hash(primary)
-	var parentHash string
-	if parent != "" {
-		parentHash = hash(parent)
-	}
 	var owner Owner
 	for _, item := range items {
-		key := item.Key
-		if key.CallerHash != callerHash || key.Provider != provider || key.SessionHash != primaryHash && key.SessionHash != parentHash {
+		if !matches(item.Key) {
 			continue
 		}
 		if owner != (Owner{}) && owner != item.Owner {
@@ -289,11 +338,12 @@ func (s *Store) LookupSessionOwner(caller, provider, primary, parent string) (Ow
 // Put uses ownership CAS: an obsolete in-flight completion cannot replace a
 // newer owner. Never evict established ownership just to admit a new session.
 func (s *Store) Put(key Key, owner Owner, expected *Owner) (errPut error) {
-	s.putMu.Lock()
-	defer s.putMu.Unlock()
 	if !key.valid() || !owner.valid() {
 		return ErrUnavailable
 	}
+	defer s.begin(key)()
+	s.putMu.Lock()
+	defer s.putMu.Unlock()
 	root, err := s.open(true)
 	if err != nil {
 		return err

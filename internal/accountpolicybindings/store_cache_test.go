@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -257,6 +258,108 @@ func TestStoreFailedWriteDropsSnapshot(t *testing.T) {
 	wantOwner(t, s, key, ownerA)
 	mustPut(t, s, key, ownerB, &ownerA)
 	wantOwner(t, s, key, ownerB)
+}
+
+// A lookup must see the owner that a running Put is writing for the same
+// conversation, and must not wait for a Put of any other conversation.
+func TestStoreLookupWaitsOnlyForItsOwnPut(t *testing.T) {
+	dir := t.TempDir()
+	s, moving, other := New(dir), testKey("moving"), testKey("other")
+	mustPut(t, s, moving, ownerA, nil)
+	mustPut(t, s, other, ownerA, nil)
+
+	// Another process holds the file lock, so the Put below cannot finish.
+	root, err := New(dir).open(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	unlock, err := lock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := make(chan error, 1)
+	go func() { put <- s.Put(moving, ownerB, &ownerA) }()
+	for running := 0; running == 0; runtime.Gosched() {
+		s.pendMu.Lock()
+		running = len(s.pending)
+		s.pendMu.Unlock()
+	}
+
+	wantOwner(t, s, other, ownerA)
+	if owner, errOwner := s.LookupSessionOwner("caller", "codex", "other", ""); errOwner != nil || owner != ownerA {
+		t.Fatalf("owner=%+v error=%v", owner, errOwner)
+	}
+	type answer struct {
+		owner Owner
+		err   error
+	}
+	answers := make(chan answer, 3)
+	go func() {
+		owner, _, errLookup := s.Lookup(moving)
+		answers <- answer{owner, errLookup}
+	}()
+	for _, sessions := range [][2]string{{"moving", ""}, {"child", "moving"}} {
+		go func() {
+			owner, errLookup := s.LookupSessionOwner("caller", "codex", sessions[0], sessions[1])
+			answers <- answer{owner, errLookup}
+		}()
+	}
+	select {
+	case got := <-answers:
+		t.Fatalf("lookup did not wait for the running Put: %+v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unlock()
+	if errPut := <-put; errPut != nil {
+		t.Fatal(errPut)
+	}
+	for range 3 {
+		if got := <-answers; got.err != nil || got.owner != ownerB {
+			t.Fatalf("owner=%+v error=%v, want the new owner", got.owner, got.err)
+		}
+	}
+	if len(s.pending) != 0 {
+		t.Fatalf("%d finished Puts still announced", len(s.pending))
+	}
+}
+
+// Readers never see a conversation go back to an earlier owner.
+func TestStoreOwnerNeverGoesBack(t *testing.T) {
+	dir := t.TempDir()
+	stores, key := []*Store{New(dir), New(dir)}, testKey("thread")
+	owner := func(n int) Owner {
+		return Owner{CredentialID: fmt.Sprintf("%03d", n), AccountID: "x", WorkspaceID: "y"}
+	}
+	mustPut(t, stores[0], key, owner(0), nil)
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	for i := range 6 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			last := ""
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				got, found, err := stores[i%2].Lookup(key)
+				if err != nil || !found || got.CredentialID < last {
+					t.Errorf("owner=%+v after %q, found=%v error=%v", got, last, found, err)
+					return
+				}
+				last = got.CredentialID
+			}
+		}()
+	}
+	for n := range 60 {
+		previous := owner(n)
+		mustPut(t, stores[n%2], key, owner(n+1), &previous)
+	}
+	close(stop)
+	readers.Wait()
 }
 
 func TestStoreConcurrentLookupAndPut(t *testing.T) {
