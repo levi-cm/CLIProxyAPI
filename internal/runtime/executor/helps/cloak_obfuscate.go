@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -190,7 +191,7 @@ func obfuscateSystemBlocks(payload []byte, matcher *SensitiveWordMatcher) []byte
 
 // obfuscateMessages obfuscates sensitive words in message content.
 func obfuscateMessages(payload []byte, matcher *SensitiveWordMatcher) []byte {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.Exists() || !messages.IsArray() {
 		return payload
 	}

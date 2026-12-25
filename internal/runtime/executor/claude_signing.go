@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -10,6 +9,7 @@ import (
 
 	xxHash64 "github.com/pierrec/xxHash/xxHash64"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/tidwall/gjson"
@@ -225,13 +225,20 @@ func signAnthropicMessagesBody(body []byte) ([]byte, error) {
 
 	unsignedBody := bytes.Clone(body)
 	copy(unsignedBody[cchOffset:cchOffset+claudeCCHLength], claudeCCHZero)
-	normalizedBody, err := normalizeClaudeCCHInput(unsignedBody)
+	edits, err := claudeCCHNormalizationEdits(unsignedBody)
 	if err != nil {
 		return nil, fmt.Errorf("normalize Claude CCH input: %w", err)
 	}
 
 	hasher := xxHash64.New(claudeCCHSeed)
-	if _, err = hasher.Write(normalizedBody); err != nil {
+	last := 0
+	for _, edit := range edits {
+		if _, err = hasher.Write(unsignedBody[last:edit.start]); err != nil {
+			return nil, fmt.Errorf("hash Claude CCH input: %w", err)
+		}
+		last = edit.end
+	}
+	if _, err = hasher.Write(unsignedBody[last:]); err != nil {
 		return nil, fmt.Errorf("hash Claude CCH input: %w", err)
 	}
 	cch := fmt.Sprintf("%05x", hasher.Sum64()&0xFFFFF)
@@ -274,10 +281,11 @@ func isLowerHex(value []byte) bool {
 	return true
 }
 
-// normalizeClaudeCCHInput builds the hash view without reserializing JSON.
-// Model string values are emptied, while dispatch-only members are omitted.
-func normalizeClaudeCCHInput(body []byte) ([]byte, error) {
-	if !json.Valid(body) {
+// claudeCCHNormalizationEdits lists, in order, the byte ranges the hash view
+// leaves out. Model string values are emptied, while dispatch-only members are
+// omitted; nothing is reserialized.
+func claudeCCHNormalizationEdits(body []byte) ([]claudeCCHNormalizationEdit, error) {
+	if !helps.ValidJSON(body) {
 		return nil, fmt.Errorf("invalid JSON body")
 	}
 
@@ -296,17 +304,14 @@ func normalizeClaudeCCHInput(body []byte) ([]byte, error) {
 	sort.Slice(scanner.edits, func(i, j int) bool {
 		return scanner.edits[i].start < scanner.edits[j].start
 	})
-	normalized := make([]byte, 0, len(body))
 	last := 0
 	for _, edit := range scanner.edits {
 		if edit.start < last || edit.end > len(body) {
 			return nil, fmt.Errorf("overlapping CCH normalization edit at byte %d", edit.start)
 		}
-		normalized = append(normalized, body[last:edit.start]...)
 		last = edit.end
 	}
-	normalized = append(normalized, body[last:]...)
-	return normalized, nil
+	return scanner.edits, nil
 }
 
 func (scanner *claudeCCHJSONScanner) parseValue(collect bool) error {
@@ -434,19 +439,11 @@ func (scanner *claudeCCHJSONScanner) parseString() (start, end int, err error) {
 	}
 
 	start = scanner.pos
-	scanner.pos++
-	for scanner.pos < len(scanner.body) {
-		switch scanner.body[scanner.pos] {
-		case '\\':
-			scanner.pos += 2
-		case '"':
-			scanner.pos++
-			return start, scanner.pos, nil
-		default:
-			scanner.pos++
-		}
+	var ok bool
+	if scanner.pos, ok = helps.JSONStringEnd(scanner.body, start); !ok {
+		return 0, 0, fmt.Errorf("unterminated JSON string at byte %d", start)
 	}
-	return 0, 0, fmt.Errorf("unterminated JSON string at byte %d", start)
+	return start, scanner.pos, nil
 }
 
 func (scanner *claudeCCHJSONScanner) addExcludedMemberEdits(members []claudeCCHJSONMember) {

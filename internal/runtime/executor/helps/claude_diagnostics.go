@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -453,7 +455,7 @@ func IsClaudeNewPromptTurn(body []byte) bool {
 	if IsClaudeProbeOrHelperRequest(body) {
 		return false
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if !messages.IsArray() {
 		return true
 	}
@@ -491,7 +493,7 @@ func isClaudeProbeRequest(body []byte) bool {
 	if tools.Exists() && len(tools.Array()) > 0 {
 		return false
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if !messages.Exists() || !messages.IsArray() || len(messages.Array()) == 0 {
 		return true // headless preflight probe without messages
 	}
@@ -543,7 +545,7 @@ func isClaudeTitleHelperInstruction(body []byte) bool {
 	} else if matchesTitlePrompt(system.String()) {
 		return true
 	}
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.IsArray() {
 		for _, msg := range messages.Array() {
 			content := msg.Get("content")
@@ -564,8 +566,9 @@ func isClaudeTitleHelperInstruction(body []byte) bool {
 func isClaudeTitleHelperRequest(body []byte) bool {
 	// Without an output_config key the request is a helper only if one of the
 	// system title instructions below appears, so skip the walks when none can.
-	if !jsonMayContainASCII(body, "output_config", "naming a coding session", "Return a short title",
-		"Write the title in the predominant language") {
+	mayHaveInstruction := JSONMayContainASCII(body, "naming a coding session", "Return a short title",
+		"Write the title in the predominant language")
+	if !mayHaveInstruction && !bytes.Contains(body, []byte("output_config")) {
 		return false
 	}
 	props := gjson.GetBytes(body, "output_config.format.schema.properties")
@@ -573,6 +576,9 @@ func isClaudeTitleHelperRequest(body []byte) bool {
 		if props.Get("title").Exists() && len(props.Map()) == 1 {
 			return isClaudeTitleHelperInstruction(body)
 		}
+		return false
+	}
+	if !mayHaveInstruction {
 		return false
 	}
 
@@ -595,7 +601,7 @@ func isClaudeTitleHelperRequest(body []byte) bool {
 		return true
 	}
 
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.IsArray() {
 		for _, msg := range messages.Array() {
 			if msg.Get("role").String() == "system" {
@@ -662,7 +668,7 @@ func IsClaudeSubagentRequest(headers http.Header, body []byte) bool {
 func ClaudePayloadHas1hTTL(payload []byte) bool {
 	// A ttl of "1h" is the JSON string "1h"; its quotes are structural and never
 	// escaped, so a payload without that token cannot match.
-	if len(payload) == 0 || !jsonMayContainASCII(payload, `"1h"`) || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 || !JSONMayContainASCII(payload, `"1h"`) || !gjson.ValidBytes(payload) {
 		return false
 	}
 	has1h := false
@@ -690,7 +696,7 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 			return true
 		}
 	}
-	if messages := gjson.GetBytes(payload, "messages"); messages.IsArray() {
+	if messages := util.GetGJSONBytesNoCopy(payload, "messages"); messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
 			content := msg.Get("content")
 			if content.IsArray() {
@@ -708,9 +714,11 @@ func ClaudePayloadHas1hTTL(payload []byte) bool {
 // 1h cache TTL either via a cache_control block with ttl="1h" in the payload or via
 // extended-cache-ttl-2025-04-11 in incoming Anthropic-Beta headers.
 func ClaudeSubagentRequests1h(headers http.Header, body []byte) bool {
-	if ClaudePayloadHas1hTTL(body) {
-		return true
-	}
+	return ClaudePayloadHas1hTTL(body) || ClaudeHeadersRequest1h(headers)
+}
+
+// ClaudeHeadersRequest1h reports the header half of ClaudeSubagentRequests1h.
+func ClaudeHeadersRequest1h(headers http.Header) bool {
 	betas := strings.Join(HeaderValuesCaseInsensitive(headers, "Anthropic-Beta"), ",")
 	return strings.Contains(betas, "extended-cache-ttl-2025-04-11")
 }

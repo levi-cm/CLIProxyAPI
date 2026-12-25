@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -13,7 +14,7 @@ import (
 // an optional cache prefix, unless the validation options allow an empty
 // thinking placeholder.
 func StripInvalidClaudeThinkingBlocks(payload []byte, opts ...ClaudeSignatureValidationOptions) []byte {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return payload
 	}
@@ -59,7 +60,7 @@ func StripInvalidClaudeThinkingBlocksAndEmptyMessages(payload []byte, opts ...Cl
 	if bytes.Equal(stripped, payload) {
 		return payload
 	}
-	messages := gjson.GetBytes(stripped, "messages")
+	messages := util.GetGJSONBytesNoCopy(stripped, "messages")
 	if !messages.IsArray() {
 		return stripped
 	}

@@ -27,8 +27,8 @@ func TestJSONMayContainASCII(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := jsonMayContainASCII([]byte(tt.body), tt.needles...); got != tt.want {
-				t.Fatalf("jsonMayContainASCII(%s, %q) = %v, want %v", tt.body, tt.needles, got, tt.want)
+			if got := JSONMayContainASCII([]byte(tt.body), tt.needles...); got != tt.want {
+				t.Fatalf("JSONMayContainASCII(%s, %q) = %v, want %v", tt.body, tt.needles, got, tt.want)
 			}
 		})
 	}

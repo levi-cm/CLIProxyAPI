@@ -316,7 +316,7 @@ type claudeJSONMember struct {
 
 func uniqueClaudeJSONObjectMember(raw []byte, target string) ([]byte, bool, error) {
 	raw = bytes.TrimSpace(raw)
-	if !json.Valid(raw) || len(raw) < 2 || raw[0] != '{' {
+	if !ValidJSON(raw) || len(raw) < 2 || raw[0] != '{' {
 		return nil, false, fmt.Errorf("request must be a JSON object")
 	}
 
@@ -379,18 +379,8 @@ func skipClaudeJSONString(raw []byte, position int) int {
 	if position >= len(raw) || raw[position] != '"' {
 		return position
 	}
-	position++
-	for position < len(raw) {
-		switch raw[position] {
-		case '\\':
-			position += 2
-		case '"':
-			return position + 1
-		default:
-			position++
-		}
-	}
-	return position
+	end, _ := JSONStringEnd(raw, position)
+	return end
 }
 
 func skipClaudeJSONValue(raw []byte, position int) int {
