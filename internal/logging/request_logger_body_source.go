@@ -11,29 +11,43 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// FileBodySource stores large log sections as ordered temp-file parts.
+const (
+	// maxBufferedPartBytes bounds the bytes AppendBytes copies into memory before
+	// they are written to the part file. A typical response fits, so most requests
+	// need no part file at all.
+	maxBufferedPartBytes = 64 << 10
+	// maxSharedPartBytes bounds the caller-owned bytes AppendShared keeps alive.
+	maxSharedPartBytes = 8 << 20
+)
+
+// FileBodySource stores large log sections as ordered parts. Small appended
+// sections stay in memory; larger ones are written to temp files.
 type FileBodySource struct {
 	mu      sync.Mutex
-	dir     string
-	paths   []string
+	baseDir string
+	prefix  string
+	dir     string // created with the first part file
+	parts   []bodyPart
 	cleaned bool
 }
 
-// NewFileBodySourceInDir creates a temp-backed source under baseDir.
+// bodyPart is the content of its file, if any, followed by the bytes in memory.
+type bodyPart struct {
+	path        string
+	segments    [][]byte
+	tailOwned   bool // the last segment was allocated here and may grow
+	copiedBytes int
+	sharedBytes int
+	spillFailed bool
+}
+
+// NewFileBodySourceInDir creates a source that keeps its part files under baseDir.
 func NewFileBodySourceInDir(baseDir string, prefix string) (*FileBodySource, error) {
-	prefix = sanitizeTempPrefix(prefix)
 	baseDir = strings.TrimSpace(baseDir)
 	if baseDir == "" {
 		return nil, fmt.Errorf("base directory is required")
 	}
-	if errMkdir := os.MkdirAll(baseDir, 0755); errMkdir != nil {
-		return nil, errMkdir
-	}
-	dir, errCreate := os.MkdirTemp(baseDir, "request-log-parts-"+prefix+"-*")
-	if errCreate != nil {
-		return nil, errCreate
-	}
-	return &FileBodySource{dir: dir}, nil
+	return &FileBodySource{baseDir: baseDir, prefix: sanitizeTempPrefix(prefix)}, nil
 }
 
 func sanitizeTempPrefix(prefix string) string {
@@ -73,16 +87,34 @@ func (s *FileBodySource) CreatePart(prefix string) (*os.File, error) {
 	if s.cleaned {
 		return nil, fmt.Errorf("file body source has been cleaned")
 	}
-	prefix = sanitizeTempPrefix(prefix)
-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
-		return nil, errMkdir
-	}
-	file, errCreate := os.CreateTemp(s.dir, prefix+"-*.tmp")
+	file, errCreate := s.createPartFileLocked(prefix)
 	if errCreate != nil {
 		return nil, errCreate
 	}
-	s.paths = append(s.paths, file.Name())
+	s.parts = append(s.parts, bodyPart{path: file.Name()})
 	return file, nil
+}
+
+func (s *FileBodySource) ensureDirLocked() error {
+	if s.dir != "" {
+		return os.MkdirAll(s.dir, 0755)
+	}
+	if errMkdir := os.MkdirAll(s.baseDir, 0755); errMkdir != nil {
+		return errMkdir
+	}
+	dir, errCreate := os.MkdirTemp(s.baseDir, "request-log-parts-"+s.prefix+"-*")
+	if errCreate != nil {
+		return errCreate
+	}
+	s.dir = dir
+	return nil
+}
+
+func (s *FileBodySource) createPartFileLocked(prefix string) (*os.File, error) {
+	if errDir := s.ensureDirLocked(); errDir != nil {
+		return nil, errDir
+	}
+	return os.CreateTemp(s.dir, sanitizeTempPrefix(prefix)+"-*.tmp")
 }
 
 // AppendPart appends one complete ordered part to the source.
@@ -104,8 +136,18 @@ func (s *FileBodySource) AppendPart(data []byte) error {
 	return writeErr
 }
 
-// AppendBytes appends raw bytes to a single ordered part.
+// AppendBytes appends a copy of raw bytes to a single ordered part.
 func (s *FileBodySource) AppendBytes(data []byte) error {
+	return s.appendBytes(data, false)
+}
+
+// AppendShared appends raw bytes to a single ordered part without copying them.
+// The caller must not modify data afterwards.
+func (s *FileBodySource) AppendShared(data []byte) error {
+	return s.appendBytes(data, true)
+}
+
+func (s *FileBodySource) appendBytes(data []byte, shared bool) error {
 	if s == nil {
 		return fmt.Errorf("file body source is nil")
 	}
@@ -117,31 +159,68 @@ func (s *FileBodySource) AppendBytes(data []byte) error {
 	if s.cleaned {
 		return fmt.Errorf("file body source has been cleaned")
 	}
-	if errMkdir := os.MkdirAll(s.dir, 0755); errMkdir != nil {
-		return errMkdir
+	if len(s.parts) == 0 {
+		s.parts = append(s.parts, bodyPart{})
 	}
+	part := &s.parts[len(s.parts)-1]
+	switch last := len(part.segments) - 1; {
+	case shared:
+		part.segments = append(part.segments, data)
+		part.sharedBytes += len(data)
+	case part.tailOwned:
+		part.segments[last] = append(part.segments[last], data...)
+		part.copiedBytes += len(data)
+	default:
+		part.segments = append(part.segments, bytes.Clone(data))
+		part.copiedBytes += len(data)
+	}
+	part.tailOwned = !shared
+	if (part.copiedBytes > maxBufferedPartBytes || part.sharedBytes > maxSharedPartBytes) && !part.spillFailed {
+		if errSpill := s.spillLocked(part); errSpill != nil {
+			// The bytes stay in memory, so the log remains complete.
+			part.spillFailed = true
+			log.WithError(errSpill).Warn("failed to write log part file, keeping the part in memory")
+		}
+	}
+	return nil
+}
 
+// spillLocked moves the buffered bytes of part to its file.
+func (s *FileBodySource) spillLocked(part *bodyPart) error {
 	var file *os.File
 	var errOpen error
-	if len(s.paths) == 0 {
-		file, errOpen = os.CreateTemp(s.dir, "part-*.tmp")
-		if errOpen == nil {
-			s.paths = append(s.paths, file.Name())
-		}
-	} else {
-		file, errOpen = os.OpenFile(s.paths[len(s.paths)-1], os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if part.path == "" {
+		file, errOpen = s.createPartFileLocked("part")
+	} else if errOpen = s.ensureDirLocked(); errOpen == nil {
+		file, errOpen = os.OpenFile(part.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	}
 	if errOpen != nil {
 		return errOpen
 	}
-
-	_, writeErr := file.Write(data)
-	if errClose := file.Close(); errClose != nil {
-		if writeErr == nil {
-			writeErr = errClose
+	part.path = file.Name()
+	info, errWrite := file.Stat()
+	if errWrite == nil {
+		for _, segment := range part.segments {
+			if _, errWrite = file.Write(segment); errWrite != nil {
+				// Drop a partial copy: all segments are still in memory.
+				if errTruncate := file.Truncate(info.Size()); errTruncate != nil {
+					log.WithError(errTruncate).Warn("failed to truncate log part file")
+				}
+				break
+			}
 		}
 	}
-	return writeErr
+	if errClose := file.Close(); errClose != nil && errWrite == nil {
+		log.WithError(errClose).Warn("failed to close log part file")
+	}
+	if errWrite != nil {
+		return errWrite
+	}
+	part.segments = nil
+	part.tailOwned = false
+	part.copiedBytes = 0
+	part.sharedBytes = 0
+	return nil
 }
 
 // HasPayload reports whether any detail parts were recorded.
@@ -151,18 +230,39 @@ func (s *FileBodySource) HasPayload() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.paths) > 0 && !s.cleaned
+	return len(s.parts) > 0 && !s.cleaned
 }
 
-// Paths returns a copy of the ordered part paths.
+// Paths returns the ordered paths of the parts that have a file.
 func (s *FileBodySource) Paths() []string {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, len(s.paths))
-	copy(out, s.paths)
+	return s.pathsLocked()
+}
+
+func (s *FileBodySource) pathsLocked() []string {
+	out := make([]string, 0, len(s.parts))
+	for _, part := range s.parts {
+		if part.path != "" {
+			out = append(out, part.path)
+		}
+	}
+	return out
+}
+
+// snapshot copies the part list. Segments only ever grow past their current
+// length, so the copied slices stay valid while more bytes are appended.
+func (s *FileBodySource) snapshot() []bodyPart {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]bodyPart, len(s.parts))
+	copy(out, s.parts)
+	for i := range out {
+		out[i].segments = append([][]byte(nil), out[i].segments...)
+	}
 	return out
 }
 
@@ -172,40 +272,101 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 		return 0, nil
 	}
 	var totalWritten int64
-	paths := s.Paths()
 	wrote := false
-	for _, path := range paths {
-		file, errOpen := os.Open(path)
-		if errOpen != nil {
-			if os.IsNotExist(errOpen) {
-				continue
+	for _, part := range s.snapshot() {
+		var file *os.File
+		if part.path != "" {
+			var errOpen error
+			file, errOpen = os.Open(part.path)
+			if errOpen != nil && !os.IsNotExist(errOpen) {
+				return totalWritten, errOpen
 			}
-			return totalWritten, errOpen
+			if errOpen != nil {
+				file = nil
+			}
 		}
-		if wrote {
-			n, errWrite := io.WriteString(w, "\n")
-			totalWritten += int64(n)
-			if errWrite != nil {
-				if errClose := file.Close(); errClose != nil {
-					log.WithError(errClose).Warn("failed to close log part file")
+		if file == nil && len(part.segments) == 0 {
+			continue
+		}
+		written, errWrite := part.writeTo(w, file, wrote)
+		totalWritten += written
+		if file != nil {
+			if errClose := file.Close(); errClose != nil {
+				log.WithError(errClose).Warn("failed to close log part file")
+				if errWrite == nil {
+					errWrite = errClose
 				}
-				return totalWritten, errWrite
 			}
 		}
-		n, errCopy := io.Copy(w, file)
-		totalWritten += n
-		if errClose := file.Close(); errClose != nil {
-			log.WithError(errClose).Warn("failed to close log part file")
-			if errCopy == nil {
-				errCopy = errClose
-			}
-		}
-		if errCopy != nil {
-			return totalWritten, errCopy
+		if errWrite != nil {
+			return totalWritten, errWrite
 		}
 		wrote = true
 	}
 	return totalWritten, nil
+}
+
+func (p bodyPart) writeTo(w io.Writer, file *os.File, prependNewline bool) (int64, error) {
+	var totalWritten int64
+	if prependNewline {
+		n, errWrite := io.WriteString(w, "\n")
+		totalWritten += int64(n)
+		if errWrite != nil {
+			return totalWritten, errWrite
+		}
+	}
+	if file != nil {
+		n, errCopy := io.Copy(w, file)
+		totalWritten += n
+		if errCopy != nil {
+			return totalWritten, errCopy
+		}
+	}
+	for _, segment := range p.segments {
+		n, errWrite := w.Write(segment)
+		totalWritten += int64(n)
+		if errWrite != nil {
+			return totalWritten, errWrite
+		}
+	}
+	return totalWritten, nil
+}
+
+type bodySourceReader struct {
+	io.Reader
+	files []*os.File
+}
+
+func (r *bodySourceReader) Close() error {
+	var firstErr error
+	for _, file := range r.files {
+		if errClose := file.Close(); errClose != nil && firstErr == nil {
+			firstErr = errClose
+		}
+	}
+	return firstErr
+}
+
+// open returns a reader over everything appended with AppendBytes.
+func (s *FileBodySource) open() (io.ReadCloser, error) {
+	result := &bodySourceReader{}
+	var readers []io.Reader
+	for _, part := range s.snapshot() {
+		if part.path != "" {
+			file, errOpen := os.Open(part.path)
+			if errOpen != nil {
+				_ = result.Close()
+				return nil, errOpen
+			}
+			result.files = append(result.files, file)
+			readers = append(readers, file)
+		}
+		for _, segment := range part.segments {
+			readers = append(readers, bytes.NewReader(segment))
+		}
+	}
+	result.Reader = io.MultiReader(readers...)
+	return result, nil
 }
 
 // Bytes merges all ordered parts into memory.
@@ -227,10 +388,9 @@ func (s *FileBodySource) Cleanup() error {
 		s.mu.Unlock()
 		return nil
 	}
-	paths := make([]string, len(s.paths))
-	copy(paths, s.paths)
+	paths := s.pathsLocked()
 	dir := s.dir
-	s.paths = nil
+	s.parts = nil
 	s.cleaned = true
 	s.mu.Unlock()
 

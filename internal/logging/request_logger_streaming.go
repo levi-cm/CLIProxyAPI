@@ -1,10 +1,11 @@
 package logging
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 )
 
 // FileStreamingLogWriter implements StreamingLogWriter for file-based streaming logs.
-// It spools streaming response chunks to a temporary file to avoid retaining large responses in memory.
+// It moves large streaming responses to a temporary file to avoid retaining them in memory.
 // The final log file is assembled when Close is called.
 type FileStreamingLogWriter struct {
 	// logsDir is the target directory for log files.
@@ -34,14 +35,11 @@ type FileStreamingLogWriter struct {
 	// requestHeaders stores the request headers.
 	requestHeaders map[string][]string
 
-	// requestBodyPath is a temporary file path holding the request body.
-	requestBodyPath string
+	// requestBody is the caller's request body, which stays unmodified until Close.
+	requestBody []byte
 
-	// responseBodyPath is a temporary file path holding the streaming response body.
-	responseBodyPath string
-
-	// responseBodyFile is the temp file where chunks are appended by the async writer.
-	responseBodyFile *os.File
+	// responseBody collects the chunks appended by the async writer.
+	responseBody *FileBodySource
 
 	// chunkChan is a channel for receiving response chunks to spool.
 	chunkChan chan []byte
@@ -246,7 +244,11 @@ func (w *FileStreamingLogWriter) Close() error {
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
-	writeErr := w.writeFinalLog(logFile)
+	bufferedLog := bufio.NewWriterSize(logFile, logFileBufferBytes)
+	writeErr := w.writeFinalLog(bufferedLog)
+	if errFlush := bufferedLog.Flush(); errFlush != nil && writeErr == nil {
+		writeErr = errFlush
+	}
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")
 		if writeErr == nil {
@@ -259,43 +261,22 @@ func (w *FileStreamingLogWriter) Close() error {
 }
 
 // asyncWriter runs in a goroutine to buffer chunks from the channel.
-// It continuously reads chunks from the channel and appends them to a temp file for later assembly.
+// It continuously reads chunks from the channel and collects them for later assembly.
 func (w *FileStreamingLogWriter) asyncWriter() {
 	defer close(w.closeChan)
 
 	for chunk := range w.chunkChan {
-		if w.responseBodyFile == nil {
-			continue
-		}
-		if _, errWrite := w.responseBodyFile.Write(chunk); errWrite != nil {
+		if errAppend := w.responseBody.AppendBytes(chunk); errAppend != nil {
 			select {
-			case w.errorChan <- errWrite:
+			case w.errorChan <- errAppend:
 			default:
 			}
-			if errClose := w.responseBodyFile.Close(); errClose != nil {
-				select {
-				case w.errorChan <- errClose:
-				default:
-				}
-			}
-			w.responseBodyFile = nil
 		}
 	}
-
-	if w.responseBodyFile == nil {
-		return
-	}
-	if errClose := w.responseBodyFile.Close(); errClose != nil {
-		select {
-		case w.errorChan <- errClose:
-		default:
-		}
-	}
-	w.responseBodyFile = nil
 }
 
-func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
-	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
+func (w *FileStreamingLogWriter) writeFinalLog(logFile io.Writer) error {
+	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, w.requestBody, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
 		return errWrite
 	}
 	if errWrite := writeAPISection(logFile, "=== API WEBSOCKET TIMELINE ===\n", "=== API WEBSOCKET TIMELINE", w.apiWebsocketTimeline, time.Time{}); errWrite != nil {
@@ -311,33 +292,22 @@ func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
 		return errWrite
 	}
 
-	responseBodyFile, errOpen := os.Open(w.responseBodyPath)
+	responseBody, errOpen := w.responseBody.open()
 	if errOpen != nil {
 		return errOpen
 	}
 	defer func() {
-		if errClose := responseBodyFile.Close(); errClose != nil {
-			log.WithError(errClose).Warn("failed to close response body temp file")
+		if errClose := responseBody.Close(); errClose != nil {
+			log.WithError(errClose).Warn("failed to close response body log part")
 		}
 	}()
 
-	return writeResponseSection(logFile, w.responseStatus, w.statusWritten, w.responseHeaders, responseBodyFile, nil, false)
+	return writeResponseSection(logFile, w.responseStatus, w.statusWritten, w.responseHeaders, responseBody, nil, false)
 }
 
 func (w *FileStreamingLogWriter) cleanupTempFiles() {
-	if w.requestBodyPath != "" {
-		if errRemove := os.Remove(w.requestBodyPath); errRemove != nil {
-			log.WithError(errRemove).Warn("failed to remove request body temp file")
-		}
-		w.requestBodyPath = ""
-	}
-
-	if w.responseBodyPath != "" {
-		if errRemove := os.Remove(w.responseBodyPath); errRemove != nil {
-			log.WithError(errRemove).Warn("failed to remove response body temp file")
-		}
-		w.responseBodyPath = ""
-	}
+	w.requestBody = nil
+	cleanupFileBodySources(w.responseBody)
 }
 
 // NoOpStreamingLogWriter is a no-operation implementation for when logging is disabled.
