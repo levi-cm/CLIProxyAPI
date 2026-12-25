@@ -185,7 +185,7 @@ type policyCreditStatus struct {
 }
 
 func policyCreditStatuses(service *accountpolicy.Service) map[string]policyCreditStatus {
-	settings := service.Settings()
+	settings := service.EffectiveSettings()
 	now := service.Now()
 	out := map[string]policyCreditStatus{}
 	for _, snapshot := range service.Accounts() {
@@ -203,8 +203,10 @@ func policyCreditStatuses(service *accountpolicy.Service) map[string]policyCredi
 
 func (h *Handler) GetAccountPolicyAccounts(c *gin.Context) {
 	if service := h.policyService(c); service != nil {
-		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits()}
+		settings := service.Settings()
+		body := gin.H{"settings": settings, "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits()}
 		h.addClaudeResets(body)
+		h.addLent(body, settings)
 		c.JSON(http.StatusOK, body)
 	}
 }
@@ -238,8 +240,10 @@ func (h *Handler) GetAccountPolicyResets(c *gin.Context) {
 func (h *Handler) GetAccountPolicyDiagnostics(c *gin.Context) {
 	if service := h.policyService(c); service != nil {
 		c.Header("Cache-Control", "no-store")
-		body := gin.H{"settings": service.Settings(), "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits(), "decisions": policyDecisions(service), "operations": sanitizedOperations(service), "schedules": policySchedules(service)}
+		settings := service.Settings()
+		body := gin.H{"settings": settings, "accounts": sanitizedAccounts(service), "credit_status": policyCreditStatuses(service), "codex_credits": service.CodexCredits(), "decisions": policyDecisions(service), "operations": sanitizedOperations(service), "schedules": policySchedules(service)}
 		h.addClaudeResets(body)
+		h.addLent(body, settings)
 		c.JSON(http.StatusOK, body)
 	}
 }
@@ -263,6 +267,7 @@ func (h *Handler) PatchAccountPolicySettings(c *gin.Context) {
 			return
 		}
 	}
+	emails := h.patchedEmails(patch)
 	err := service.MergeSettings(func(current accountpolicy.Settings) (accountpolicy.Settings, error) {
 		encoded, _ := json.Marshal(current)
 		var fields map[string]json.RawMessage
@@ -317,6 +322,16 @@ func (h *Handler) PatchAccountPolicySettings(c *gin.Context) {
 					merged[key] = change
 				}
 				fields[name], _ = json.Marshal(merged)
+			} else if name == "lent_profiles" || name == "lent_emails" {
+				merge := mergeLentProfiles
+				if name == "lent_emails" {
+					merge = mergeLentEmails
+				}
+				merged, err := merge(current, value)
+				if err != nil {
+					return current, err
+				}
+				fields[name] = merged
 			} else {
 				fields[name] = value
 			}
@@ -326,6 +341,9 @@ func (h *Handler) PatchAccountPolicySettings(c *gin.Context) {
 		decoder.DisallowUnknownFields()
 		var next accountpolicy.Settings
 		if err := decoder.Decode(&next); err != nil {
+			return current, &accountpolicy.Error{Code: "invalid_settings"}
+		}
+		if unusedLentControl(next, emails, service.Now()) {
 			return current, &accountpolicy.Error{Code: "invalid_settings"}
 		}
 		h.mu.Lock()

@@ -53,7 +53,7 @@ func TestAccountPolicyCodexCreditsAreAdditive(t *testing.T) {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	if strings.Join(keys, ",") != "accounts,codex_credits,credit_status,settings" {
+	if strings.Join(keys, ",") != "accounts,codex_credits,credit_status,lent,settings" {
 		t.Fatalf("accounts keys = %v", keys)
 	}
 	if strings.Contains(string(body["accounts"]), `"promo"`) || strings.Contains(string(body["settings"]), "grant_expiry") {

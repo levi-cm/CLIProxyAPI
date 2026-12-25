@@ -155,7 +155,7 @@ func (h *Handler) accounts(c *gin.Context) {
 	if !h.service(c) {
 		return
 	}
-	settings := h.Service.Settings()
+	settings := h.Service.EffectiveSettings()
 	out := []gin.H{}
 	for _, s := range h.Service.Accounts() {
 		evaluation := accountpolicy.Evaluate(s, "", settings, time.Now().UTC())

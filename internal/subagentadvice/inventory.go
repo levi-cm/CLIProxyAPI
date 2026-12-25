@@ -85,6 +85,9 @@ type Account struct {
 	ActiveRequests   int
 	// ReservePercent is an operator reserve for this account.
 	ReservePercent float64
+	// KeptPercent of the long window stays free for the other user of a lent
+	// account, so no plan may count on it.
+	KeptPercent float64
 	// History holds durable long-window observations from the trend window
 	// (at least the last day).
 	History []Sample

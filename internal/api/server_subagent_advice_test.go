@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/accountpolicyledger"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -355,5 +356,58 @@ func TestAdviceRequestsNeverTouchHistoryArchive(t *testing.T) {
 	}
 	if calls == 0 {
 		t.Fatal("the background sampler never read history")
+	}
+}
+
+// A lent Claude account offers plans only what routing may use of it.
+func TestSubagentInventoryKeepsLentShare(t *testing.T) {
+	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
+	settings := accountpolicy.DefaultSettings()
+	settings.Enabled, settings.StateDir, settings.TimeZone = true, t.TempDir(), "UTC"
+	settings.Accounts = map[string]accountpolicy.AccountControl{"lent-own": {ReservePercent: 12}}
+	settings.LentEmails = map[string]string{"friend@example.com": "friend"}
+	policy, err := accountpolicy.NewService(accountpolicy.Options{Settings: settings, Provider: serverPolicyFixture{}, Accounts: func() []accountpolicy.Identity { return nil }, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := auth.NewEarliestDeadlineSelector(policy, &auth.FillFirstSelector{}, func() time.Time { return now })
+	t.Cleanup(selector.Stop)
+	m := auth.NewManager(nil, selector, nil)
+	reg := registry.GetGlobalRegistry()
+	reset := now.Add(4 * 24 * time.Hour) // 39.5% is kept
+	register := func(id, email string, used, fable string) {
+		t.Helper()
+		signals := map[string]string{
+			"Anthropic-Ratelimit-Unified-7d-Reset": strconv.FormatInt(reset.Unix(), 10), "Anthropic-Ratelimit-Unified-7d-Utilization": used,
+			"Anthropic-Ratelimit-Unified-7d_oi-Reset": strconv.FormatInt(reset.Unix(), 10), "Anthropic-Ratelimit-Unified-7d_oi-Utilization": fable,
+		}
+		a := &auth.Auth{ID: id, Provider: "claude", Metadata: map[string]any{"email": email}, Quota: auth.QuotaState{ObservedAt: now, Signals: signals}}
+		if _, errRegister := m.Register(context.Background(), a); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		reg.RegisterClient(id, "claude", []*registry.ModelInfo{{ID: "claude-opus-5-5"}, {ID: "claude-fable-5-2"}})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	register("lent-own", "own@example.com", "0.70", "0.70")
+	register("lent-open", "friend@example.com", "0.20", "0.70")
+	register("lent-closed", "Friend@Example.com", "0.70", "0.10")
+	r := newSubagentInventory(m, policy, nil)
+	r.now = func() time.Time { return now }
+	inv, err := r.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := map[string]subagentadvice.Account{}
+	for _, a := range inv.Accounts {
+		accounts[a.ID] = a
+	}
+	if a := accounts["lent-own"]; a.ReservePercent != 12 || a.KeptPercent != 0 || a.Blocked != "" || len(a.ModelBlocks) != 0 {
+		t.Fatalf("own account = %+v", a)
+	}
+	if a := accounts["lent-open"]; a.KeptPercent != 39.5 || a.Blocked != "" || a.ModelBlocks["claude-fable-5-2"].Reason != "policy_lent_kept_share" || a.ModelBlocks["claude-opus-5-5"].Reason != "" {
+		t.Fatalf("open lent account = %+v", a)
+	}
+	if a := accounts["lent-closed"]; a.Blocked != "policy_lent_kept_share" || !a.BlockedUntil.Equal(reset) {
+		t.Fatalf("closed lent account = %+v", a)
 	}
 }

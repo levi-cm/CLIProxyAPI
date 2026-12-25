@@ -79,7 +79,7 @@ func (r *subagentInventory) Inventory(ctx context.Context) (subagentadvice.Inven
 	runtime, _ := r.manager.PolicyRuntimeSnapshot(ids)
 	var settings accountpolicy.Settings
 	if r.policy != nil {
-		settings = r.policy.Settings()
+		settings = r.policy.EffectiveSettings()
 	}
 	limits, _ := r.manager.Selector().(claudeLimitSource)
 	usage := r.ledgerUsage(ctx, now)
@@ -122,13 +122,18 @@ func (r *subagentInventory) Inventory(ctx context.Context) (subagentadvice.Inven
 		}
 		sort.Strings(acct.Models)
 		r.blockState(a, &acct, now)
-		acct.ReservePercent = settings.Accounts[a.ID].ReservePercent
+		lent := r.lentState(a, &acct)
+		if !lent {
+			acct.ReservePercent = settings.Accounts[a.ID].ReservePercent
+		}
 		switch provider {
 		case "claude":
 			acct.Windows = claudeWindows(a, limits)
 		default:
 			r.policyWindows(a, &acct)
-			r.policyCredits(a, &acct, settings, now)
+			if !lent { // its credits and saved resets are not the router's to spend
+				r.policyCredits(a, &acct, settings, now)
+			}
 		}
 		r.policyEligibility(a, &acct, settings, now)
 		if u, ok := usage[a.ID]; ok {
@@ -343,6 +348,64 @@ func (r *subagentInventory) policyCredits(a *auth.Auth, acct *subagentadvice.Acc
 		Floor:     status.Floor,
 		Enabled:   settings.Enabled && settings.CreditSpending.Enabled,
 	}
+}
+
+type lentStatusSource interface {
+	LentStatus(a *auth.Auth, model string) (accountpolicy.LentStatus, bool)
+}
+
+// lentState applies the share a lent account keeps free, as routing does. A
+// plan starts new work, so an account that takes none is blocked. It returns
+// false for own accounts.
+func (r *subagentInventory) lentState(a *auth.Auth, acct *subagentadvice.Account) bool {
+	source, ok := r.manager.Selector().(lentStatusSource)
+	if !ok {
+		return false
+	}
+	status, lent := source.LentStatus(a, "")
+	if !lent {
+		return false
+	}
+	acct.KeptPercent = status.KeptPercent
+	if reason, until := lentBlock(status); reason != "" && acct.Blocked == "" {
+		acct.Blocked, acct.BlockedUntil = reason, until
+	}
+	if acct.Provider != "claude" {
+		return true
+	}
+	for _, model := range acct.Models { // Fable has a weekly window of its own
+		if name := strings.ToLower(acct.Canonical[model] + " " + model); !strings.Contains(name, "claude-fable-") {
+			continue
+		}
+		if _, blocked := acct.ModelBlocks[model]; blocked {
+			continue
+		}
+		fable, _ := source.LentStatus(a, model)
+		if reason, until := lentBlock(fable); reason != "" {
+			acct.ModelBlocks[model] = subagentadvice.Block{Reason: reason, Until: until}
+		}
+	}
+	return true
+}
+
+// lentBlock names why a lent account takes no new work and until when. The
+// parallel limit is left out: it changes with every request.
+func lentBlock(status accountpolicy.LentStatus) (string, time.Time) {
+	var until *time.Time
+	switch status.Reason {
+	case "", accountpolicy.LentReasonParallel:
+		return "", time.Time{}
+	case accountpolicy.LentReasonPaused:
+		until = status.PausedUntil
+	case accountpolicy.LentReasonFiveHour, accountpolicy.LentReasonFiveHourFloor:
+		until = status.FiveHourResetAt
+	case accountpolicy.LentReasonKept, accountpolicy.LentReasonFloor:
+		until = status.ResetAt
+	}
+	if until == nil {
+		return "policy_" + status.Reason, time.Time{}
+	}
+	return "policy_" + status.Reason, *until
 }
 
 // policyEligibility applies the verdict the account-policy selector uses for

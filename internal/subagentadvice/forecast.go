@@ -211,7 +211,7 @@ func (f *forecaster) account(a *Account, poolMin float64) *accountState {
 	}
 	st.inFlightUnits = float64(a.ActiveRequests) * cfg.InFlightRequestPercent / 100 * st.capacity
 	if st.metered {
-		remaining := 100 - st.used
+		remaining := 100 - st.used - a.KeptPercent
 		if st.stale && st.paceKnown {
 			// Usage only grows within a window, so a stale reading overstates
 			// what remains; assume the account kept its pace since then.
@@ -514,7 +514,7 @@ func (f *forecaster) simulate(p *poolState, extra map[string]float64) simResult 
 			period = defaultLongWindow
 		}
 		r := st.remainingUnits - extra[st.acct.ID]
-		accts = append(accts, &simAccount{id: st.acct.ID, r: r, capacity: st.capacity, reset: st.long.ResetAt, period: period, availableAt: st.simAvailableAt})
+		accts = append(accts, &simAccount{id: st.acct.ID, r: r, capacity: st.capacity * (1 - st.acct.KeptPercent/100), reset: st.long.ResetAt, period: period, availableAt: st.simAvailableAt})
 	}
 	waste := map[string]float64{}
 	total := 0.0

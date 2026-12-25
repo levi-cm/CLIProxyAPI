@@ -224,6 +224,34 @@ func TestFableIsNeverAdvisedByDefault(t *testing.T) {
 	}
 }
 
+// The share a lent account keeps free is neither surplus nor room for a plan.
+func TestLentAccountKeptShareIsNoSurplus(t *testing.T) {
+	leftover := func(kept float64) (float64, float64) {
+		inv := surplusFleet()
+		inv.Accounts[0].KeptPercent = kept
+		svc, _, _ := newTestService(t, Config{}, inv)
+		f, err := svc.Forecast(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range f.Accounts {
+			if a.AccountRef == accountRef("claude", "claude-a") {
+				return *a.ProjectedLeftoverPercent, a.UsableSurplusUnits
+			}
+		}
+		t.Fatal("account missing")
+		return 0, 0
+	}
+	own, ownSurplus := leftover(0)
+	lent, lentSurplus := leftover(25)
+	if own-lent != 25 || lentSurplus >= ownSurplus {
+		t.Fatalf("leftover %v -> %v, surplus %v -> %v", own, lent, ownSurplus, lentSurplus)
+	}
+	if none, surplus := leftover(60); none != 0 || surplus != 0 {
+		t.Fatalf("a fully kept account has %v left and %v surplus", none, surplus)
+	}
+}
+
 func TestAccountRemovalAndAdditionNeedNoRestart(t *testing.T) {
 	svc, src, _ := newTestService(t, Config{}, normalFleet())
 	src.mu.Lock()
