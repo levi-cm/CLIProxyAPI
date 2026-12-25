@@ -462,5 +462,15 @@ func (s *Service) fetchClaudeUsage(ctx context.Context, a *coreauth.Auth, access
 	if errFetch != nil {
 		return nil, errFetch
 	}
-	return report.RateLimitHeaders(), nil
+	return claudeUsageHeaders(report), nil
+}
+
+// claudeUsageHeaders renders a usage read for the passive quota observation and
+// marks an account without an open weekly window.
+func claudeUsageHeaders(report *claudeauth.Usage) http.Header {
+	headers := report.RateLimitHeaders()
+	if report.WeeklyUnused() {
+		headers.Set(coreauth.ClaudeWeekUnusedHeader, "1")
+	}
+	return headers
 }

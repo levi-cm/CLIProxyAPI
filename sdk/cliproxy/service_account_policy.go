@@ -65,7 +65,7 @@ func (s *Service) initializeAccountPolicy() error {
 	}
 	policy, err := accountpolicy.NewService(accountpolicy.Options{
 		Settings: settings, Provider: &policyRuntimeProvider{service: s, provider: provider},
-		Accounts: s.policyAccountIdentities, OverrideAccountState: s.policyOverrideAccountState, Recover: s.coreManager.RecoverPolicyQuota,
+		Accounts: s.policyAccountIdentities, AccountEmails: s.policyAccountEmails, OverrideAccountState: s.policyOverrideAccountState, Recover: s.coreManager.RecoverPolicyQuota,
 		IsIdle: s.coreManager.PolicyIsIdle, HasDemand: s.coreManager.PolicyHasDemand,
 		AcquireReset: s.coreManager.AcquirePolicyReset,
 	})
@@ -99,6 +99,7 @@ func (s *Service) newPolicyRoutingSelector(state routingRuntimeState) coreauth.S
 	bare.sessionAffinity = false
 	selector := coreauth.NewEarliestDeadlineSelector(s.accountPolicy, newRoutingSelector(bare))
 	selector.SetIdleCheck(s.coreManager.PolicyIsIdle)
+	selector.SetActiveCount(s.coreManager.PolicyActiveRequests)
 	selector.SetModelResolver(s.coreManager.PolicyModelForAuth)
 	selector.SetBindingAuthResolver(s.coreManager.GetByID)
 	disabledFallback := s.accountPolicyDisabledFallback
@@ -322,6 +323,20 @@ func (s *Service) policyAccountIdentities() []accountpolicy.Identity {
 		}
 	}
 	return identities
+}
+
+// policyAccountEmails serves profiles that were prepared by e-mail address.
+func (s *Service) policyAccountEmails() map[string]string {
+	emails := make(map[string]string)
+	if s == nil || s.coreManager == nil {
+		return emails
+	}
+	for _, auth := range s.coreManager.List() {
+		if email := policyMetadata(auth, "email"); email != "" {
+			emails[auth.ID] = email
+		}
+	}
+	return emails
 }
 
 func (s *Service) policyCredential(ctx context.Context, credentialID string) (accountpolicy.CodexCredential, error) {

@@ -66,7 +66,7 @@ func (s *EarliestDeadlineSelector) ownerTransportCooldown(auth *Auth, model stri
 	policyQuotaBlocked := false
 	if s.policy != nil {
 		if snapshot, exists := s.policy.Snapshot(auth.ID); exists {
-			evaluation := accountpolicy.Evaluate(snapshot, key, s.policy.Settings(), now)
+			evaluation := accountpolicy.Evaluate(snapshot, key, s.policySettings(auth), now)
 			if !evaluation.Eligible && evaluation.Reason != "quota_block" {
 				return nil
 			}

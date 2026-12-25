@@ -48,6 +48,9 @@ type EarliestDeadlineSelector struct {
 	claude           map[string]*claudeWeeklyState
 	claudeFocus      string
 	claudeLimits     map[string]*claudeLimitState
+	activeCount      func(string) int
+	// lent holds the parallel limit of every lent account evaluated last.
+	lent map[string]int
 }
 
 func NewEarliestDeadlineSelector(policy AccountPolicySource, fallback Selector, clocks ...func() time.Time) *EarliestDeadlineSelector {
@@ -138,6 +141,7 @@ func (s *EarliestDeadlineSelector) InvalidateAuth(id string) {
 	defer s.mu.Unlock()
 	delete(s.claude, id)
 	delete(s.claudeLimits, id)
+	delete(s.lent, id)
 	for key, b := range s.bindings {
 		if b.authID == id {
 			delete(s.bindings, key)
@@ -216,7 +220,7 @@ func (s *EarliestDeadlineSelector) Pick(ctx context.Context, provider, model str
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 			return nil, floor
 		}
-		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+		return nil, s.noAccountError(model, opts, available)
 	}
 	opts.EnsureMetadata()
 	// Missing client identity cannot safely share persistent conversation state.
@@ -291,17 +295,21 @@ func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Aut
 		if resolve != nil {
 			quotaModel = resolve(a, model)
 		}
-		accountSettings := settings
+		accountSettings := withLentEmail(settings, a)
 		if a.ID == preferred || splitMembers[a.ID] {
-			accountSettings.Accounts = make(map[string]accountpolicy.AccountControl, len(settings.Accounts))
-			for id, c := range settings.Accounts {
-				accountSettings.Accounts[id] = c
+			accounts := make(map[string]accountpolicy.AccountControl, len(accountSettings.Accounts)+1)
+			for id, c := range accountSettings.Accounts {
+				accounts[id] = c
 			}
-			c := accountSettings.Accounts[a.ID]
+			c := accounts[a.ID]
 			c.ReservePercent = 0
-			accountSettings.Accounts[a.ID] = c
+			// An override may use a lent account down to its floor.
+			useMore := now.Add(time.Hour)
+			c.UseMoreUntil = &useMore
+			accounts[a.ID] = c
+			accountSettings.Accounts = accounts
 		}
-		evaluation := accountpolicy.Evaluate(snapshot, quotaModel, accountSettings, now)
+		evaluation := s.evaluateAccount(a, snapshot, quotaModel, accountSettings, now)
 		if !evaluation.Eligible {
 			continue
 		}
@@ -320,6 +328,9 @@ func (s *EarliestDeadlineSelector) evaluate(provider, model string, auths []*Aut
 		if isClaudeAuth(a) {
 			s.observeClaudeAuthLimits(a)
 			if s.claudeLimitBlocked(a.ID, a.RegistrationEpoch, quotaModel, now) {
+				if evaluation.Lent != nil {
+					continue // upstream could bill the other person's extra usage
+				}
 				limited = append(limited, a)
 				limitedEvaluations[a.ID] = evaluation
 				continue
@@ -365,14 +376,15 @@ func (r *deadlineRankingSelector) AffinityNamespace(provider string, opts clipro
 	return policyAffinityNamespace(provider, opts)
 }
 
-func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+// rank chooses the account for new work. See Pick for lent accounts at their limit.
+func (r *deadlineRankingSelector) rank(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
 	s := r.owner
 	eligible, evaluations, _ := s.evaluate(provider, model, auths)
 	if len(eligible) == 0 {
 		if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 			return nil, floor
 		}
-		return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+		return nil, s.noAccountError(model, opts, auths)
 	}
 	localState := policyRequestHasLocalState(opts)
 	pinned := pinnedAuthIDFromMetadata(opts.Metadata)
@@ -412,6 +424,9 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 			}
 		}
 		return nil, &Error{Code: "account_policy_owner_unknown", Message: "account-specific continuation requires an established binding or explicit account owner; if the original owner cannot be recovered, start a new conversation with a plain-text handoff", HTTPStatus: 409}
+	}
+	if eligible = openForNew(eligible, evaluations, pinned); len(eligible) == 0 {
+		return nil, s.noAccountError(model, opts, auths)
 	}
 	rankedCandidates := policyRankingCandidates(eligible, evaluations)
 	if preferred := s.preferredAccount(provider); preferred != "" {
@@ -454,7 +469,10 @@ func (r *deadlineRankingSelector) Pick(ctx context.Context, provider, model stri
 			if floor := s.unavailableOwnerCreditFloor(ctx, provider, model, opts); floor != nil {
 				return nil, floor
 			}
-			return nil, &Error{Code: "account_policy_unavailable", Message: "no account satisfies account policy", HTTPStatus: 503}
+			return nil, s.noAccountError(model, opts, auths)
+		}
+		if eligible = openForNew(eligible, evaluations, pinned); len(eligible) == 0 {
+			return nil, s.noAccountError(model, opts, auths)
 		}
 		eligible = policyRankingCandidates(eligible, evaluations)
 		ranked := make([]*Auth, 0, len(eligible))
@@ -500,29 +518,36 @@ func (r *deadlineRankingSelector) PickUnavailable(ctx context.Context, provider,
 	if err := s.rejectOwnerCreditFloor(ctx, model, opts, id, nil); err != nil {
 		return err
 	}
+	if s.movable(ctx, provider, opts, id) {
+		return nil
+	}
+	if err := s.lentRefusal(id, nil, model); err != nil {
+		return err
+	}
+	s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: provider, Model: model, Reason: "unsafe_affinity_unavailable", At: s.now()})
+	return &Error{Code: "unsafe_affinity_unavailable", Message: "account-specific continuation cannot move to another account", HTTPStatus: 409}
+}
+
+// movable reports whether a conversation can leave its account.
+func (s *EarliestDeadlineSelector) movable(ctx context.Context, provider string, opts cliproxyexecutor.Options, id string) bool {
+	if !policyRequestReplayable(ctx, opts) {
+		return false
+	}
 	// A replayable Claude turn carries its whole history and no account-local
 	// state, so it may move while the old account still serves other requests.
 	// Workspace-scoped state (files, containers, server tool results) exists only
 	// on the owner, so such a turn keeps its 409. The provider is "mixed" for
 	// multi-provider routing, so the owner's credential decides.
 	if s.claudeCredential(provider, id) {
-		if policyRequestReplayable(ctx, opts) && !claudeRequestAccountBound(opts.OriginalRequest) {
-			return nil
-		}
-		s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: provider, Model: model, Reason: "unsafe_affinity_unavailable", At: s.now()})
-		return &Error{Code: "unsafe_affinity_unavailable", Message: "account-specific continuation cannot move to another account", HTTPStatus: 409}
+		return !claudeRequestAccountBound(opts.OriginalRequest)
 	}
 	s.mu.Lock()
 	idle := s.idle
 	s.mu.Unlock()
-	if !policyRequestReplayable(ctx, opts) || idle == nil || !idle(id) {
-		s.policy.RecordDecision(accountpolicy.Decision{CredentialID: id, Provider: provider, Model: model, Reason: "unsafe_affinity_unavailable", At: s.now()})
-		return &Error{Code: "unsafe_affinity_unavailable", Message: "account-specific continuation cannot move to another account", HTTPStatus: 409}
-	}
-	return nil
+	return idle != nil && idle(id)
 }
 
-func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, bound *Auth, auths []*Auth) (*Auth, error) {
+func (r *deadlineRankingSelector) pickBound(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, bound *Auth, auths []*Auth) (*Auth, error) {
 	s := r.owner
 	eligible, evaluations, unknown := s.evaluate(provider, model, auths)
 	e := evaluations[bound.ID]
@@ -575,7 +600,7 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 			rankedCandidates := policyRankingCandidates(eligible, evaluations)
 			preferred := s.preferredAccount(provider)
 			for _, candidate := range rankedCandidates {
-				if candidate.ID == preferred && evaluations[candidate.ID].Eligible {
+				if e := evaluations[candidate.ID]; candidate.ID == preferred && e.Eligible && (e.Lent == nil || e.Lent.Reason == "") {
 					s.decision(candidate, provider, model, "temporary_override_at_boundary", evaluations[candidate.ID], false)
 					return candidate, nil
 				}
@@ -583,7 +608,7 @@ func (r *deadlineRankingSelector) PickBound(ctx context.Context, provider, model
 			var best *Auth
 			for _, candidate := range rankedCandidates {
 				ce := evaluations[candidate.ID]
-				if ce.Eligible && !ce.Deadline.IsZero() && (best == nil || ce.Deadline.Before(evaluations[best.ID].Deadline)) {
+				if ce.Lent == nil && ce.Eligible && !ce.Deadline.IsZero() && (best == nil || ce.Deadline.Before(evaluations[best.ID].Deadline)) {
 					best = candidate
 				}
 			}
@@ -623,8 +648,13 @@ func (r *deadlineRankingSelector) PickParent(ctx context.Context, provider, mode
 	if err := s.rejectOwnerCredits(ctx, provider, model, opts, bound, eligible, evaluations); err != nil {
 		return nil, err
 	}
+	if s.subagentMayLeave(ctx, provider, opts, parent, bound, evaluations[bound.ID]) {
+		if selected, busy, err := r.pickOpen(ctx, provider, model, opts, auths); err == nil && busy == nil && selected != nil {
+			return selected, nil
+		}
+	}
 	s.decision(bound, provider, model, "parent_affinity", evaluations[bound.ID], false)
-	return bound, nil
+	return r.keepPlace(ctx, provider, model, opts, bound, auths)
 }
 
 // Replayability is a positive check of self-contained input, plus explicit

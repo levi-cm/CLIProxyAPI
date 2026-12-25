@@ -38,6 +38,7 @@ func (s *Service) startClaudeResets(ctx context.Context) {
 		Lock:     policy.LockRedemption,
 		StateDir: policy.StateDir,
 		Held:     policy.Held,
+		Lent:     func(a *coreauth.Auth) bool { return policy.Lent(a.ID, policyMetadata(a, "email")) },
 		Forced:   policy.ForcedAccount,
 		Revision: policy.RoutingRevision,
 	})
@@ -56,7 +57,7 @@ func (c claudeResetClient) Status(ctx context.Context, a *coreauth.Auth, accessT
 	if err != nil {
 		return claudereset.Observation{}, nil, claudeResetReadErr(err)
 	}
-	return claudeResetObservation(usage, time.Now()), usage.RateLimitHeaders(), nil
+	return claudeResetObservation(usage, time.Now()), claudeUsageHeaders(usage), nil
 }
 
 // claudeResetReadErr marks a usage read the provider refused for the access

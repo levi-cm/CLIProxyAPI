@@ -255,8 +255,10 @@ type Manager struct {
 	claudeResets  *claudeResetController
 	// Refusals Anthropic attributed to the weekly or Fable window, and local
 	// refusals of Claude routes whose credentials were all cooling down.
-	claudeRefusals           claudeRefusals
-	policyResetReservations  map[string]chan struct{}
+	claudeRefusals          claudeRefusals
+	policyResetReservations map[string]chan struct{}
+	// policySlotFreed wakes work that waits for a place on a lent account.
+	policySlotFreed          map[string]chan struct{}
 	policyRefreshCallback    func(string)
 	policyExhaustionCallback func(accountpolicy.Identity)
 	// authMutationLocks coordinate credential mutations without blocking unrelated readers.

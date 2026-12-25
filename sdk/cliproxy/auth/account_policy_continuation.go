@@ -110,10 +110,12 @@ const (
 
 type pinnedCodexAlternativesKey struct{}
 
-// CodexCreditOwnerConflict returns the structured, client-facing credit refusal.
+// CodexCreditOwnerConflict returns the structured, client-facing refusal for a
+// conversation that must restart: its account would spend credits or reached
+// its credit floor, or the share kept free on its lent account is reached.
 func CodexCreditOwnerConflict(err error) *Error {
 	var rejection *Error
-	if errors.As(err, &rejection) && rejection != nil && (rejection.Code == ownerOnCreditsCode || rejection.Code == ownerCreditFloorCode) {
+	if errors.As(err, &rejection) && rejection != nil && (rejection.Code == ownerOnCreditsCode || rejection.Code == ownerCreditFloorCode || rejection.Code == lentKeptShareCode) {
 		return rejection
 	}
 	return nil
@@ -173,7 +175,7 @@ func (s *EarliestDeadlineSelector) ownerCreditState(id string, auth *Auth, model
 		}
 		quotaModel = resolveModel(auth, model)
 	}
-	return accountpolicy.CreditState(snapshot, quotaModel, settings, s.now()).State
+	return accountpolicy.CreditState(snapshot, quotaModel, withLentEmail(settings, auth), s.now()).State
 }
 
 func (s *EarliestDeadlineSelector) rejectOwnerCredits(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, owner *Auth, eligible []*Auth, evaluations map[string]accountpolicy.Evaluation) error {
@@ -201,7 +203,7 @@ func (s *EarliestDeadlineSelector) ownerCreditTarget(ctx context.Context, provid
 		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) && (!cliproxyexecutor.DownstreamWebsocket(ctx) || !authWebsocketsEnabled(candidate)) {
 			continue
 		}
-		if candidate.ID != owner.ID && hasCodexAllowance(candidate, evaluations[candidate.ID]) && (target == nil || earlierPolicyAuth(candidate, target, evaluations)) {
+		if candidate.ID != owner.ID && evaluations[candidate.ID].Lent == nil && hasCodexAllowance(candidate, evaluations[candidate.ID]) && (target == nil || earlierPolicyAuth(candidate, target, evaluations)) {
 			target = candidate
 		}
 	}
@@ -307,7 +309,15 @@ func (m *Manager) withCodexDuplexCreditPolicy(ctx context.Context, model string,
 
 func (m *Manager) codexDuplexCreditConflict(ctx context.Context, model string, opts cliproxyexecutor.Options, owner *Auth) error {
 	policy, ok := m.Selector().(*EarliestDeadlineSelector)
-	if !ok || !policy.codexCreditPolicyEnabled() {
+	if !ok {
+		return nil
+	}
+	if _, lent := policy.lentLimit(owner.ID); lent {
+		if err := policy.lentRefusal(owner.ID, owner, model); err != nil {
+			return err
+		}
+	}
+	if !policy.codexCreditPolicyEnabled() {
 		return nil
 	}
 	// Only an owner spending credits or at its floor needs the fleet scan.

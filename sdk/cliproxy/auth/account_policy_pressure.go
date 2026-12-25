@@ -148,23 +148,7 @@ func (l *policyRequestLease) reservePressure(candidates []*Auth, minimumEarlierA
 		selected = available[1]
 	}
 	if l.authID != selected.ID {
-		if m.policyRuntime == nil {
-			m.policyRuntime = make(map[string]PolicyRuntimeStatus)
-		}
-		if l.authID != "" {
-			status := m.policyRuntime[l.authID]
-			if status.ActiveRequests > 0 {
-				status.ActiveRequests--
-			}
-			m.policyRuntime[l.authID] = status
-		}
-		l.authID = selected.ID
-		status := m.policyRuntime[selected.ID]
-		status.ActiveRequests++
-		status.Transport = l.transport
-		at := time.Now().UTC()
-		status.LastSelectedAt = &at
-		m.policyRuntime[selected.ID] = status
+		l.countLocked(selected.ID)
 	}
 	return selected
 }

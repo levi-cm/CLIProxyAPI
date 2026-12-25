@@ -141,6 +141,9 @@ func (s *EarliestDeadlineSelector) recoverOtherModelOwner(ctx context.Context, p
 	if available {
 		return auth, nil
 	}
+	if errLent := s.lentRefusal(owner.CredentialID, auth, model); errLent != nil {
+		return nil, errLent
+	}
 	if errTransport := s.ownerTransportCooldown(auth, canonicalModelKey(model)); errTransport != nil {
 		return nil, errTransport
 	}

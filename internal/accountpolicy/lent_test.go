@@ -145,6 +145,8 @@ func TestLentStatusLimits(t *testing.T) {
 		{name: "a running request may still use some", buckets: []Bucket{week(99.9 - kept)}, active: 1, reason: LentReasonKept},
 		{name: "running conversations go on above the kept share", buckets: []Bucket{week(94.9)}, reason: LentReasonKept},
 		{name: "floor", buckets: []Bucket{week(95)}, reason: LentReasonFloor, stopped: true},
+		{name: "one step early while requests run", buckets: []Bucket{week(94.5)}, active: 50, reason: LentReasonFloor, stopped: true},
+		{name: "a burst does not stop running conversations", buckets: []Bucket{week(94.4)}, active: 50, reason: LentReasonKept},
 		{name: "use more", buckets: []Bucket{week(94.9)}, control: AccountControl{UseMoreUntil: &soon}},
 		{name: "use more has expired", buckets: []Bucket{week(94.9)}, control: AccountControl{UseMoreUntil: &past}, reason: LentReasonKept},
 		{name: "use more stops at the floor", buckets: []Bucket{week(95)}, control: AccountControl{UseMoreUntil: &soon}, reason: LentReasonFloor, stopped: true},

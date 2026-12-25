@@ -85,3 +85,25 @@ func TestUsageRateLimitHeadersPrefersFiveHourField(t *testing.T) {
 		t.Fatalf("a non-Fable scoped limit became the Fable window: %q", got)
 	}
 }
+
+func TestUsageWeeklyUnused(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"five_hour":null,"seven_day":null}`:                                                                 true,
+		`{"seven_day":{"utilization":0,"resets_at":null}}`:                                                    true,
+		`{"seven_day":{"utilization":0,"resets_at":"2026-11-13T15:00:00Z"}}`:                                  false,
+		`{"seven_day":{"utilization":12,"resets_at":null}}`:                                                   false,
+		`{"seven_day":null,"limits":[{"kind":"weekly_all","percent":61,"resets_at":"2026-11-11T14:00:00Z"}]}`: false,
+	} {
+		var usage Usage
+		if errDecode := json.Unmarshal([]byte(body), &usage); errDecode != nil {
+			t.Fatal(errDecode)
+		}
+		if got := usage.WeeklyUnused(); got != want {
+			t.Fatalf("%s: unused = %v, want %v", body, got, want)
+		}
+	}
+	var nilUsage *Usage
+	if nilUsage.WeeklyUnused() {
+		t.Fatal("a missing report says nothing about usage")
+	}
+}

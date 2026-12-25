@@ -110,3 +110,24 @@ func TestClaudeUsagePollFeedsDeadlineRanking(t *testing.T) {
 		t.Fatalf("deadline = %v %v, want polled weekly reset", deadline, ok)
 	}
 }
+
+// A usage read without any open window reaches the selector, but it neither
+// counts as a quota observation nor lets an older reading override a response.
+func TestClaudeUsagePollReportsUnusedWeek(t *testing.T) {
+	f := newClaudeFixture(t)
+	m := NewManager(nil, f.s, nil)
+	registerClaudeUsageAuth(t, m, "a", nil)
+	started := time.Now()
+	a, _ := m.GetByID("a")
+	if m.observeClaudeUsage("a", a.RegistrationEpoch, http.Header{ClaudeWeekUnusedHeader: []string{"1"}}, started) {
+		t.Fatal("an empty read counts as a quota observation")
+	}
+	if a, _ = m.GetByID("a"); !a.Quota.ObservedAt.IsZero() || len(a.Quota.Signals) != 0 {
+		t.Fatalf("quota = %+v", a.Quota)
+	}
+	lend(f.p, "a", "friend")
+	f.now = started
+	if status, _ := f.s.LentStatus(a, "claude-opus-5-5"); status.Reason != "" || status.UsedPercent != 0 {
+		t.Fatalf("status = %+v, want an open, unused account", status)
+	}
+}

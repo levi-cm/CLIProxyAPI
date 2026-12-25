@@ -64,6 +64,16 @@ func (u *Usage) WeeklyWindow() *UsageWindow {
 	return u.limitWindow("weekly_all", "")
 }
 
+// WeeklyUnused reports that no weekly window is open: the last one has ended
+// and nothing has been used since.
+func (u *Usage) WeeklyUnused() bool {
+	if u == nil {
+		return false
+	}
+	w := u.WeeklyWindow()
+	return w == nil || (w.Utilization == nil || *w.Utilization == 0) && strings.TrimSpace(w.ResetsAt) == ""
+}
+
 // SessionWindow returns the 5-hour window, nil when the account has none open.
 func (u *Usage) SessionWindow() *UsageWindow {
 	if u == nil {

@@ -132,6 +132,9 @@ func (s *EarliestDeadlineSelector) restoreDurableBindings(ctx context.Context, p
 				s.affinity.cache.CompareAndDelete(cacheKey, owner.CredentialID)
 				return nil // Preserve existing migration of self-contained work only.
 			}
+			if errLent := s.lentRefusal(owner.CredentialID, auth, model); errLent != nil {
+				return errLent
+			}
 			if errTransport := s.ownerTransportCooldown(auth, modelKey); errTransport != nil {
 				return errTransport
 			}

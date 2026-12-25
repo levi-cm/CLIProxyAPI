@@ -42,7 +42,8 @@ const (
 	lentClaudeFreshSeconds = 900
 
 	// Usage is reported after an answer, so every running request is assumed to
-	// use this much more of the window, up to the cap.
+	// use this much more of the window, up to the cap. Running conversations stop
+	// one such step early at most: a burst must not make them restart for nothing.
 	lentWeekMargin        = 0.5
 	lentWeekMarginCap     = 2
 	lentFiveHourMargin    = 2
@@ -171,6 +172,7 @@ func (s Settings) LentStatus(snapshot Snapshot, model string, now time.Time) (Le
 	active := float64(snapshot.ActiveRequests)
 	weekMargin := math.Min(active*lentWeekMargin, lentWeekMarginCap)
 	fiveHourMargin := math.Min(active*lentFiveHourMargin, lentFiveHourMarginCap)
+	step := math.Min(active, 1)
 
 	known, seen, keptReached, floorReached, fiveHourReached, fiveHourFloor := false, false, false, false, false, false
 	for _, b := range snapshot.Buckets {
@@ -188,7 +190,7 @@ func (s Settings) LentStatus(snapshot Snapshot, model string, now time.Time) (Le
 				kept = p.FloorPercent
 			}
 			keptReached = keptReached || b.UsedPercent+weekMargin >= 100-kept
-			floorReached = floorReached || b.UsedPercent+weekMargin >= 100-p.FloorPercent
+			floorReached = floorReached || b.UsedPercent+step*lentWeekMargin >= 100-p.FloorPercent
 			if usable := math.Max(0, 100-kept-b.UsedPercent); !seen || usable < status.UsablePercent {
 				release, reset := b.ResetAt.Add(-hours(p.ReleaseHours)), b.ResetAt
 				status.UsedPercent, status.KeptPercent, status.UsablePercent = b.UsedPercent, kept, usable
@@ -199,13 +201,12 @@ func (s Settings) LentStatus(snapshot Snapshot, model string, now time.Time) (Le
 			if p.FiveHourPercent <= 0 {
 				continue
 			}
-			used := b.UsedPercent + fiveHourMargin
-			if used >= 100-p.FiveHourPercent {
+			if b.UsedPercent+fiveHourMargin >= 100-p.FiveHourPercent {
 				reset := b.ResetAt
 				fiveHourReached, status.FiveHourResetAt = true, &reset
 			}
 			// Running conversations may use half of the kept 5-hour share.
-			fiveHourFloor = fiveHourFloor || used >= 100-p.FiveHourPercent/2
+			fiveHourFloor = fiveHourFloor || b.UsedPercent+step*lentFiveHourMargin >= 100-p.FiveHourPercent/2
 		}
 	}
 	if !seen {

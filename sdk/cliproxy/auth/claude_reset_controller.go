@@ -74,6 +74,10 @@ type ClaudeResetOptions struct {
 	StateDir func() string
 	// Held reports operator holds; held accounts never serve restored allowance.
 	Held func(id string) bool
+	// Lent reports accounts another person also uses (nil: none). Their open
+	// allowance never decides whether an own account needs a reset, and their
+	// own grants are spent only by the last call, when they would expire.
+	Lent func(a *Auth) bool
 	// Revision changes whenever force-account or a hold changes (nil: never),
 	// so refusal evidence from one routing view is not revived by a change back.
 	Revision func() uint64
@@ -769,7 +773,7 @@ func (c *claudeResetController) healthy(a *Auth) bool {
 // terminally unauthorized or expired-token credential cannot serve, so it
 // neither counts as open allowance nor receives a reset.
 func (c *claudeResetController) healthyFor(a *Auth, forced string, now time.Time) bool {
-	if a == nil || a.Disabled || a.Status == StatusDisabled || hasUnauthorizedAuthFailure(a) || accessTokenExpired(a, now) || c.opts.Held(a.ID) {
+	if a == nil || a.Disabled || a.Status == StatusDisabled || hasUnauthorizedAuthFailure(a) || accessTokenExpired(a, now) || c.opts.Held(a.ID) || (c.opts.Lent != nil && c.opts.Lent(a)) {
 		return false
 	}
 	return forced == "" || forced == a.ID

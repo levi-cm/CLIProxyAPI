@@ -104,7 +104,10 @@ func (m *Manager) observeClaudeUsage(id string, epoch uint64, headers http.Heade
 	// read that began before a quota reset can never pass the reset's fence.
 	now := started
 	if !a.Quota.ObserveResponseHeadersForProvider(a.Provider, headers, now) {
+		provider := a.Provider
 		m.mu.Unlock()
+		// Without any open window there is no signal, but that is news too.
+		m.observeSelectorResponseHeaders(Result{AuthID: id, Provider: provider, RegistrationEpoch: epoch}, headers, now)
 		return false
 	}
 	a.Generation++

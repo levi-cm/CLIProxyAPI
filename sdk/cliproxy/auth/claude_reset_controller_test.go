@@ -973,6 +973,36 @@ func TestClaudeResetSkipsHeldAccount(t *testing.T) {
 	}
 }
 
+// A lent account is no capacity for the own ones, however much it has left, and
+// its reset is not spent for need, only when it would expire otherwise.
+func TestClaudeResetTreatsLentAccountsApart(t *testing.T) {
+	f := newClaudeResetFixture(t)
+	lent := ""
+	f.c.opts.Lent = func(a *Auth) bool { return a.ID == lent }
+	open := f.client.statuses["b"]
+	open.Weekly.Used = 10
+	f.client.statuses["b"] = open
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 0 {
+		t.Fatalf("claims = %v, want none while an own account is open", f.client.claims)
+	}
+	lent = "b"
+	f.refused(time.Second)
+	f.client.results = []string{"reset"}
+	f.c.tick(context.Background())
+	if len(f.client.claims) != 1 || !strings.HasPrefix(f.client.claims[0], "c/") {
+		t.Fatalf("claims = %v, want c while only the lent b is open", f.client.claims)
+	}
+
+	f = lastCallFixture(t)
+	f.c.opts.Lent = func(a *Auth) bool { return a.ID == "a" }
+	f.client.results = []string{"reset", "reset", "reset"}
+	f.c.tick(context.Background())
+	if !strings.Contains(strings.Join(f.client.claims, " "), "a/") {
+		t.Fatalf("claims = %v, want the expiring reset of the lent account too", f.client.claims)
+	}
+}
+
 type failingCooldownStore struct{}
 
 func (failingCooldownStore) Load(context.Context) ([]CooldownStateRecord, error) { return nil, nil }

@@ -28,6 +28,7 @@ const claudeLimitResetSlack = time.Minute
 
 type claudeLimitWindow struct {
 	full     bool
+	used     float64 // percent; only lent accounts need it
 	reset    time.Time
 	observed time.Time
 }
@@ -58,6 +59,9 @@ func (s *EarliestDeadlineSelector) ObserveResponseHeaders(authID, provider strin
 	}
 	if epoch == 0 {
 		epoch = registered
+	}
+	if headers.Get(ClaudeWeekUnusedHeader) != "" {
+		s.observeClaudeWeekUnused(authID, at)
 	}
 	s.observeClaudeLimits(authID, epoch, headers.Get, at)
 }
@@ -161,6 +165,14 @@ func (s *EarliestDeadlineSelector) observeClaudeLimits(id string, epoch uint64, 
 		if known && (!observed.After(previous.observed) || staleClaudeLimit(previous, next)) {
 			s.mu.Unlock()
 			continue
+		}
+		switch {
+		case next.full:
+			next.used = 100
+		case errUsed == nil && !math.IsNaN(used):
+			next.used = math.Min(math.Max(used, 0), 1) * 100
+		default:
+			next.used = previous.used // the response named no utilization
 		}
 		windows[name] = next
 		s.mu.Unlock()

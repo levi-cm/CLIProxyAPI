@@ -96,30 +96,38 @@ func (l *policyRequestLease) selectAuth(id string) {
 	if l.released || l.authID == id {
 		return
 	}
+	if !l.lockRuntimeOutsideReset(id) {
+		return
+	}
+	defer l.manager.policyRuntimeMu.Unlock()
+	l.countLocked(id)
+}
+
+// lockRuntimeOutsideReset takes policyRuntimeMu once no reset of the account is
+// being redeemed. It returns false, without the lock, when the request ends first.
+func (l *policyRequestLease) lockRuntimeOutsideReset(id string) bool {
 	for {
 		l.manager.policyRuntimeMu.Lock()
 		reservation := l.manager.policyResetReservations[id]
 		if reservation == nil {
-			break
+			return true
 		}
 		l.manager.policyRuntimeMu.Unlock()
 		select {
 		case <-l.ctx.Done():
-			return
+			return false
 		case <-reservation:
 		}
 	}
-	defer l.manager.policyRuntimeMu.Unlock()
+}
+
+// countLocked moves the request's count to account id. It needs l.mu and
+// policyRuntimeMu.
+func (l *policyRequestLease) countLocked(id string) {
 	if l.manager.policyRuntime == nil {
 		l.manager.policyRuntime = make(map[string]PolicyRuntimeStatus)
 	}
-	if l.authID != "" {
-		status := l.manager.policyRuntime[l.authID]
-		if status.ActiveRequests > 0 {
-			status.ActiveRequests--
-		}
-		l.manager.policyRuntime[l.authID] = status
-	}
+	l.manager.uncountLocked(l.authID)
 	l.authID = id
 	if id != "" {
 		status := l.manager.policyRuntime[id]
@@ -129,6 +137,59 @@ func (l *policyRequestLease) selectAuth(id string) {
 		status.LastSelectedAt = &selectedAt
 		l.manager.policyRuntime[id] = status
 	}
+}
+
+// uncountLocked ends one request on the account and wakes the work that waits
+// for a place there. It needs policyRuntimeMu.
+func (m *Manager) uncountLocked(id string) {
+	if id == "" {
+		return
+	}
+	status := m.policyRuntime[id]
+	if status.ActiveRequests > 0 {
+		status.ActiveRequests--
+	}
+	m.policyRuntime[id] = status
+	if freed := m.policySlotFreed[id]; freed != nil {
+		close(freed)
+		delete(m.policySlotFreed, id)
+	}
+}
+
+// reserveSlot counts the request on the account unless limit others already run
+// there. Then it returns a channel that closes when one of them ends. Compare
+// and count happen under one lock, so a burst cannot pass the limit.
+func (l *policyRequestLease) reserveSlot(id string, limit int) <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.released || !l.lockRuntimeOutsideReset(id) {
+		return nil
+	}
+	m := l.manager
+	defer m.policyRuntimeMu.Unlock()
+	others := m.policyRuntime[id].ActiveRequests
+	if l.authID == id {
+		others--
+	}
+	if others < limit {
+		if l.authID != id {
+			l.countLocked(id)
+		}
+		return nil
+	}
+	if l.authID == id {
+		m.uncountLocked(id)
+		l.authID = ""
+	}
+	freed := m.policySlotFreed[id]
+	if freed == nil {
+		freed = make(chan struct{})
+		if m.policySlotFreed == nil {
+			m.policySlotFreed = make(map[string]chan struct{})
+		}
+		m.policySlotFreed[id] = freed
+	}
+	return freed
 }
 
 func (l *policyRequestLease) finishAttempt() {
@@ -142,13 +203,7 @@ func (l *policyRequestLease) finishAttempt() {
 	}
 	l.manager.policyRuntimeMu.Lock()
 	defer l.manager.policyRuntimeMu.Unlock()
-	status := l.manager.policyRuntime[l.authID]
-	if status.ActiveRequests > 0 {
-		status.ActiveRequests--
-	}
-	if l.authID != "" {
-		l.manager.policyRuntime[l.authID] = status
-	}
+	l.manager.uncountLocked(l.authID)
 	l.authID = ""
 }
 
@@ -188,13 +243,7 @@ func (l *policyRequestLease) release() {
 	l.manager.policyRuntimeMu.Lock()
 	defer l.manager.policyRuntimeMu.Unlock()
 	delete(l.manager.policyPending, l)
-	status := l.manager.policyRuntime[l.authID]
-	if status.ActiveRequests > 0 {
-		status.ActiveRequests--
-	}
-	if l.authID != "" {
-		l.manager.policyRuntime[l.authID] = status
-	}
+	l.manager.uncountLocked(l.authID)
 }
 
 func (m *Manager) PolicyRuntime(id string) PolicyRuntimeStatus {
@@ -252,6 +301,14 @@ func (m *Manager) PolicyHasDemand(id string) bool {
 	return false
 }
 func (m *Manager) PolicyIsIdle(id string) bool { return m.PolicyRuntime(id).ActiveRequests == 0 }
+
+// PolicyActiveRequests is the number of requests running on an account. It is
+// cheap enough to call for every selection.
+func (m *Manager) PolicyActiveRequests(id string) int {
+	m.policyRuntimeMu.Lock()
+	defer m.policyRuntimeMu.Unlock()
+	return m.policyRuntime[id].ActiveRequests
+}
 
 // AcquirePolicyReset serializes redemption without interrupting active inference.
 // New selections wait until the reset's read/write/reconciliation section ends.

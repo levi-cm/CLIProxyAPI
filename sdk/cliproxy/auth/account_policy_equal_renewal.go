@@ -105,6 +105,7 @@ func plainWeeklyRenewal(e accountpolicy.Evaluation) bool {
 }
 
 // equalRenewalUsed is the account's used ordinary weekly allowance (percent),
+// plus the share kept free on a lent account,
 // read from one snapshot that must still evaluate as a plain weekly renewal at
 // deadline, with fresh usage and a fresh, complete saved-credit inventory (so
 // no hidden expiring credit can make an earlier deadline). The ordinary weekly
@@ -113,7 +114,7 @@ func plainWeeklyRenewal(e accountpolicy.Evaluation) bool {
 // window looks empty.
 func (s *EarliestDeadlineSelector) equalRenewalUsed(a *Auth, model string, deadline, now time.Time) (float64, bool) {
 	snapshot, ok := s.policy.Snapshot(a.ID)
-	settings := s.policy.Settings()
+	settings := s.policySettings(a)
 	freshFor := time.Duration(settings.FreshnessSeconds) * time.Second
 	fresh := func(at time.Time) bool { return !at.IsZero() && !at.After(now) && now.Sub(at) <= freshFor }
 	if !ok || snapshot.Identity.CredentialID != a.ID || snapshot.Identity.Provider != a.Provider || !snapshot.InventoryComplete || !fresh(snapshot.ObservedAt) || !fresh(snapshot.InventoryObservedAt) || snapshot.LastError != "" {
@@ -126,7 +127,8 @@ func (s *EarliestDeadlineSelector) equalRenewalUsed(a *Auth, model string, deadl
 	if resolve != nil {
 		quotaModel = resolve(a, model)
 	}
-	if current := accountpolicy.Evaluate(snapshot, quotaModel, settings, now); !plainWeeklyRenewal(current) || !current.Deadline.Equal(deadline) {
+	current := accountpolicy.Evaluate(snapshot, quotaModel, settings, now)
+	if !plainWeeklyRenewal(current) || !current.Deadline.Equal(deadline) {
 		return 0, false
 	}
 	used, count := 0.0, 0
@@ -141,6 +143,9 @@ func (s *EarliestDeadlineSelector) equalRenewalUsed(a *Auth, model string, deadl
 		}
 		used = b.UsedPercent
 		count++
+	}
+	if current.Lent != nil {
+		used += current.Lent.KeptPercent // compare what the router may still use
 	}
 	return used, count == 1
 }

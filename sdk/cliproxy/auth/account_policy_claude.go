@@ -43,6 +43,8 @@ type claudeWeeklyState struct {
 	used     float64
 	observed time.Time
 	samples  []claudeUsageSample
+	// unused is when the usage page last showed that no weekly window is open.
+	unused time.Time
 }
 
 func isClaudeAuth(a *Auth) bool {
@@ -142,6 +144,10 @@ func (s *EarliestDeadlineSelector) claudeFocusTarget(now time.Time) string {
 	var target *claudeWeeklyState
 	for id, state := range s.claude {
 		if !state.reset.After(now) {
+			continue
+		}
+		// What is left on a lent account is not the router's to use up.
+		if _, lent := s.lent[id]; lent {
 			continue
 		}
 		if target == nil || state.reset.Before(target.reset) || (state.reset.Equal(target.reset) && id < targetID) {

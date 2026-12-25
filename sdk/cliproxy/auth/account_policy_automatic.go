@@ -133,6 +133,11 @@ func (s *EarliestDeadlineSelector) pickAutomatic(provider, model string, opts cl
 		return reject()
 	}
 	candidates := append([]*Auth(nil), eligible...)
+	for _, a := range candidates {
+		if evaluations[a.ID].Lent != nil {
+			return reject() // the forecast knows nothing of the other person's use
+		}
+	}
 	sort.Slice(candidates, func(i, j int) bool { return earlierPolicyAuth(candidates[i], candidates[j], evaluations) })
 	now := s.now()
 	var snapshots [2]accountpolicy.Snapshot
