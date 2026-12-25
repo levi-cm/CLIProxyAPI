@@ -909,10 +909,12 @@
   // as soon as it is picked.
   function renderLent(id) {
     const status = (state.lent?.accounts || {})[id],
+      stored = state.settings.accounts?.[id]?.lent_profile,
+      waiting = !status && stored && stored !== "none",
       timed = !!(status?.paused_until || status?.use_more_until);
     return (
       '<div class="lent"><div class="account-controls"><label>Also used by someone else<select class="lent-pick"><option value="">No, only by me</option>' +
-      lentOptions(status?.profile) +
+      lentOptions(status?.profile || stored) +
       "</select></label>" +
       (!status
         ? ""
@@ -941,7 +943,9 @@
         ? '<p class="time">' +
           dashboard.lentView(status, absolute).map(escape).join("<br>") +
           "</p>"
-        : "") +
+        : waiting
+          ? '<p class="time">Applies when earliest deadline routing is on.</p>'
+          : "") +
       "</div>"
     );
   }

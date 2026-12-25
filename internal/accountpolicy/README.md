@@ -261,6 +261,85 @@ a known reset, or every account full at once, leaves the decision to upstream
 and the reactive cooldown. Transitions are logged as `claude limit window full`
 and `claude limit window open`.
 
+## Lent accounts
+
+A lent account is one that another person also uses. A named profile says how
+much of it stays free for that person. Accounts without a profile are the
+operator's own and behave as before, with their fixed `reserve_percent`. On a
+lent account the profile replaces `reserve_percent`; the stored value stays, so
+an older binary still protects the account after a rollback.
+
+| Profile field | `friend` | `partner` | Meaning |
+|---|---|---|---|
+| `always_percent` | 15 | 10 | kept until the last day before the weekly reset |
+| `per_workday_percent` | 7 | 2 | kept on top per workday left until the reset |
+| `floor_percent` | 5 | 3 | never used by the router |
+| `release_hours` | 3 | 3 | hours before the reset at which only the floor is kept |
+| `five_hour_percent` | 50 | 0 | share of each 5-hour window left free; 0 = no rule |
+| `max_parallel` | 2 | 0 | requests served at the same time; 0 = no limit |
+
+Settings (`PATCH /v8/management/account-policy/settings`, merged per key):
+
+```json
+{"accounts": {"<credential-id>": {"lent_profile": "partner"}}}
+{"lent_emails": {"friend@example.com": "friend"}}
+{"lent_profiles": {"partner": {"always_percent": 12}}}
+{"accounts": {"<credential-id>": {"paused_until": "2027-01-04T08:00:00+01:00"}}}
+```
+
+- `lent_emails` prepares a profile for an address before the account exists. It
+  applies from the first request and after a new login under another file name.
+  An empty name removes it. A `lent_profile` on the credential ID wins;
+  `"none"` there marks an own account in spite of its address.
+- `lent_profiles` changes only the named fields. A new name starts from the
+  `friend` values. `null` removes the stored values.
+- `paused_until` starts nothing new; running conversations go on.
+  `use_more_until` keeps only the floor. Both end by themselves, at most 90 days
+  ahead. A past time ends them now.
+- `holiday_region` accepts `DE-BY` only.
+
+**Kept share.** `always + per_workday × workdays left until the weekly reset`,
+counting the rest of today as a fraction. Workdays are Monday to Friday in the
+policy time zone, except Bavarian public holidays and 24 and 31 December. In
+the last 24 hours it falls in a straight line to the floor. It is compared with
+the account's total use, whoever caused it, and for Fable models also with the
+Fable weekly window.
+
+**Two limits.** New conversations need use below `100 - kept`. Running ones go
+on until `100 - floor`. At the floor a self-contained turn moves by the usual
+rules; others get `409 account_policy_kept_share` and need a new thread. When
+the account opens again, only new conversations go to it, and Claude focus mode
+never moves work to it. A subagent that starts now counts as a new conversation.
+
+**5-hour window.** Nothing new starts once only the free share is left. Running
+conversations may use half of that share.
+
+**Margins.** Use is only known after an answer. For each running request the
+limit for new work is assumed to be 0.5 points of the week (at most 2) and 2
+points of the 5-hour window (at most 10) nearer. Running conversations stop one
+such step early at most. Without a fresh weekly reading (Codex:
+`freshness_seconds`, Claude: 15 minutes) nothing new starts.
+
+**Parallel limit.** The place is taken at selection, so a burst cannot exceed
+it. New work prefers other open accounts and waits up to 5 minutes only when
+none is open. A running conversation waits for a place; after 20 seconds it
+moves if its turn is self-contained and another account is open, and after 5
+minutes it fails with `503 account_policy_lent_busy`. A Codex WebSocket counts
+as one request while it is connected.
+
+**Overrides.** A forced account and the temporary routing overrides ignore the
+kept share, never the floor, the 5-hour rule, a pause or unknown use.
+
+**Credits and resets.** Credits of a lent account are never spent. Its saved
+resets are redeemed only when they would otherwise expire: `auto_expiring` with
+its expiry guard works as on every account, and a Claude grant is spent only
+at its last call. A lent Claude account never counts as capacity when deciding
+whether own accounts need a grant, also not while it is open. Otherwise an
+account that opens and closes would hold back resets the own accounts need.
+
+`GET /accounts` lists the profiles and the state of each lent account under
+`lent`.
+
 ## Claude reset grants
 
 Claude Max accounts hold reset grants in Anthropic's `cedar_ember` program: a

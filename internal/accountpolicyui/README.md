@@ -11,6 +11,12 @@ selections, schedules and durable redemption outcomes. Light, dark and system
 themes use the main panel's restrained neutral palette without patching its
 downloaded assets.
 
+Each account has one choice for the profile of someone else who also uses it. It
+applies when picked. Below it stand the kept share, what is still usable, when the
+share is released and why the account takes no new conversations. Profile values and
+prepared e-mail addresses are under Routing & settings; addresses are shown
+shortened. `account-policy-preview -lent-demo` shows all of this with test data.
+
 Weekly allowance is shown for each account, not averaged across accounts. The
 allowance list and reset timeline follow the current Accounts filters/page, so
 large account pools remain bounded and searchable. The reference-style calendar

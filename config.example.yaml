@@ -35,6 +35,7 @@ account-policy:
   # Ordinary saved Codex reset credits only.
   credit-types: [codex_rate_limits]
   # credential-ID: {hold: false, reserve-percent: 0, credit-reserve-unlocked-until: <RFC3339>}
+  # An account that another person also uses: {lent-profile: friend} or partner.
   accounts: {}
   # Codex credit balance (not saved reset credits). Upstream draws credits only
   # after an account's included allowance is exhausted. When enabled, such an
