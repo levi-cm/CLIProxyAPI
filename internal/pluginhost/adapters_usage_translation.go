@@ -667,6 +667,44 @@ func (a *thinkingAdapter) Apply(body []byte, config thinking.ThinkingConfig, mod
 	return bytes.Clone(resp.Body), nil
 }
 
+// hasCapability reports whether an active plugin provides a capability. It takes
+// the host lock only when a loaded plugin declares one, so requests and stream
+// events do not contend on it. The hook itself checks the plugin again.
+func (h *Host) hasCapability(declares func(*pluginapi.Capabilities) bool) bool {
+	records := h.Snapshot().records
+	for i := range records {
+		if declares(&records[i].plugin.Capabilities) && !h.isPluginFused(records[i].id) && h.recordCurrent(records[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRequestNormalizer reports whether NormalizeRequest can change a request.
+func (h *Host) HasRequestNormalizer() bool {
+	return h.hasCapability(func(c *pluginapi.Capabilities) bool { return c.RequestNormalizer != nil })
+}
+
+// HasRequestTranslator reports whether TranslateRequest can handle a request.
+func (h *Host) HasRequestTranslator() bool {
+	return h.hasCapability(func(c *pluginapi.Capabilities) bool { return c.RequestTranslator != nil })
+}
+
+// HasResponseNormalizerBefore reports whether NormalizeResponseBefore can change a response.
+func (h *Host) HasResponseNormalizerBefore() bool {
+	return h.hasCapability(func(c *pluginapi.Capabilities) bool { return c.ResponseBeforeTranslator != nil })
+}
+
+// HasResponseTranslator reports whether TranslateResponse can handle a response.
+func (h *Host) HasResponseTranslator() bool {
+	return h.hasCapability(func(c *pluginapi.Capabilities) bool { return c.ResponseTranslator != nil })
+}
+
+// HasResponseNormalizerAfter reports whether NormalizeResponseAfter can change a response.
+func (h *Host) HasResponseNormalizerAfter() bool {
+	return h.hasCapability(func(c *pluginapi.Capabilities) bool { return c.ResponseAfterTranslator != nil })
+}
+
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {
 	current := bytes.Clone(body)
 	for _, record := range h.activeRecords() {

@@ -144,6 +144,51 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 	m.recordExecutionResult(context.WithoutCancel(ctx), result, auth, ephemeral)
 }
 
+// releaseStreamRequest drops the request body from the options that a stream
+// keeps for its result, which can be minutes away. Only session affinity reads
+// the body then, to find the session of the client; that is looked up now. A
+// request without such an identity keeps its body, and so does one whose result
+// goes to a hook, policy or selector of an embedding program. The caller still
+// has the complete options for retries.
+func (m *Manager) releaseStreamRequest(opts cliproxyexecutor.Options) (cliproxyexecutor.Options, *explicitSession) {
+	if len(opts.OriginalRequest) == 0 || m.ResultPolicy() != nil {
+		return opts, nil
+	}
+	if _, noop := m.hook.(NoopHook); !noop {
+		return opts, nil
+	}
+	if !resultNeedsOnlySession(m.Selector()) {
+		return opts, nil
+	}
+	session := lookUpExplicitSession(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	if session.primary == "" {
+		return opts, nil
+	}
+	opts.OriginalRequest = nil
+	return opts, &session
+}
+
+// resultNeedsOnlySession reports whether a selector is one of ours that reads
+// nothing of a request body in OnResult but the session identities.
+func resultNeedsOnlySession(selector Selector) bool {
+	switch selector := selector.(type) {
+	case *SessionAffinitySelector:
+		return true
+	case *EarliestDeadlineSelector:
+		selector.mu.Lock()
+		disabledFallback := selector.disabledFallback
+		selector.mu.Unlock()
+		for _, fallback := range []Selector{disabledFallback, selector.fallback} {
+			if _, affinity := fallback.(*SessionAffinitySelector); fallback != nil && !affinity && !isBuiltInSelector(fallback) {
+				return false
+			}
+		}
+		return true
+	default:
+		return isBuiltInSelector(selector)
+	}
+}
+
 func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
 	if lease, ok := ctx.Value(policyRequestLeaseKey{}).(*policyRequestLease); ok {
 		lease.mu.Lock()
@@ -152,6 +197,10 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 	}
 	ctx = WithCodexClientRequest(ctx, IsCodexClientRequest(ctx, opts.Headers))
 	accessToken := authAccessTokenForRequest(ctx, auth, opts.Headers)
+	var session *explicitSession
+	if !ephemeralResult {
+		opts, session = m.releaseStreamRequest(opts)
+	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	go func() {
@@ -174,7 +223,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), chunk.Err)
 				rerr := resultErrorFromError(chunk.Err)
 				action, okAction := matchRequestScopedErrorAction(auth, chunk.Err, m.runtimeConfigSnapshot())
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, session: session}
 				result.RetryAfter = retryAfterFromError(chunk.Err)
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(action, okAction, &result)
@@ -246,7 +295,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		}
 		if !failed && (ephemeralResult || claudeOAuthRequestCancellation(ctx, auth, nil) == nil) {
-			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}, auth, ephemeralResult)
+			m.recordExecutionResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: true, CompletedResponse: sawCompleted && !sawIncomplete, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq, session: session}, auth, ephemeralResult)
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
@@ -282,24 +331,28 @@ func streamPayloadCompletionFlags(payload []byte) (completed, incomplete bool) {
 	return completed, incomplete
 }
 
+var completionFields = []string{"error", "type", "status", "response", "delta", "choices", "candidates"}
+
 func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
-	var obj map[string]any
-	if err := json.Unmarshal(rawJSON, &obj); err != nil || len(obj) == 0 {
+	object, ok := validJSONText(rawJSON)
+	if !ok {
 		return false, false
 	}
-	if obj["error"] != nil {
+	var fields [7]string
+	jsonFields(object, completionFields, fields[:])
+	if jsonPresent(fields[0]) {
 		return false, true
 	}
-	eventType, _ := obj["type"].(string)
-	eventType = strings.TrimSpace(eventType)
-	status, _ := obj["status"].(string)
-	status = strings.ToLower(strings.TrimSpace(status))
-	if respObj, ok := obj["response"].(map[string]any); ok {
-		if respObj["error"] != nil || respObj["incomplete_details"] != nil {
+	eventType := strings.TrimSpace(jsonString(fields[1]))
+	status := strings.ToLower(strings.TrimSpace(jsonString(fields[2])))
+	if response := fields[3]; response != "" {
+		var values [3]string
+		jsonFields(response, []string{"error", "incomplete_details", "status"}, values[:])
+		if jsonPresent(values[0]) || jsonPresent(values[1]) {
 			incomplete = true
 		}
-		if respStatus, _ := respObj["status"].(string); strings.TrimSpace(respStatus) != "" {
-			status = strings.ToLower(strings.TrimSpace(respStatus))
+		if respStatus := strings.TrimSpace(jsonString(values[2])); respStatus != "" {
+			status = strings.ToLower(respStatus)
 		}
 	}
 	switch status {
@@ -315,53 +368,37 @@ func jsonObjectCompletionFlags(rawJSON []byte) (completed, incomplete bool) {
 		}
 		return false, true
 	case "message_delta":
-		if deltaObj, ok := obj["delta"].(map[string]any); ok {
-			if sr, okSR := deltaObj["stop_reason"].(string); okSR {
-				switch strings.ToLower(strings.TrimSpace(sr)) {
-				case "max_tokens", "StopSequenceMaxTokens":
-					incomplete = true
-				case "end_turn", "stop_sequence", "tool_use":
-					completed = true
-				}
-			}
+		var stopReason [1]string
+		jsonFields(fields[4], []string{"stop_reason"}, stopReason[:])
+		switch strings.ToLower(strings.TrimSpace(jsonString(stopReason[0]))) {
+		case "max_tokens", "StopSequenceMaxTokens":
+			incomplete = true
+		case "end_turn", "stop_sequence", "tool_use":
+			completed = true
 		}
 	}
-	if choices, ok := obj["choices"].([]any); ok {
-		for _, item := range choices {
-			choice, okChoice := item.(map[string]any)
-			if !okChoice {
-				continue
-			}
-			fr, okFR := choice["finish_reason"].(string)
-			if !okFR {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(fr)) {
-			case "length", "content_filter":
-				incomplete = true
-			case "stop", "tool_calls", "function_call", "end_turn":
-				completed = true
-			}
+	forEachJSONElement(fields[5], func(choice string) bool {
+		var reason [1]string
+		jsonFields(choice, []string{"finish_reason"}, reason[:])
+		switch strings.ToLower(strings.TrimSpace(jsonString(reason[0]))) {
+		case "length", "content_filter":
+			incomplete = true
+		case "stop", "tool_calls", "function_call", "end_turn":
+			completed = true
 		}
-	}
-	if candidates, ok := obj["candidates"].([]any); ok {
-		for _, item := range candidates {
-			cand, okCand := item.(map[string]any)
-			if !okCand {
-				continue
-			}
-			fr, okFR := cand["finishReason"].(string)
-			if !okFR {
-				continue
-			}
-			switch strings.ToUpper(strings.TrimSpace(fr)) {
-			case "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER":
-				incomplete = true
-			case "STOP":
-				completed = true
-			}
+		return true
+	})
+	forEachJSONElement(fields[6], func(candidate string) bool {
+		var reason [1]string
+		jsonFields(candidate, []string{"finishReason"}, reason[:])
+		switch strings.ToUpper(strings.TrimSpace(jsonString(reason[0]))) {
+		case "MAX_TOKENS", "SAFETY", "RECITATION", "OTHER":
+			incomplete = true
+		case "STOP":
+			completed = true
 		}
-	}
+		return true
+	})
 	return completed, incomplete
 }
 

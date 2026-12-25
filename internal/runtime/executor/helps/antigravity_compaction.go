@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -48,7 +49,7 @@ func isRecognizedCPACompactionItem(item gjson.Result) bool {
 
 // HasRecognizedResponsesCompactionItem checks whether input contains a CPA-minted compaction item.
 func HasRecognizedResponsesCompactionItem(payload []byte) bool {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
 	}
@@ -62,7 +63,7 @@ func HasRecognizedResponsesCompactionItem(payload []byte) bool {
 
 // HasResponsesCompactionTrigger checks whether input contains a compaction_trigger item.
 func HasResponsesCompactionTrigger(payload []byte) bool {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
 	}
@@ -76,7 +77,7 @@ func HasResponsesCompactionTrigger(payload []byte) bool {
 
 // HasResponsesCompactionItem checks whether input contains a compaction item.
 func HasResponsesCompactionItem(payload []byte) bool {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return false
 	}
@@ -107,7 +108,7 @@ func ResponsesCompactionSourcePayload(req cliproxyexecutor.Request, opts cliprox
 
 // DropForeignResponsesCompactionItems removes compaction items whose encrypted_content does not use the CPA capsule prefix.
 func DropForeignResponsesCompactionItems(payload []byte, provider string) []byte {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return payload
 	}
@@ -312,7 +313,7 @@ func UnsealAntigravityCompaction(encryptedContent string) (string, error) {
 
 // ExpandAntigravityCompactionCapsules expands compaction items in input into developer context.
 func ExpandAntigravityCompactionCapsules(payload []byte) ([]byte, error) {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return payload, nil
 	}
@@ -345,7 +346,7 @@ func ExpandAntigravityCompactionCapsules(payload []byte) ([]byte, error) {
 
 // ExpandRecognizedAntigravityCompactionCapsules expands recognized CPA compaction items in input into developer context while leaving non-CPA compaction items untouched.
 func ExpandRecognizedAntigravityCompactionCapsules(payload []byte) ([]byte, error) {
-	input := gjson.GetBytes(payload, "input")
+	input := util.GetGJSONBytesNoCopy(payload, "input")
 	if !input.IsArray() {
 		return payload, nil
 	}

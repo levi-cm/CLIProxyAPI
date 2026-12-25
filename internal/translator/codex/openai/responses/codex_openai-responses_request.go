@@ -81,21 +81,28 @@ func normalizeEmptyFunctionCallArguments(rawJSON []byte) []byte {
 	if len(items) == 0 {
 		return rawJSON
 	}
-	changed := false
-	rebuilt := make([][]byte, 0, len(items))
-	for _, item := range items {
-		itemRaw := []byte(item.Raw)
-		if item.IsObject() && item.Get("type").String() == "function_call" {
-			if args := item.Get("arguments"); args.Type == gjson.String && strings.TrimSpace(args.String()) == "" {
-				if updated, errSet := sjson.SetBytes(itemRaw, "arguments", "{}"); errSet == nil {
-					itemRaw = updated
-					changed = true
-				}
+	// Most requests need no change, so copy the items only when one does.
+	var rebuilt [][]byte
+	for index, item := range items {
+		if !item.IsObject() || item.Get("type").String() != "function_call" {
+			continue
+		}
+		if args := item.Get("arguments"); args.Type != gjson.String || strings.TrimSpace(args.String()) != "" {
+			continue
+		}
+		updated, errSet := sjson.SetBytes([]byte(item.Raw), "arguments", "{}")
+		if errSet != nil {
+			continue
+		}
+		if rebuilt == nil {
+			rebuilt = make([][]byte, len(items))
+			for i := range items {
+				rebuilt[i] = []byte(items[i].Raw)
 			}
 		}
-		rebuilt = append(rebuilt, itemRaw)
+		rebuilt[index] = updated
 	}
-	if !changed {
+	if rebuilt == nil {
 		return rawJSON
 	}
 	updated, errSetRaw := sjson.SetRawBytes(rawJSON, "input", translatorcommon.JoinRawArray(rebuilt))

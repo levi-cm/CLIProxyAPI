@@ -102,6 +102,8 @@ type Result struct {
 	// cooldown. Zero means unknown (direct MarkResult callers) and is exempt
 	// from the ordering guard.
 	ExecutionSeq uint64
+	// session replaces Options.OriginalRequest when that was released.
+	session *explicitSession
 }
 
 // Selector chooses an auth candidate for execution.

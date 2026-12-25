@@ -35,4 +35,7 @@ type ResponseTransform struct {
 	NonStream ResponseNonStreamTransform
 	// TokenCount is the function for transforming token counts.
 	TokenCount ResponseTokenCountTransform
+
+	// modelOnlyStream marks a Stream that reads nothing but the model of a request.
+	modelOnlyStream bool
 }

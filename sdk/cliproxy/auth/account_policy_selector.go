@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -663,7 +662,7 @@ func policyRequestReplayable(ctx context.Context, opts cliproxyexecutor.Options)
 	if cliproxyexecutor.DownstreamWebsocket(ctx) {
 		return false
 	}
-	if policyRequestHasLocalState(opts) {
+	if metadataContinuationCategory(opts) != "" {
 		return false
 	}
 	for _, key := range []string{cliproxyexecutor.ExecutionSessionMetadataKey} {
@@ -671,22 +670,25 @@ func policyRequestReplayable(ctx context.Context, opts cliproxyexecutor.Options)
 			return false
 		}
 	}
-	var root map[string]any
-	if json.Unmarshal(opts.OriginalRequest, &root) != nil {
+	root, ok := validJSONText(opts.OriginalRequest)
+	if !ok || requestContinuationCategory(root) != "" {
 		return false
 	}
-	if input, ok := root["input"]; ok {
-		switch v := input.(type) {
-		case string:
-			return strings.TrimSpace(v) != ""
-		case []any:
-			return len(v) > 0
+	var fields [2]string
+	jsonFields(root, []string{"input", "messages"}, fields[:])
+	hasElement := func(array string) (found bool) {
+		forEachJSONElement(array, func(string) bool { found = true; return false })
+		return found
+	}
+	if input := fields[0]; input != "" {
+		switch input[0] {
+		case '"':
+			return strings.TrimSpace(jsonString(input)) != ""
+		case '[':
+			return hasElement(input)
 		}
 	}
-	if messages, ok := root["messages"].([]any); ok {
-		return len(messages) > 0
-	}
-	return false
+	return hasElement(fields[1])
 }
 
 func (s *EarliestDeadlineSelector) preferredAccount(provider string) string {
