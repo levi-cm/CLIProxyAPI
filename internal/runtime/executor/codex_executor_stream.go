@@ -199,7 +199,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	imageModel := strings.Clone(codexImageGenerationToolModel(body))
 	if from == sdktranslator.FormatOpenAIResponse && sdktranslator.Default().StreamNeedsOnlyModel(to, responseFormat) {
 		if requested := translatorcommon.RequestModelName(originalPayload, body); requested != "" {
-			model = strings.Clone(requested) // a substring would keep the whole request
+			model = requested
 		}
 		originalPayload, body = nil, nil
 	}

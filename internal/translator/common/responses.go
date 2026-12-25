@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -188,7 +189,7 @@ func NormalizeResponsesToolCallOutputs(items []gjson.Result) []gjson.Result {
 // call_id are first paired with preceding unmatched tool calls when possible.
 // It returns the payload unchanged (and false) when nothing was rewritten.
 func SanitizeOrphanResponsesToolOutputs(rawJSON []byte) ([]byte, bool) {
-	inputResult := gjson.GetBytes(rawJSON, "input")
+	inputResult := util.GetGJSONBytesNoCopy(rawJSON, "input") // rawJSON is never edited in place
 	if !inputResult.IsArray() {
 		return rawJSON, false
 	}
