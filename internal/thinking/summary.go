@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -220,7 +221,7 @@ func applySummaryConfigForProvider(body []byte, format, model, provider string, 
 			"generation_config.thinking_config.include_thoughts",
 			"generation_config.thinking_config.includeThoughts",
 		} {
-			body, _ = sjson.DeleteBytes(body, path)
+			body, _ = util.DeleteJSONBytesIfExists(body, path)
 		}
 	case "antigravity":
 		body, _ = sjson.SetBytes(body, "request.generationConfig.thinkingConfig.includeThoughts", enabled)
@@ -229,7 +230,7 @@ func applySummaryConfigForProvider(body []byte, format, model, provider string, 
 			"request.generationConfig.thinking_config.include_thoughts",
 			"request.generationConfig.thinking_config.includeThoughts",
 		} {
-			body, _ = sjson.DeleteBytes(body, path)
+			body, _ = util.DeleteJSONBytesIfExists(body, path)
 		}
 	case "interactions":
 		// Google Interactions only accepts auto or none. OpenAI's concise and
@@ -239,17 +240,17 @@ func applySummaryConfigForProvider(body []byte, format, model, provider string, 
 			value = "auto"
 		}
 		body, _ = sjson.SetBytes(body, "generation_config.thinking_summaries", value)
-		body, _ = sjson.DeleteBytes(body, "generation_config.thinkingSummaries")
+		body, _ = util.DeleteJSONBytesIfExists(body, "generation_config.thinkingSummaries")
 	case "openai-response", "codex":
 		if enabled {
 			body, _ = sjson.SetBytes(body, "reasoning.summary", normalizedSummaryDetail(config.Detail))
-			body, _ = sjson.DeleteBytes(body, "reasoning.generate_summary")
+			body, _ = util.DeleteJSONBytesIfExists(body, "reasoning.generate_summary")
 			break
 		}
 		// Omitting the field is the documented way to disable summaries; an
 		// explicit null is not accepted by every Responses-compatible backend.
-		body, _ = sjson.DeleteBytes(body, "reasoning.summary")
-		body, _ = sjson.DeleteBytes(body, "reasoning.generate_summary")
+		body, _ = util.DeleteJSONBytesIfExists(body, "reasoning.summary")
+		body, _ = util.DeleteJSONBytesIfExists(body, "reasoning.generate_summary")
 		if reasoning := gjson.GetBytes(body, "reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
 			body, _ = sjson.DeleteBytes(body, "reasoning")
 		}
@@ -496,7 +497,7 @@ func stripInferredClaudeSummaryActivation(body []byte, modelInfo *registry.Model
 		"thinking.display",
 		"output_config.effort",
 	} {
-		body, _ = sjson.DeleteBytes(body, path)
+		body, _ = util.DeleteJSONBytesIfExists(body, path)
 	}
 	for _, path := range []string{"thinking", "output_config"} {
 		if object := gjson.GetBytes(body, path); object.Exists() && object.IsObject() && len(object.Map()) == 0 {
@@ -521,7 +522,7 @@ func enableClaudeThinkingForSummary(body []byte, model string, resolvedModelInfo
 
 	if len(modelInfo.Thinking.Levels) > 0 {
 		body, _ = sjson.SetBytes(body, "thinking.type", "adaptive")
-		body, _ = sjson.DeleteBytes(body, "thinking.budget_tokens")
+		body, _ = util.DeleteJSONBytesIfExists(body, "thinking.budget_tokens")
 		return body
 	}
 
