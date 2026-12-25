@@ -38,7 +38,8 @@ type bodyPart struct {
 	tailOwned   bool // the last segment was allocated here and may grow
 	copiedBytes int
 	sharedBytes int
-	spillFailed bool
+	retrySpill  int   // after a failed spill: buffered bytes at which to try again
+	fileBytes   int64 // set by snapshot: bytes of the file to read, -1 for all
 }
 
 // NewFileBodySourceInDir creates a source that keeps its part files under baseDir.
@@ -175,10 +176,10 @@ func (s *FileBodySource) appendBytes(data []byte, shared bool) error {
 		part.copiedBytes += len(data)
 	}
 	part.tailOwned = !shared
-	if (part.copiedBytes > maxBufferedPartBytes || part.sharedBytes > maxSharedPartBytes) && !part.spillFailed {
+	if (part.copiedBytes > maxBufferedPartBytes || part.sharedBytes > maxSharedPartBytes) && part.copiedBytes+part.sharedBytes >= part.retrySpill {
 		if errSpill := s.spillLocked(part); errSpill != nil {
 			// The bytes stay in memory, so the log remains complete.
-			part.spillFailed = true
+			part.retrySpill = 2 * (part.copiedBytes + part.sharedBytes)
 			log.WithError(errSpill).Warn("failed to write log part file, keeping the part in memory")
 		}
 	}
@@ -220,6 +221,7 @@ func (s *FileBodySource) spillLocked(part *bodyPart) error {
 	part.tailOwned = false
 	part.copiedBytes = 0
 	part.sharedBytes = 0
+	part.retrySpill = 0
 	return nil
 }
 
@@ -254,7 +256,8 @@ func (s *FileBodySource) pathsLocked() []string {
 }
 
 // snapshot copies the part list. Segments only ever grow past their current
-// length, so the copied slices stay valid while more bytes are appended.
+// length, so the copied slices stay valid while more bytes are appended. They may
+// be moved to the file later, so the file is then read only up to its size now.
 func (s *FileBodySource) snapshot() []bodyPart {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -262,6 +265,12 @@ func (s *FileBodySource) snapshot() []bodyPart {
 	copy(out, s.parts)
 	for i := range out {
 		out[i].segments = append([][]byte(nil), out[i].segments...)
+		out[i].fileBytes = -1
+		if out[i].path != "" && len(out[i].segments) > 0 {
+			if info, errStat := os.Stat(out[i].path); errStat == nil {
+				out[i].fileBytes = info.Size()
+			}
+		}
 	}
 	return out
 }
@@ -306,6 +315,14 @@ func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 	return totalWritten, nil
 }
 
+// fileReader limits file to the bytes that belong to the snapshot.
+func (p bodyPart) fileReader(file *os.File) io.Reader {
+	if p.fileBytes < 0 {
+		return file
+	}
+	return io.LimitReader(file, p.fileBytes)
+}
+
 func (p bodyPart) writeTo(w io.Writer, file *os.File, prependNewline bool) (int64, error) {
 	var totalWritten int64
 	if prependNewline {
@@ -316,7 +333,7 @@ func (p bodyPart) writeTo(w io.Writer, file *os.File, prependNewline bool) (int6
 		}
 	}
 	if file != nil {
-		n, errCopy := io.Copy(w, file)
+		n, errCopy := io.Copy(w, p.fileReader(file))
 		totalWritten += n
 		if errCopy != nil {
 			return totalWritten, errCopy
@@ -359,7 +376,7 @@ func (s *FileBodySource) open() (io.ReadCloser, error) {
 				return nil, errOpen
 			}
 			result.files = append(result.files, file)
-			readers = append(readers, file)
+			readers = append(readers, part.fileReader(file))
 		}
 		for _, segment := range part.segments {
 			readers = append(readers, bytes.NewReader(segment))
