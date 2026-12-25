@@ -325,7 +325,7 @@ func TestAccountPolicyQuotaEventWakesBackgroundDiscovery(t *testing.T) {
 	}
 }
 
-func policyTestAuth(t *testing.T, manager *coreauth.Manager, id, account string) {
+func policyTestAuth(t testing.TB, manager *coreauth.Manager, id, account string) {
 	t.Helper()
 	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"` + account + `"}}`))
 	_, err := manager.Register(context.Background(), &coreauth.Auth{ID: id, Provider: "codex", Status: coreauth.StatusActive, Label: id, Metadata: map[string]any{"access_token": "secret-access", "refresh_token": "secret-refresh", "account_id": account, "id_token": "e30." + claims + ".signature"}})
