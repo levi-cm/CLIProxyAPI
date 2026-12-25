@@ -186,7 +186,33 @@ func SanitizeClaudeMessagesSignaturesForTarget(payload []byte, opts ClaudeMessag
 	return output, report
 }
 
+// claudeToolUseProvenanceKeys are the top-level keys of all provenance paths and
+// of the empty containers that removing them can leave.
+var claudeToolUseProvenanceKeys = func() map[string]bool {
+	keys := map[string]bool{"extra_content": true}
+	for _, sigPath := range claudeToolUseProvenancePaths() {
+		first, _, _ := strings.Cut(sigPath, ".")
+		keys[first] = true
+	}
+	return keys
+}()
+
+// claudeToolUseMayHaveProvenance reports whether part has a top-level key that
+// starts one of the provenance paths. One pass over the keys answers it, where
+// each path lookup would scan the whole tool input again.
+func claudeToolUseMayHaveProvenance(part gjson.Result) bool {
+	found := false
+	part.ForEach(func(key, _ gjson.Result) bool {
+		found = claudeToolUseProvenanceKeys[key.Str]
+		return !found
+	})
+	return found
+}
+
 func stripClaudeToolUseSignatureFields(part gjson.Result) (string, bool) {
+	if part.IsObject() && !claudeToolUseMayHaveProvenance(part) {
+		return part.Raw, false
+	}
 	updated := part.Raw
 	changed := false
 	for _, sigPath := range claudeToolUseProvenancePaths() {

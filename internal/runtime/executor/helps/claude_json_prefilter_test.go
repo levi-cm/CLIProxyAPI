@@ -1,7 +1,9 @@
 package helps
 
 import (
+	"bytes"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 )
@@ -29,6 +31,59 @@ func TestJSONMayContainASCII(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := JSONMayContainASCII([]byte(tt.body), tt.needles...); got != tt.want {
 				t.Fatalf("JSONMayContainASCII(%s, %q) = %v, want %v", tt.body, tt.needles, got, tt.want)
+			}
+		})
+	}
+}
+
+// referenceHasPrintableASCIIUnicodeEscape is the bytes.Index implementation.
+func referenceHasPrintableASCIIUnicodeEscape(body []byte) bool {
+	for rest := body; ; {
+		i := bytes.Index(rest, []byte(`\u00`))
+		if i < 0 || i+4 >= len(rest) {
+			return false
+		}
+		if c := rest[i+4]; c >= '2' && c <= '7' {
+			return true
+		}
+		rest = rest[i+4:]
+	}
+}
+
+func TestPrintableASCIIUnicodeEscapeMatchesReference(t *testing.T) {
+	pieces := []string{`\`, `\`, `\u`, `\u0`, `\u00`, `\u001b`, `\u002`, `\u0061`, `\u0080`, `\u4e00`, `\n`, `u`, `0`, `2`, `x`}
+	rng := rand.New(rand.NewSource(1))
+	hits := 0
+	for range 200000 {
+		var body []byte
+		for range rng.Intn(9) {
+			body = append(body, pieces[rng.Intn(len(pieces))]...)
+		}
+		got, want := hasPrintableASCIIUnicodeEscape(body), referenceHasPrintableASCIIUnicodeEscape(body)
+		if got != want {
+			t.Fatalf("hasPrintableASCIIUnicodeEscape(%q) = %v, reference %v", body, got, want)
+		}
+		if got {
+			hits++
+		}
+	}
+	if hits < 1000 || hits > 199000 {
+		t.Fatalf("%d of 200000 bodies held an escape, so one answer is hardly covered", hits)
+	}
+}
+
+func BenchmarkHasPrintableASCIIUnicodeEscape(b *testing.B) {
+	body := largeClaudeCodeBody(400)
+	for name, scan := range map[string]func([]byte) bool{
+		"steps":     hasPrintableASCIIUnicodeEscape,
+		"reference": referenceHasPrintableASCIIUnicodeEscape,
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				if scan(body) {
+					b.Fatal("body holds no printable escape")
+				}
 			}
 		})
 	}

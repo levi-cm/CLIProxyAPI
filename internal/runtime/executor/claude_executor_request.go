@@ -1230,14 +1230,18 @@ func applyClaudeHeadersWithNativeProfile(
 	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(reqFields)
 
 	baseBetas := incomingBetas
-	if !preserveCallerFingerprint {
-		baseBetas = claudeCodeCLIBetasForRequest(body, reqFields, requestedMap, useOAuthBetas, reqProbeOrHelper, reqHas1hTTL)
-		if countTokens {
-			baseBetas = claudeCountTokensBetasForCredential(useOAuthBetas)
-			if advisorNeeded {
-				baseBetas = withClaudeAdvisorToolBeta(baseBetas)
-			}
+	switch {
+	case preserveCallerFingerprint:
+	case countTokens:
+		baseBetas = claudeCountTokensBetasForCredential(useOAuthBetas)
+		if advisorNeeded {
+			baseBetas = withClaudeAdvisorToolBeta(baseBetas)
 		}
+	case confirmedClaudeCode && incomingBetas != "":
+		// The caller's own list is used below. Building the measured baseline
+		// only to drop it would walk the conversation several times.
+	default:
+		baseBetas = claudeCodeCLIBetasForRequest(body, reqFields, requestedMap, useOAuthBetas, reqProbeOrHelper, reqHas1hTTL)
 	}
 	if confirmedClaudeCode && incomingBetas != "" {
 		baseBetas = incomingBetas

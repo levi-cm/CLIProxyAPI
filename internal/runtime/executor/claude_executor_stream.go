@@ -351,6 +351,15 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		return nil, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, err)
 	}
+	// Forwarded responses need the prepared body only to remember the aliases of
+	// a thread. Drop it otherwise, so that a long stream does not hold a second
+	// copy of the conversation next to the one that was sent.
+	if responseFormat == to {
+		bodyForTranslation = nil
+		if gjson.GetBytes(body, "thread.type").String() == "" {
+			body = nil
+		}
+	}
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	streamStarted = true
 	go func() {
