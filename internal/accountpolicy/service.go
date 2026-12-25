@@ -55,7 +55,7 @@ type Service struct {
 	replica                        bool
 	// owner reports that Run holds the state directory's owner lock.
 	owner bool
-	// routingRevision changes whenever force-account or a hold changes.
+	// routingRevision changes whenever routingKey does.
 	routingRevision uint64
 	refreshMu       sync.Mutex
 	requested       map[string]uint64
@@ -210,7 +210,7 @@ func (s *Service) StateDir() string {
 }
 
 // routingKey identifies the operator controls that decide which accounts may
-// route: the force-account override and holds.
+// route: the force-account override, holds and lent assignments.
 func routingKey(settings Settings) string {
 	held := make([]string, 0, len(settings.Accounts))
 	for id, control := range settings.Accounts {
@@ -219,18 +219,28 @@ func routingKey(settings Settings) string {
 		}
 	}
 	sort.Strings(held)
-	return settings.ForceAccount + "\x00" + strings.Join(held, "\x00")
+	lent := make([]string, 0, len(settings.LentEmails))
+	for id, control := range settings.Accounts {
+		if control.LentProfile != "" {
+			lent = append(lent, id+"="+control.LentProfile)
+		}
+	}
+	for email, profile := range settings.LentEmails {
+		lent = append(lent, email+"="+profile)
+	}
+	sort.Strings(lent)
+	return settings.ForceAccount + "\x00" + strings.Join(held, "\x00") + "\x00\x00" + strings.Join(lent, "\x00")
 }
 
-// noteRoutingLocked advances the routing revision when force-account or a
-// hold differs from before.
+// noteRoutingLocked advances the routing revision when force-account, a hold
+// or a lent assignment differs from before.
 func (s *Service) noteRoutingLocked(before string) {
 	if routingKey(s.state.Settings) != before {
 		s.routingRevision++
 	}
 }
 
-// RoutingRevision changes whenever force-account or a hold changes, so
+// RoutingRevision changes whenever force-account, a hold or a lent assignment changes, so
 // evidence gathered under one routing view is never revived by a later
 // change back to it.
 func (s *Service) RoutingRevision() uint64 {
@@ -400,6 +410,9 @@ func (s *Service) MergeSettings(update func(Settings) (Settings, error)) error {
 	}
 	if !validCreditUnlocks(next, s.now()) {
 		return policyError("invalid_settings", "credit reserve unlock exceeds the maximum duration")
+	}
+	if !validLentControls(next, s.now()) {
+		return policyError("invalid_settings", "pause or use-more time is more than 90 days ahead")
 	}
 	if next.StateDir != s.stateDir {
 		return policyError("invalid_settings", "state directory cannot change while running")

@@ -708,8 +708,9 @@ func (s *Service) tickAccount(ctx context.Context, account Identity) error {
 			earlyExpiring := weeklyExhausted(snapshot) && credit.ExpiresAt != nil && naturalWeeklyReset(snapshot, now).After(*credit.ExpiresAt)
 			// Credit-served traffic is not demand for a saved reset: credit spending
 			// runs first, and saved resets keep their prior timing once the floor is reached.
+			// A saved reset that never expires stays with the other user of a lent account.
 			earlySaved := credit.ExpiresAt == nil && settings.Automation == "auto_all_saved" && weeklyExhausted(snapshot) && demand &&
-				CreditState(snapshot, "", settings, now).State != CreditStateCredits
+				CreditState(snapshot, "", settings, now).State != CreditStateCredits && !s.Lent(id, s.accountEmails()[id])
 			if credit.ExpiresAt == nil && (settings.Automation != "auto_all_saved" || !snapshot.InventoryComplete || snapshot.AvailableCredits <= settings.SavedCreditReserve) {
 				continue
 			}

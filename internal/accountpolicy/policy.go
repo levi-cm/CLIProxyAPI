@@ -45,6 +45,9 @@ func ValidateSettings(s Settings) error {
 	if !slices.Contains([]string{"", "auto", "off"}, s.ClaudeResets) {
 		return bad()
 	}
+	if !validLent(s) {
+		return bad()
+	}
 	for id, c := range s.Accounts {
 		if id == "" || math.IsNaN(c.ReservePercent) || math.IsInf(c.ReservePercent, 0) || c.ReservePercent < 0 || c.ReservePercent > 100 {
 			return bad()
@@ -65,6 +68,22 @@ func usableCredit(c Credit, s Settings, now time.Time) bool {
 
 // Evaluate is read-only and never polls or redeems. Known blocks survive stale evidence.
 func Evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evaluation {
+	result := evaluate(snapshot, model, s, now)
+	if !s.Enabled {
+		return result
+	}
+	lent, ok := s.LentStatus(snapshot, model, now)
+	if !ok {
+		return result
+	}
+	if result.Eligible && lent.Stopped {
+		result = Evaluation{Known: true, Reason: lent.Reason}
+	}
+	result.Lent = &lent
+	return result
+}
+
+func evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evaluation {
 	result := Evaluation{Eligible: true}
 	blocked := func(reason string) Evaluation { return Evaluation{Known: true, Reason: reason} }
 	if !s.Enabled {
@@ -88,6 +107,10 @@ func Evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evalua
 		return blocked("account_ineligible")
 	}
 	known := fresh(snapshot.ObservedAt, now, s.FreshnessSeconds) && snapshot.LastError == ""
+	reserve := control.ReservePercent
+	if _, _, lent := s.LentProfileOf(snapshot.Identity.CredentialID); lent {
+		reserve = 0 // the profile replaces it
+	}
 	for _, b := range snapshot.Buckets {
 		if !applicable(b, model) {
 			continue
@@ -95,7 +118,7 @@ func Evaluate(snapshot Snapshot, model string, s Settings, now time.Time) Evalua
 		if b.Allowed != nil && !*b.Allowed || b.UsedPercent >= 100 {
 			return blocked("quota_block")
 		}
-		if control.ReservePercent > 0 && b.UsedPercent >= 100-control.ReservePercent {
+		if reserve > 0 && b.UsedPercent >= 100-reserve {
 			return blocked("account_reserve")
 		}
 		if math.IsNaN(b.UsedPercent) || b.UsedPercent < 0 || b.UsedPercent > 100 || !fresh(b.ObservedAt, now, s.FreshnessSeconds) {

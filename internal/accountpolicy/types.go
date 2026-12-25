@@ -39,12 +39,27 @@ type Settings struct {
 	// when the fleet runs out of the allowance they restore, or before they
 	// expire unused; off never spends them automatically.
 	ClaudeResets string `json:"claude_resets" yaml:"claude-resets,omitempty"`
+	// LentProfiles overrides or extends the shipped profiles "friend" and
+	// "partner" for accounts that another person also uses (see lent.go).
+	LentProfiles map[string]LentProfile `json:"lent_profiles,omitempty" yaml:"lent-profiles,omitempty"`
+	// LentEmails assigns a profile by account e-mail, also before the account exists.
+	LentEmails map[string]string `json:"lent_emails,omitempty" yaml:"lent-emails,omitempty"`
+	// HolidayRegion selects the public holidays; empty means "DE-BY", the only one.
+	HolidayRegion string `json:"holiday_region,omitempty" yaml:"holiday-region,omitempty"`
 }
 type AccountControl struct {
 	Hold           bool    `json:"hold" yaml:"hold"`
 	ReservePercent float64 `json:"reserve_percent" yaml:"reserve-percent"`
 	// CreditReserveUnlockedUntil temporarily allows credit routing below the floor.
 	CreditReserveUnlockedUntil *time.Time `json:"credit_reserve_unlocked_until,omitempty" yaml:"credit-reserve-unlocked-until,omitempty"`
+	// LentProfile names the profile of an account that another person also uses.
+	// It replaces ReservePercent, which stays stored for older binaries. Empty
+	// means an own account unless LentEmails assigns a profile; "none" always does.
+	LentProfile string `json:"lent_profile,omitempty" yaml:"lent-profile,omitempty"`
+	// PausedUntil stops new conversations on a lent account; running ones finish.
+	PausedUntil *time.Time `json:"paused_until,omitempty" yaml:"paused-until,omitempty"`
+	// UseMoreUntil lets new conversations use a lent account down to its floor.
+	UseMoreUntil *time.Time `json:"use_more_until,omitempty" yaml:"use-more-until,omitempty"`
 }
 type Identity struct {
 	CredentialID string `json:"credential_id"`
@@ -106,6 +121,9 @@ type Evaluation struct {
 	Reason   string    `json:"reason"`
 	// Credits marks an exhausted account kept eligible by its credit balance.
 	Credits bool `json:"credits,omitempty"`
+	// Lent is set for accounts that another person also uses. New conversations
+	// need an empty Lent.Reason; Eligible still covers running ones.
+	Lent *LentStatus `json:"lent,omitempty"`
 }
 type Decision struct {
 	CredentialID string    `json:"credential_id"`
@@ -154,9 +172,11 @@ type Options struct {
 	Settings             Settings
 	Provider             Provider
 	Accounts             func() []Identity
-	Recover              func(context.Context, Snapshot, Snapshot) error
-	Now                  func() time.Time
-	HasDemand            func(string) bool
-	IsIdle               func(string) bool
-	AcquireReset         func(context.Context, string) (func(), error)
+	// AccountEmails maps credential IDs to account e-mails for LentEmails.
+	AccountEmails func() map[string]string
+	Recover       func(context.Context, Snapshot, Snapshot) error
+	Now           func() time.Time
+	HasDemand     func(string) bool
+	IsIdle        func(string) bool
+	AcquireReset  func(context.Context, string) (func(), error)
 }

@@ -64,6 +64,7 @@ func (s *Service) replaceRoutingOverride(mode string, shares []RoutingShare, hou
 		}
 		identities = append(identities, identity)
 	}
+	emails := s.accountEmails()
 	s.mu.Lock()
 	routingBefore := routingKey(s.state.Settings)
 	defer func() {
@@ -89,7 +90,7 @@ func (s *Service) replaceRoutingOverride(mode string, shares []RoutingShare, hou
 		if identity.Provider != "codex" || !ok || !sameOwnership(identity, snapshot.Identity) || identity.AccountID == "" {
 			return RoutingOverride{}, policyError("unknown_account", "known supported account identity required")
 		}
-		e := overrideEvaluation(snapshot, settings, now)
+		e := overrideEvaluation(snapshot, settings.withLentEmails(emails), now)
 		if !e.Eligible || !e.Known || !fresh(snapshot.ObservedAt, now, settings.FreshnessSeconds) || snapshot.LastError != "" {
 			return RoutingOverride{}, policyError("unavailable", "fresh eligible account evidence required")
 		}

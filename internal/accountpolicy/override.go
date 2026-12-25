@@ -33,6 +33,9 @@ func overrideEvaluation(snapshot Snapshot, settings Settings, now time.Time) Eva
 	settings.ForceAccount = ""
 	control := settings.Accounts[snapshot.Identity.CredentialID]
 	control.ReservePercent = 0
+	// An override may use a lent account down to its floor, never below.
+	useMore := now.Add(time.Hour)
+	control.UseMoreUntil = &useMore
 	settings.Accounts = clone(settings.Accounts)
 	if settings.Accounts == nil {
 		settings.Accounts = map[string]AccountControl{}

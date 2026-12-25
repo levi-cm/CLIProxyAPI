@@ -153,6 +153,10 @@ func CreditState(snapshot Snapshot, model string, s Settings, now time.Time) Cre
 	if !s.CreditSpending.Enabled || snapshot.Identity.Provider != "codex" {
 		return status
 	}
+	// The credits of a lent account belong to the other person.
+	if _, _, lent := s.LentProfileOf(snapshot.Identity.CredentialID); lent {
+		return status
+	}
 	switch {
 	case !creditCapableStatus(snapshot.Status):
 		status.State = CreditStateUnavailable
