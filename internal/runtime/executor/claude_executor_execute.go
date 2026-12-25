@@ -115,6 +115,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		confirmedClaudeCode,
 		cchSigning,
 		false,
+		func() bool { return isProbeOrHelper },
 		explicitCacheMode,
 	)
 	if err != nil {

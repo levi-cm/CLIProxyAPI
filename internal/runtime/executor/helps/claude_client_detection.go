@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/tidwall/gjson"
 )
 
@@ -307,7 +308,7 @@ func measuredClaudeCodeHaiku55HelperBodyMatches(payload []byte, entrypoint strin
 	if gjson.GetBytes(payload, "max_tokens").Type != gjson.Number {
 		return false
 	}
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() || len(messages.Array()) != 1 || messages.Get("0.role").String() != "user" {
 		return false
 	}
@@ -503,7 +504,7 @@ func measuredClaudeCodeHelperBodyShape(payload []byte) claudeCodeHelperShape {
 		maxTokens.Type != gjson.Number {
 		return claudeCodeHelperShapeNone
 	}
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() || len(messages.Array()) != 1 {
 		return claudeCodeHelperShapeNone
 	}

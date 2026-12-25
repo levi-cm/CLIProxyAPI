@@ -192,6 +192,7 @@ func generateBillingHeader(cchSigning bool, version, messageText, entrypoint, wo
 	return b.String()
 }
 
+// resolveClaudeContinuityTags expects an ordinary request, not a probe or helper.
 func resolveClaudeContinuityTags(
 	ctx context.Context,
 	cfg *config.Config,
@@ -211,7 +212,7 @@ func resolveClaudeContinuityTags(
 	}
 
 	credIdentity := claudeDiagnosticsCredentialIdentity(auth)
-	isNewTurn := helps.IsClaudeNewPromptTurn(payload)
+	isNewTurn := helps.ClaudeMessagesStartPromptTurn(payload)
 	continuityKey, seq, prevMsgID, storedPrevReq, storedPromptID := helps.BeginClaudeContinuity(credIdentity, sessionID, isNewTurn, existingPromptID)
 
 	// The currentDate reminder is pinned to the session on its first request so
@@ -831,7 +832,7 @@ func claudeCallerSystemReminder(text string) string {
 // advisor result to the conversation layout; any mid-conversation system splice
 // shifts message indices and causes upstream 400 errors.
 func claudeHistoryHasAdvisorCallOrResult(payload []byte) bool {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return false
 	}
@@ -900,7 +901,7 @@ func claudeMidConversationSystemMessagesAtEnd(payload []byte) bool {
 		return false
 	}
 
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return false
 	}
@@ -923,7 +924,7 @@ func insertClaudeMidConversationSystemBlocks(payload []byte, blocks []forwardedC
 		return payload
 	}
 
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return payload
 	}
@@ -1002,8 +1003,8 @@ func captureClaudeCodeSystemPlacement(before, after []byte, cloaked bool) claude
 		return claudeCodeSystemPlacementState{}
 	}
 
-	beforeMessages := gjson.GetBytes(before, "messages").Array()
-	afterMessages := gjson.GetBytes(after, "messages").Array()
+	beforeMessages := util.GetGJSONBytesNoCopy(before, "messages").Array()
+	afterMessages := util.GetGJSONBytesNoCopy(after, "messages").Array()
 	if len(afterMessages) != len(beforeMessages)+len(texts) {
 		return claudeCodeSystemPlacementState{}
 	}
@@ -1041,7 +1042,7 @@ func reconcileClaudeCodeSystemPlacementAfterPayload(payload []byte, state claude
 	if len(state.insertedRaw) == 0 || !claudeUsesLegacySystemReminder(payload) {
 		return payload
 	}
-	messages := gjson.GetBytes(payload, "messages").Array()
+	messages := util.GetGJSONBytesNoCopy(payload, "messages").Array()
 	if state.insertAt < 0 || state.insertAt+len(state.insertedRaw) > len(messages) {
 		return payload
 	}
@@ -1300,7 +1301,7 @@ Today's date is %s.
 }
 
 func firstClaudeUserMessageIndex(payload []byte) int {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.Exists() || !messages.IsArray() {
 		return -1
 	}
@@ -1776,7 +1777,8 @@ func applyCloaking(
 	confirmedClaudeCode bool,
 	cchSigning bool,
 ) ([]byte, bool, error) {
-	return applyCloakingInternal(ctx, cfg, auth, payload, apiKey, confirmedClaudeCode, cchSigning, true)
+	return applyCloakingInternal(ctx, cfg, auth, payload, apiKey, confirmedClaudeCode, cchSigning, true,
+		func() bool { return helps.IsClaudeProbeOrHelperRequest(payload) })
 }
 
 func applyCloakingInternal(
@@ -1788,6 +1790,7 @@ func applyCloakingInternal(
 	confirmedClaudeCode bool,
 	cchSigning bool,
 	obfuscateSensitiveWords bool,
+	probeOrHelper func() bool,
 	explicitCacheMode ...bool,
 ) ([]byte, bool, error) {
 	policy, settings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
@@ -1809,7 +1812,7 @@ func applyCloakingInternal(
 	billingVersion := helps.DefaultClaudeVersion(cfg)
 	workload := getWorkloadFromContext(ctx)
 
-	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(payload)
+	isProbeOrHelper := probeOrHelper()
 	isSubagent := false
 	prevReq := ""
 	promptID := ""
@@ -2022,7 +2025,9 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 		return payload
 	}
 
-	upgrade := func(path string, block gjson.Result) {
+	// Collect the edits and copy the body once, not once per breakpoint.
+	var edits []claudeRawJSONEdit
+	upgrade := func(_ string, block gjson.Result) {
 		cacheControl := block.Get("cache_control")
 		if !cacheControl.IsObject() || cacheControl.Get("ttl").Exists() {
 			return
@@ -2039,14 +2044,13 @@ func upgradeClaudeCacheControlTTL(payload []byte, ttl string) []byte {
 			upgraded += `,"scope":` + scope.Raw
 		}
 		upgraded += "}"
-		updated, errSet := sjson.SetRawBytes(payload, path+".cache_control", []byte(upgraded))
-		if errSet != nil {
-			return
-		}
-		payload = updated
+		edits = append(edits, claudeRawJSONEdit{start: cacheControl.Index, end: cacheControl.Index + len(cacheControl.Raw), replacement: upgraded})
 	}
 
 	forEachClaudeCacheControlBlock(payload, upgrade)
+	if updated, ok := applyClaudeRawJSONEdits(payload, edits); ok {
+		return updated
+	}
 	return payload
 }
 
@@ -2091,8 +2095,11 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 			return true
 		})
 	}
-	if messages := gjson.GetBytes(payload, "messages"); messages.IsArray() {
+	if messages := util.GetGJSONBytesNoCopy(payload, "messages"); messages.IsArray() {
 		messages.ForEach(func(msgIdx, message gjson.Result) bool {
+			if !helps.RawJSONMayContainASCII(message.Raw, "cache_control") {
+				return true
+			}
 			content := message.Get("content")
 			if !content.IsArray() {
 				return true
@@ -2109,8 +2116,12 @@ func forEachClaudeCacheControlBlock(payload []byte, visit func(path string, bloc
 // isExplicitPromptCacheMode reports whether any of the candidate payloads
 // specifies prompt_cache_options.mode as "explicit" (case-insensitive).
 func isExplicitPromptCacheMode(payloads ...[]byte) bool {
-	for _, payload := range payloads {
+	for i, payload := range payloads {
 		if len(payload) == 0 {
+			continue
+		}
+		// Callers pass the original and the current body, often the same slice.
+		if i > 0 && len(payload) == len(payloads[i-1]) && &payload[0] == &payloads[i-1][0] {
 			continue
 		}
 		mode := gjson.GetBytes(payload, "prompt_cache_options.mode").String()
@@ -2179,9 +2190,12 @@ func countCacheControls(payload []byte) int {
 	}
 
 	// Check messages
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
+			if !helps.RawJSONMayContainASCII(msg.Raw, "cache_control") {
+				return true
+			}
 			content := msg.Get("content")
 			if content.IsArray() {
 				content.ForEach(func(_, item gjson.Result) bool {
@@ -2210,7 +2224,7 @@ func countCacheControls(payload []byte) int {
 // Strategy: walk all cache_control blocks in evaluation order. Once a 5m block
 // is seen, strip ttl from ALL subsequent 1h blocks (downgrading them to 5m).
 func normalizeCacheControlTTL(payload []byte) []byte {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 {
 		return payload
 	}
 
@@ -2256,9 +2270,12 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 		})
 	}
 
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if messages.IsArray() {
 		messages.ForEach(func(msgIdx, msg gjson.Result) bool {
+			if !helps.RawJSONMayContainASCII(msg.Raw, "cache_control") {
+				return true
+			}
 			content := msg.Get("content")
 			if !content.IsArray() {
 				return true
@@ -2271,7 +2288,8 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 		})
 	}
 
-	if !modified {
+	// Validity only matters when something changed: an invalid payload stays as it is.
+	if !modified || !gjson.ValidBytes(original) {
 		return original
 	}
 	return payload
@@ -2294,7 +2312,7 @@ func normalizeCacheControlTTL(payload []byte) []byte {
 //	Phase 4: remaining system blocks (last system).
 //	Phase 5: remaining tool blocks (last tool).
 func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 {
 		return payload
 	}
 
@@ -2305,7 +2323,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 	}
 
 	total := countCacheControls(payload)
-	if total <= maxBlocks {
+	if total <= maxBlocks || !gjson.ValidBytes(payload) {
 		return payload
 	}
 
@@ -2383,7 +2401,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 		return payload
 	}
 
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if messages.IsArray() {
 		messages.ForEach(func(msgIdx, msg gjson.Result) bool {
 			if excess <= 0 {
@@ -2479,7 +2497,7 @@ func enforceCacheControlLimit(payload []byte, maxBlocks int) []byte {
 // stamping the last element of an existing array. Markers on other messages must
 // not suppress this rolling write.
 func injectMessagesCacheControl(payload []byte) []byte {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.Exists() || !messages.IsArray() {
 		return payload
 	}
@@ -2724,11 +2742,7 @@ func injectSystemCacheControl(payload []byte) []byte {
 }
 
 func ensureModelMaxTokens(body []byte, modelID string) []byte {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
-		return body
-	}
-
-	if maxTokens := gjson.GetBytes(body, "max_tokens"); maxTokens.Exists() {
+	if len(body) == 0 || gjson.GetBytes(body, "max_tokens").Exists() || !gjson.ValidBytes(body) {
 		return body
 	}
 

@@ -1,8 +1,11 @@
 package helps
 
-import "bytes"
+import (
+	"bytes"
+	"unsafe"
+)
 
-// jsonMayContainASCII reports whether decoding the JSON document body could
+// JSONMayContainASCII reports whether decoding the JSON document body could
 // yield a key or string value containing any of needles.
 //
 // It lets the request classifiers below skip their gjson walks: a Claude Code
@@ -18,7 +21,7 @@ import "bytes"
 // the raw bytes is absent from every decoded string too. If such an escape is
 // present the function answers true and the caller falls back to its full
 // walk, so the result never changes, only the cost.
-func jsonMayContainASCII(body []byte, needles ...string) bool {
+func JSONMayContainASCII(body []byte, needles ...string) bool {
 	if hasPrintableASCIIUnicodeEscape(body) {
 		return true
 	}
@@ -28,6 +31,11 @@ func jsonMayContainASCII(body []byte, needles ...string) bool {
 		}
 	}
 	return false
+}
+
+// RawJSONMayContainASCII is JSONMayContainASCII for one raw gjson value.
+func RawJSONMayContainASCII(raw, needle string) bool {
+	return JSONMayContainASCII(unsafe.Slice(unsafe.StringData(raw), len(raw)), needle)
 }
 
 // hasPrintableASCIIUnicodeEscape reports whether body contains a \u00XX

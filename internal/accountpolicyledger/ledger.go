@@ -52,6 +52,8 @@ type Archive struct {
 	// lookupMemo caches parsed lookup leaves and split markers during startup
 	// repair and bulk legacy imports; nil otherwise. Any lookup write clears it.
 	lookupMemo      *lookupMemo
+	summaries       summaryCache
+	sealed          map[string]segmentIndex
 	mu              sync.Mutex
 	dir             string
 	enabled         func() bool
@@ -133,6 +135,7 @@ func (a *Archive) initialize() error {
 	}
 	a.owner = owner
 	a.cache = map[string]segmentIndex{}
+	a.sealed = map[string]segmentIndex{}
 	a.active = map[string]string{}
 	a.recovery = map[string]bool{}
 	d, err := root.Open(".")

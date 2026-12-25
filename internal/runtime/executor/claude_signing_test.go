@@ -193,9 +193,9 @@ func TestNormalizeClaudeCCHInput_PreservesRawJSON(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := normalizeClaudeCCHInput([]byte(tt.body))
+			got, err := claudeCCHHashView([]byte(tt.body))
 			if err != nil {
-				t.Fatalf("normalizeClaudeCCHInput() error = %v", err)
+				t.Fatalf("claudeCCHHashView() error = %v", err)
 			}
 			if string(got) != tt.want {
 				t.Fatalf("normalized body = %s, want %s", got, tt.want)
@@ -212,4 +212,19 @@ func claudeCCHFromBody(t *testing.T, body []byte) string {
 		t.Fatalf("billing CCH not found in body: %s", body)
 	}
 	return string(body[offset : offset+claudeCCHLength])
+}
+
+// claudeCCHHashView joins the parts of body that signAnthropicMessagesBody hashes.
+func claudeCCHHashView(body []byte) ([]byte, error) {
+	edits, err := claudeCCHNormalizationEdits(body)
+	if err != nil {
+		return nil, err
+	}
+	var view []byte
+	last := 0
+	for _, edit := range edits {
+		view = append(view, body[last:edit.start]...)
+		last = edit.end
+	}
+	return append(view, body[last:]...), nil
 }

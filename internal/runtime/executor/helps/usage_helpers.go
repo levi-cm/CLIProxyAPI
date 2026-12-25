@@ -362,7 +362,7 @@ func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format stri
 }
 
 func extractEffectiveServiceTier(payload []byte) string {
-	if len(payload) == 0 || !gjson.ValidBytes(payload) {
+	if len(payload) == 0 || !JSONMayContainASCII(payload, `"service_tier"`) || !gjson.ValidBytes(payload) {
 		return ""
 	}
 	for _, path := range []string{"service_tier", "request.service_tier", "interaction.service_tier"} {

@@ -54,7 +54,7 @@ type RequestLogger interface {
 	//   - url: The request URL
 	//   - method: The HTTP method
 	//   - headers: The request headers
-	//   - body: The request body
+	//   - body: The request body; it must not be modified before the writer is closed
 	//   - requestID: Optional request ID for log file naming
 	//
 	// Returns:
@@ -202,9 +202,6 @@ func (l *FileRequestLogger) SetErrorLogsMaxFiles(maxFiles int) {
 func (l *FileRequestLogger) NewFileBodySource(prefix string) (*FileBodySource, error) {
 	if l == nil {
 		return nil, fmt.Errorf("file request logger is nil")
-	}
-	if errEnsure := l.ensureLogsDir(); errEnsure != nil {
-		return nil, errEnsure
 	}
 	return NewFileBodySourceInDir(l.logsDir, prefix)
 }

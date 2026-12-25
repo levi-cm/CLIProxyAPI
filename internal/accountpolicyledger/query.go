@@ -12,6 +12,8 @@ import (
 	"os"
 	"sort"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 type cursor struct {
@@ -278,10 +280,7 @@ func addTotal(m map[string]Totals, r Request, group string) {
 		t.MeasuredInput += b.Input.TotalTokens
 		t.MeasuredCache += b.Input.CacheReadTokens
 	}
-	if t.MeasuredInput > 0 {
-		p := 100 * float64(t.MeasuredCache) / float64(t.MeasuredInput)
-		t.CachedInputPercent = &p
-	}
+	t.setCachedInputPercent()
 	m[key] = t
 }
 func (a *Archive) Summary(q Query, group string) ([]Totals, error) {
@@ -291,6 +290,13 @@ func (a *Archive) Summary(q Query, group string) ([]Totals, error) {
 func (a *Archive) SummaryContext(ctx context.Context, q Query, group string) ([]Totals, error) {
 	if group != "day" && group != "month" && group != "year" {
 		return nil, errors.New("group must be day, month or year")
+	}
+	if group == "day" && q.Provider == "" && q.Model == "" && q.CredentialID == "" {
+		totals, err := a.dailySummary(ctx, Query{From: q.From, To: q.To})
+		if err != nil {
+			return nil, err
+		}
+		return sortedTotals(totals), nil
 	}
 	// Raw iteration also handles partial UTC days and aliases correctly. Pages and
 	// segment indexes remain bounded; only the requested summary groups accumulate.
@@ -310,12 +316,7 @@ func (a *Archive) SummaryContext(ctx context.Context, q Query, group string) ([]
 		}
 		q.Cursor = p.NextCursor
 	}
-	out := make([]Totals, 0, len(totals))
-	for _, t := range totals {
-		out = append(out, t)
-	}
-	sort.Slice(out, func(i, j int) bool { return totalKey(out[i]) < totalKey(out[j]) })
-	return out, nil
+	return sortedTotals(totals), nil
 }
 
 // Allowance visits at most a caller-selected 31 day interval. A visitor permits
@@ -356,6 +357,13 @@ func (a *Archive) Allowance(q Query, duration int64, visit func(Observation) err
 			if e != nil {
 				_ = f.Close()
 				return e
+			}
+			// Most lines belong to another account or window: look before decoding.
+			if id := gjson.GetBytes(line, "credential_id"); id.Type == gjson.String && id.Str != q.CredentialID {
+				continue
+			}
+			if seconds := gjson.GetBytes(line, "duration_seconds"); seconds.Type == gjson.Number && seconds.Num != float64(duration) {
+				continue
 			}
 			var o Observation
 			if json.Unmarshal(line, &o) != nil {
@@ -409,6 +417,25 @@ type segmentPosition struct {
 	Size int64
 }
 
+// bounds returns the size and time range of a segment. An index also lists every
+// record ID, several MB of JSON per segment, so the range of a segment that no
+// longer grows is decoded once and then remembered.
+func (a *Archive) bounds(name string) (segmentIndex, error) {
+	if known, ok := a.sealed[name]; ok {
+		if info, err := a.root.Lstat(name); err == nil && info.Mode().IsRegular() && info.Size() == known.Size {
+			return known, nil
+		}
+	}
+	idx, err := a.index(name)
+	if err != nil {
+		return idx, err
+	}
+	a.noteIndex(name, idx)
+	idx.IDs, idx.Daily, idx.Offsets = nil, nil, nil
+	a.sealed[name] = idx
+	return idx, nil
+}
+
 // Hold the writer lock only while capturing immutable, synced byte positions.
 // The separate read root survives an orderly archive close and cannot block the
 // writer through a slow HTTP visitor.
@@ -429,11 +456,10 @@ func (a *Archive) allowancePositions(q Query) (*os.Root, []segmentPosition, erro
 	}
 	positions := []segmentPosition{}
 	for _, name := range names {
-		idx, e := a.index(name)
+		idx, e := a.bounds(name)
 		if e != nil {
 			return nil, nil, e
 		}
-		a.noteIndex(name, idx)
 		if !idx.To.Before(q.From) && idx.From.Before(q.To) {
 			positions = append(positions, segmentPosition{Name: name, Size: idx.Size})
 		}

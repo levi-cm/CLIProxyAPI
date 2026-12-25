@@ -183,10 +183,17 @@ func isManagedClaudeBeta(beta string) bool {
 // An empty body keeps the optimistic role=system default, matching the cloaking
 // policy for unknown and future model IDs.
 func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool) string {
+	return claudeCodeCLIBetasForRequest(body, helps.ClaudeBodyWithoutMessages(body), requested, oauthToken,
+		helps.IsClaudeProbeOrHelperRequest(body), helps.ClaudePayloadHas1hTTL(body))
+}
+
+// claudeCodeCLIBetasForRequest is claudeCodeCLIBetas for a caller that already
+// knows the answers of the checks that walk the conversation. fields is body
+// without its messages, for every lookup of another top-level field.
+func claudeCodeCLIBetasForRequest(body, fields []byte, requested map[string]bool, oauthToken, isProbeOrHelper, has1hTTL bool) string {
 	betas := make([]string, 0, len(claudeCodeCLIConstantBetas)+len(claudeCodeTrailingBetas)+12)
-	isProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
-	isQuotaProbe := helps.IsClaudeQuotaProbeRequest(body)
-	model := gjson.GetBytes(body, "model").String()
+	isQuotaProbe := isProbeOrHelper && helps.IsClaudeQuotaProbeRequest(body)
+	model := gjson.GetBytes(fields, "model").String()
 	claudeCodeAfterScope := isClaudeHaiku55Model(model)
 	if !isQuotaProbe && !claudeCodeAfterScope {
 		betas = append(betas, claudeCodeBeta)
@@ -197,7 +204,7 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if requested[claudeContext1MBeta] {
 		betas = append(betas, claudeContext1MBeta)
 	}
-	redactThinking := !claudeThinkingDisplaySet(body)
+	redactThinking := !claudeThinkingDisplaySet(fields)
 	for _, beta := range claudeCodeCLIConstantBetas {
 		if beta == claudeRedactThinkingBeta && !redactThinking {
 			continue
@@ -207,11 +214,11 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if !isQuotaProbe && claudeCodeAfterScope {
 		betas = append(betas, claudeCodeBeta)
 	}
-	if !claudeUsesLegacySystemReminder(body) {
+	if !claudeUsesLegacySystemReminder(fields) {
 		if requested[claudeMidConvSystemBeta] {
 			betas = append(betas, claudeMidConvSystemBeta)
 		}
-		if claudeIncludePerTurnControl(body, requested) {
+		if claudeIncludePerTurnControl(fields, requested) {
 			betas = append(betas, claudePerTurnControlBeta)
 		}
 		if claudeIncludePerTurnTiming(body, requested) {
@@ -226,37 +233,37 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	} else {
 		// Legacy models have no mid-conversation slot. A caller that still names
 		// these betas keeps them, in the same relative order, ahead of effort.
-		if claudeIncludePerTurnControl(body, requested) {
+		if claudeIncludePerTurnControl(fields, requested) {
 			betas = append(betas, claudePerTurnControlBeta)
 		}
 		if claudeIncludePerTurnTiming(body, requested) {
 			betas = append(betas, claudePerTurnTimingBeta)
 		}
 	}
-	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body) {
+	if requested[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(fields) {
 		betas = append(betas, claudeAdvisorToolBeta)
 	}
 	if !isQuotaProbe || requested[claudeThinkingTokenCountBeta] {
 		betas = append(betas, claudeThinkingTokenCountBeta)
 	}
-	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(body) {
+	if requested[claudeAdvancedToolUseBeta] || claudeBodyUsesAdvancedToolUse(fields) {
 		betas = append(betas, claudeAdvancedToolUseBeta)
 	}
-	if !claudeUsesLegacySystemReminder(body) && claudeIncludeMidConvClearAt(body, requested) {
+	if !claudeUsesLegacySystemReminder(fields) && claudeIncludeMidConvClearAt(body, requested) {
 		betas = append(betas, claudeMidConvSystemClearAtBeta)
 	}
-	if claudeRequestSupportsEffort(body, requested, isProbeOrHelper) {
+	if claudeRequestSupportsEffort(fields, requested, isProbeOrHelper) {
 		betas = append(betas, claudeEffortBeta)
 	}
-	if requested[claudeDangerousToolUseBeta] || gjson.GetBytes(body, "safeguards").Exists() {
+	if requested[claudeDangerousToolUseBeta] || gjson.GetBytes(fields, "safeguards").Exists() {
 		betas = append(betas, claudeDangerousToolUseBeta)
 	}
-	if !isProbeOrHelper && (requested[claudeServerSideFallbackBeta] || gjson.GetBytes(body, "fallbacks").Exists()) {
+	if !isProbeOrHelper && (requested[claudeServerSideFallbackBeta] || gjson.GetBytes(fields, "fallbacks").Exists()) {
 		betas = append(betas, claudeServerSideFallbackBeta)
 	}
 	shouldIncludeFallbackCredit := requested[claudeFallbackCreditBeta] ||
-		gjson.GetBytes(body, "fallback_credit_token").Exists() ||
-		(oauthToken && gjson.GetBytes(body, "fallbacks").Exists())
+		gjson.GetBytes(fields, "fallback_credit_token").Exists() ||
+		(oauthToken && gjson.GetBytes(fields, "fallbacks").Exists())
 	if shouldIncludeFallbackCredit {
 		betas = append(betas, claudeFallbackCreditBeta)
 	}
@@ -268,27 +275,27 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 			betas = append(betas, beta)
 		}
 	}
-	thinkingType := gjson.GetBytes(body, "thinking.type").String()
-	if requested[claudeThinkingBindingBeta] || gjson.GetBytes(body, "thinking.block_binding").Exists() ||
-		(claudeModelUsesProgressDisplay(gjson.GetBytes(body, "model").String()) && thinkingType == "adaptive") {
+	thinkingType := gjson.GetBytes(fields, "thinking.type").String()
+	if requested[claudeThinkingBindingBeta] || gjson.GetBytes(fields, "thinking.block_binding").Exists() ||
+		(claudeModelUsesProgressDisplay(gjson.GetBytes(fields, "model").String()) && thinkingType == "adaptive") {
 		betas = append(betas, claudeThinkingBindingBeta)
 	}
-	if !isProbeOrHelper && thinkingType != "disabled" && (requested[claudeThinkingDisplayUpdatesBeta] || claudeThinkingDisplayUpdates(body)) {
+	if !isProbeOrHelper && thinkingType != "disabled" && (requested[claudeThinkingDisplayUpdatesBeta] || claudeThinkingDisplayUpdates(fields)) {
 		betas = append(betas, claudeThinkingDisplayUpdatesBeta)
 	}
 	if requested[claudeThinkingResumptionBeta] {
 		betas = append(betas, claudeThinkingResumptionBeta)
 	}
-	if claudeRequestUsesFastMode(body, requested) {
+	if claudeRequestUsesFastMode(fields, requested) {
 		betas = append(betas, claudeFastModeBeta)
 	}
 	if requested[claudeAFKModeBeta] {
 		betas = append(betas, claudeAFKModeBeta)
 	}
 	if !isProbeOrHelper {
-		includeExtended := (oauthToken && !helps.IsClaudeSubagentRequest(nil, body)) ||
+		includeExtended := (oauthToken && !helps.IsClaudeSubagentRequest(nil, fields)) ||
 			requested[claudeExtendedCacheTTLBeta] ||
-			helps.ClaudePayloadHas1hTTL(body)
+			has1hTTL
 		if includeExtended {
 			betas = append(betas, claudeExtendedCacheTTLBeta)
 		}
@@ -296,10 +303,10 @@ func claudeCodeCLIBetas(body []byte, requested map[string]bool, oauthToken bool)
 	if requested[claudePromptCachingEvictBeta] || bytes.Contains(body, []byte(`"evict_on_complete"`)) {
 		betas = append(betas, claudePromptCachingEvictBeta)
 	}
-	if diagnostics := gjson.GetBytes(body, "diagnostics"); diagnostics.IsObject() {
+	if diagnostics := gjson.GetBytes(fields, "diagnostics"); diagnostics.IsObject() {
 		betas = append(betas, claudeCacheDiagnosisBeta)
 	}
-	if requested[claudeMessageThreadsBeta] || gjson.GetBytes(body, "thread").IsObject() {
+	if requested[claudeMessageThreadsBeta] || gjson.GetBytes(fields, "thread").IsObject() {
 		betas = append(betas, claudeMessageThreadsBeta)
 	}
 	return strings.Join(betas, ",")
@@ -413,7 +420,7 @@ func claudeThinkingTypeAcceptsBlockBinding(model, thinkingType string) bool {
 // block, i.e. history Anthropic subjects to prefix binding validation.
 func claudeBodyHasSignedThinkingBlock(body []byte) bool {
 	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+	util.GetGJSONBytesNoCopy(body, "messages").ForEach(func(_, msg gjson.Result) bool {
 		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
 			switch strings.TrimSpace(block.Get("type").String()) {
 			case "thinking":
@@ -542,8 +549,11 @@ func claudeIncludePerTurnTiming(body []byte, requested map[string]bool) bool {
 	if gjson.GetBytes(body, "output_config.timing").Exists() {
 		return true
 	}
+	if !helps.JSONMayContainASCII(body, `"timing"`) {
+		return false
+	}
 	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+	util.GetGJSONBytesNoCopy(body, "messages").ForEach(func(_, msg gjson.Result) bool {
 		if msg.Get("output_config.timing").Exists() {
 			found = true
 			return false
@@ -557,8 +567,11 @@ func claudeIncludeInlineTools(body []byte, requested map[string]bool) bool {
 	if requested[claudeInlineToolsBeta] {
 		return true
 	}
+	if !helps.JSONMayContainASCII(body, `"definition"`) {
+		return false
+	}
 	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+	util.GetGJSONBytesNoCopy(body, "messages").ForEach(func(_, msg gjson.Result) bool {
 		msg.Get("content").ForEach(func(_, block gjson.Result) bool {
 			if strings.EqualFold(strings.TrimSpace(block.Get("type").String()), "tool_addition") && block.Get("tool.definition").Exists() {
 				found = true
@@ -576,7 +589,7 @@ func claudeIncludeMidConvClearAt(body []byte, requested map[string]bool) bool {
 		return true
 	}
 	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+	util.GetGJSONBytesNoCopy(body, "messages").ForEach(func(_, msg gjson.Result) bool {
 		if msg.Get("clear_at").Exists() {
 			found = true
 			return false
@@ -640,7 +653,7 @@ func claudeBodyUsesAdvancedToolUse(body []byte) bool {
 // claudeBodyHasAdvisorTool reports whether the request body declares an
 // advisor server tool.
 func claudeBodyHasAdvisorTool(body []byte) bool {
-	tools := gjson.GetBytes(body, "tools")
+	tools := util.GetGJSONBytesNoCopy(body, "tools")
 	if !tools.IsArray() {
 		return false
 	}
@@ -1015,35 +1028,42 @@ func disableThinkingIfToolChoiceForced(body []byte) []byte {
 //   - thinking active: temperature must be 1, top_p must be >= 0.95, top_k unset
 //   - otherwise: temperature and top_p cannot both be specified
 func normalizeClaudeSamplingForUpstream(body []byte, nativeOwned bool) []byte {
+	// These fields are usually absent, so look before editing the whole body.
+	fields := helps.ClaudeBodyWithoutMessages(body)
+	remove := func(path string) {
+		if gjson.GetBytes(fields, path).Exists() {
+			body, _ = sjson.DeleteBytes(body, path)
+		}
+	}
 	thinkingActive := false
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String())) {
+	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(fields, "thinking.type").String())) {
 	case "enabled", "adaptive", "auto":
 		thinkingActive = true
 	}
 
 	if !nativeOwned {
-		body, _ = sjson.DeleteBytes(body, "temperature")
-		body, _ = sjson.DeleteBytes(body, "top_p")
+		remove("temperature")
+		remove("top_p")
 		if thinkingActive {
-			body, _ = sjson.DeleteBytes(body, "top_k")
+			remove("top_k")
 		}
 		return body
 	}
 
 	if thinkingActive {
-		if temperature := gjson.GetBytes(body, "temperature"); temperature.Exists() && temperature.Num != 1 {
-			body, _ = sjson.DeleteBytes(body, "temperature")
+		if temperature := gjson.GetBytes(fields, "temperature"); temperature.Exists() && temperature.Num != 1 {
+			remove("temperature")
 		}
-		if topP := gjson.GetBytes(body, "top_p"); topP.Exists() && topP.Num < 0.95 {
-			body, _ = sjson.DeleteBytes(body, "top_p")
+		if topP := gjson.GetBytes(fields, "top_p"); topP.Exists() && topP.Num < 0.95 {
+			remove("top_p")
 		}
-		body, _ = sjson.DeleteBytes(body, "top_k")
+		remove("top_k")
 		return body
 	}
 	// Anthropic accepts either one but not both; temperature is the knob native
 	// Claude Code actually sends, so top_p is the one that gives way.
-	if gjson.GetBytes(body, "temperature").Exists() && gjson.GetBytes(body, "top_p").Exists() {
-		body, _ = sjson.DeleteBytes(body, "top_p")
+	if gjson.GetBytes(fields, "temperature").Exists() && gjson.GetBytes(fields, "top_p").Exists() {
+		remove("top_p")
 	}
 	return body
 }
@@ -1355,18 +1375,19 @@ func applyClaudeHeadersWithNativeProfile(
 	// The body is final and never changes below. Each of these checks walks the
 	// whole conversation, so run them once instead of at every use.
 	reqProbeOrHelper := helps.IsClaudeProbeOrHelperRequest(body)
-	reqSupportsEffort := claudeRequestSupportsEffort(body, nil, reqProbeOrHelper)
-	reqSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, body)
-	reqSubagent1h := reqSubagent && helps.ClaudeSubagentRequests1h(incomingHeaders, body)
+	reqFields := helps.ClaudeBodyWithoutMessages(body)
+	reqSupportsEffort := claudeRequestSupportsEffort(reqFields, nil, reqProbeOrHelper)
+	reqSubagent := helps.IsClaudeSubagentRequest(incomingHeaders, reqFields)
 	reqHas1hTTL := helps.ClaudePayloadHas1hTTL(body)
-	reqThinkingType := gjson.GetBytes(body, "thinking.type").String()
-	reqBlockBinding := gjson.GetBytes(body, "thinking.block_binding").Exists()
+	reqSubagent1h := reqSubagent && (reqHas1hTTL || helps.ClaudeHeadersRequest1h(incomingHeaders))
+	reqThinkingType := gjson.GetBytes(reqFields, "thinking.type").String()
+	reqBlockBinding := gjson.GetBytes(reqFields, "thinking.block_binding").Exists()
 	requestedMap := claudeRequestedBetas(incomingBetas, extraBetas)
-	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body)
+	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(reqFields)
 
 	baseBetas := incomingBetas
 	if !preserveCallerFingerprint {
-		baseBetas = claudeCodeCLIBetas(body, requestedMap, useOAuthBetas)
+		baseBetas = claudeCodeCLIBetasForRequest(body, reqFields, requestedMap, useOAuthBetas, reqProbeOrHelper, reqHas1hTTL)
 		if countTokens {
 			baseBetas = claudeCountTokensBetasForCredential(useOAuthBetas)
 			if advisorNeeded {
@@ -1426,7 +1447,7 @@ func applyClaudeHeadersWithNativeProfile(
 	if preserveCallerFingerprint {
 		// Caller-owned mode preserves both header and body-lifted betas verbatim.
 		// The explicit speed=fast request still needs its protocol beta.
-		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "speed").String()), "fast") {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(reqFields, "speed").String()), "fast") {
 			appendBeta(claudeFastModeBeta)
 		}
 		for _, beta := range extraBetas {
@@ -1465,10 +1486,10 @@ func applyClaudeHeadersWithNativeProfile(
 			baseBetas = withoutClaudeBeta(baseBetas, claudeOAuthBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeRedactThinkingBeta)
 			baseBetas = withoutClaudeBeta(baseBetas, claudeAFKModeBeta)
-			if !gjson.GetBytes(body, "diagnostics").Exists() {
+			if !gjson.GetBytes(reqFields, "diagnostics").Exists() {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeCacheDiagnosisBeta)
 			}
-			if !gjson.GetBytes(body, "fallback_credit_token").Exists() {
+			if !gjson.GetBytes(reqFields, "fallback_credit_token").Exists() {
 				baseBetas = withoutClaudeBeta(baseBetas, claudeFallbackCreditBeta)
 			}
 			if !reqHas1hTTL {
@@ -1493,8 +1514,8 @@ func applyClaudeHeadersWithNativeProfile(
 		if !reqProbeOrHelper && !countTokens && reqHas1hTTL {
 			baseBetas = withClaudeExtendedCacheTTLBeta(baseBetas)
 		}
-		reqModel := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
-		if isClaudeHaikuModel(reqModel) && !gjson.GetBytes(body, "fallbacks").Exists() && !helperProfile {
+		reqModel := strings.ToLower(strings.TrimSpace(gjson.GetBytes(reqFields, "model").String()))
+		if isClaudeHaikuModel(reqModel) && !gjson.GetBytes(reqFields, "fallbacks").Exists() && !helperProfile {
 			baseBetas = withoutClaudeBeta(baseBetas, claudeServerSideFallbackBeta)
 		}
 		// A body carrying thinking.block_binding is rejected upstream unless
@@ -1816,7 +1837,7 @@ func claudeCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {
 // claudePayloadHasMidSystemMessage reports whether the caller placed a
 // {"role":"system"} turn inside messages.
 func claudePayloadHasMidSystemMessage(payload []byte) bool {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return false
 	}
@@ -1832,7 +1853,7 @@ func claudePayloadHasMidSystemMessage(payload []byte) bool {
 }
 
 func rebuildMidSystemMessagesToTopLevel(payload []byte) []byte {
-	messages := gjson.GetBytes(payload, "messages")
+	messages := util.GetGJSONBytesNoCopy(payload, "messages")
 	if !messages.IsArray() {
 		return payload
 	}
@@ -2144,7 +2165,7 @@ func remapOAuthToolNamesWithBatchedEdits(body []byte, mcpAliases claudeMCPAliasO
 
 	// 3. Rename tool references in messages while every Result.Index still
 	// points into the original request bytes.
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	validOffsets := true
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
@@ -2410,7 +2431,7 @@ func remapOAuthToolNamesWithOptionsLegacy(body []byte, mcpAliases claudeMCPAlias
 	}
 
 	// 3. Rename tool references in messages
-	messages := gjson.GetBytes(body, "messages")
+	messages := util.GetGJSONBytesNoCopy(body, "messages")
 	if messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(msgIndex, msg gjson.Result) bool {
 			content := msg.Get("content")
@@ -2990,7 +3011,7 @@ func applyClaudeToolPrefix(body []byte, prefix string) []byte {
 		}
 	}
 
-	if messages := gjson.GetBytes(body, "messages"); messages.Exists() && messages.IsArray() {
+	if messages := util.GetGJSONBytesNoCopy(body, "messages"); messages.Exists() && messages.IsArray() {
 		messages.ForEach(func(msgIndex, msg gjson.Result) bool {
 			content := msg.Get("content")
 			if !content.Exists() || !content.IsArray() {

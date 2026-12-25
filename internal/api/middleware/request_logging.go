@@ -420,15 +420,59 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 	return info, nil
 }
 
+// maxPresizedRequestBodyBytes limits how much memory a declared length reserves
+// before the bytes arrive.
+const maxPresizedRequestBodyBytes = 8 << 20
+
+// readSizedRequestBody reads body to the end. A declared length up to the limit
+// is read into one buffer of that size instead of a growing series of buffers.
+func readSizedRequestBody(body io.Reader, contentLength int64) ([]byte, error) {
+	if contentLength <= 0 || contentLength > maxPresizedRequestBodyBytes {
+		return io.ReadAll(body)
+	}
+	// One spare byte lets the last read see the end of the body.
+	buffer := make([]byte, contentLength+1)
+	n := 0
+	for n < len(buffer) {
+		read, errRead := body.Read(buffer[n:])
+		n += read
+		if errRead == io.EOF {
+			return buffer[:n:n], nil
+		}
+		if errRead != nil {
+			// Includes io.ErrUnexpectedEOF: the client left in the middle of the body.
+			return nil, errRead
+		}
+	}
+	// More than declared: only a replaced body can do that.
+	rest, errRest := io.ReadAll(body)
+	return append(buffer, rest...), errRest
+}
+
+// capturedRequestBody replays a captured body to the handlers.
+type capturedRequestBody struct {
+	*bytes.Reader
+}
+
+func (b *capturedRequestBody) Close() error { return nil }
+
+// CopyUnread returns a copy of the unread bytes in one allocation and marks
+// them as read. The captured bytes themselves belong to the request log.
+func (b *capturedRequestBody) CopyUnread() []byte {
+	unread := make([]byte, b.Len())
+	n, _ := io.ReadFull(b.Reader, unread)
+	return unread[:n]
+}
+
 func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
 		return nil
 	}
-	bodyBytes, err := io.ReadAll(c.Request.Body)
+	bodyBytes, err := readSizedRequestBody(c.Request.Body, c.Request.ContentLength)
 	if err != nil {
 		return err
 	}
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	c.Request.Body = &capturedRequestBody{Reader: bytes.NewReader(bodyBytes)}
 	// The decoded body is bounded even when no max-request-body-bytes is configured:
 	// a small zstd body can expand to gigabytes.
 	maxBytes := c.GetInt64("maxRequestBodyBytes")

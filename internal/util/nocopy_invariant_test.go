@@ -16,7 +16,10 @@ var inPlaceSJSONTokens = []string{"ReplaceInPlace", "Optimistic"}
 // sjson writes. A file may only be added here once it is proven that no
 // no-copy GJSON result (GetGJSONBytesNoCopy / ParseGJSONBytesNoCopy) derived
 // from the same buffer can still be alive at that point.
-var inPlaceSJSONAllowlist = map[string]struct{}{}
+var inPlaceSJSONAllowlist = map[string]struct{}{
+	// The library itself: it declares the options that no caller may set.
+	"third_party/sjson/sjson.go": {},
+}
 
 // forEachSourceFile visits every non-test Go file in the repository.
 func forEachSourceFile(t *testing.T, root string, visit func(rel string, data []byte)) {
@@ -112,6 +115,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/client/codex/live/tcp_proxy.go":               {1, "copies header and payload into a freshly allocated frame"},
 	"internal/home/client.go":                               {1, "zeroes a secret buffer after json.Unmarshal has copied every value out"},
 	"internal/pluginstore/auth.go":                          {1, "zeroes a locally built credential buffer after base64 encoding copied it out"},
+	"third_party/sjson/sjson.go":                            {4, "unpatched library code behind ReplaceInPlace, which TestNoInPlaceSJSONWrites keeps every caller from setting"},
 }
 
 // TestInPlaceByteWritesAreReviewed keeps the set of in-place byte writes small

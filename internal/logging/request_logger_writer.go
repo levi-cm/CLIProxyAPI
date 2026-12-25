@@ -1,10 +1,10 @@
 package logging
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,6 +16,9 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	log "github.com/sirupsen/logrus"
 )
+
+// logFileBufferBytes joins the many small writes of one log file.
+const logFileBufferBytes = 64 << 10
 
 var requestLogID atomic.Uint64
 
@@ -81,7 +84,6 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 			method,
 			requestHeaders,
 			body,
-			"",
 			websocketTimeline,
 			websocketTimelineSource,
 			apiRequest,
@@ -115,18 +117,6 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		filename = l.generateErrorFilename(url, requestID)
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
-	}
-	if requestBodyPath != "" {
-		defer func() {
-			if errRemove := os.Remove(requestBodyPath); errRemove != nil {
-				log.WithError(errRemove).Warn("failed to remove request body temp file")
-			}
-		}()
-	}
-
 	responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
 	if decompressErr != nil {
 		// If decompression fails, continue with original response and annotate the log output.
@@ -138,13 +128,13 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
+	bufferedLog := bufio.NewWriterSize(logFile, logFileBufferBytes)
 	writeErr := l.writeNonStreamingLog(
-		logFile,
+		bufferedLog,
 		url,
 		method,
 		requestHeaders,
 		body,
-		requestBodyPath,
 		websocketTimeline,
 		websocketTimelineSource,
 		apiRequest,
@@ -161,6 +151,9 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		requestTimestamp,
 		apiResponseTimestamp,
 	)
+	if errFlush := bufferedLog.Flush(); errFlush != nil && writeErr == nil {
+		writeErr = errFlush
+	}
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")
 		if writeErr == nil {
@@ -220,32 +213,24 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		requestHeaders[key] = headerValues
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
-	if errTemp != nil {
-		return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
+	responseBody, errSource := NewFileBodySourceInDir(l.logsDir, "response-body")
+	if errSource != nil {
+		return nil, fmt.Errorf("failed to create response body log part: %w", errSource)
 	}
-
-	responseBodyFile, errCreate := os.CreateTemp(l.logsDir, "response-body-*.tmp")
-	if errCreate != nil {
-		_ = os.Remove(requestBodyPath)
-		return nil, fmt.Errorf("failed to create response body temp file: %w", errCreate)
-	}
-	responseBodyPath := responseBodyFile.Name()
 
 	// Create streaming writer
 	writer := &FileStreamingLogWriter{
-		logsDir:          l.logsDir,
-		logFilename:      filename,
-		url:              url,
-		method:           method,
-		timestamp:        time.Now(),
-		requestHeaders:   requestHeaders,
-		requestBodyPath:  requestBodyPath,
-		responseBodyPath: responseBodyPath,
-		responseBodyFile: responseBodyFile,
-		chunkChan:        make(chan []byte, 100), // Buffered channel for async writes
-		closeChan:        make(chan struct{}),
-		errorChan:        make(chan error, 1),
+		logsDir:        l.logsDir,
+		logFilename:    filename,
+		url:            url,
+		method:         method,
+		timestamp:      time.Now(),
+		requestHeaders: requestHeaders,
+		requestBody:    body,
+		responseBody:   responseBody,
+		chunkChan:      make(chan []byte, 100), // Buffered channel for async writes
+		closeChan:      make(chan struct{}),
+		errorChan:      make(chan error, 1),
 	}
 
 	// Start async writer goroutine
@@ -426,23 +411,4 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 	}
 
 	return nil
-}
-
-func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte) (string, error) {
-	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-*.tmp")
-	if errCreate != nil {
-		return "", errCreate
-	}
-	tmpPath := tmpFile.Name()
-
-	if _, errCopy := io.Copy(tmpFile, bytes.NewReader(body)); errCopy != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return "", errCopy
-	}
-	if errClose := tmpFile.Close(); errClose != nil {
-		_ = os.Remove(tmpPath)
-		return "", errClose
-	}
-	return tmpPath, nil
 }

@@ -1,0 +1,18 @@
+package main
+
+import (
+	"os"
+	"runtime"
+	"strconv"
+)
+
+// Added to cmd/server by test/load/build.sh through "go build -overlay". It is
+// never part of a normal build. Unset variables leave both profiles off.
+func init() {
+	if n, err := strconv.Atoi(os.Getenv("LOADTEST_MUTEX_FRACTION")); err == nil {
+		runtime.SetMutexProfileFraction(n)
+	}
+	if n, err := strconv.Atoi(os.Getenv("LOADTEST_BLOCK_RATE_NS")); err == nil {
+		runtime.SetBlockProfileRate(n)
+	}
+}
