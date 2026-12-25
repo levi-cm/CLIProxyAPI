@@ -265,8 +265,10 @@ and `claude limit window open`.
 
 Claude Max accounts hold reset grants in Anthropic's `cedar_ember` program: a
 monthly full reset that clears the weekly and the Fable weekly window, and Fable
-resets that clear only the Fable window. `sdk/cliproxy/auth/claude_reset_controller.go`
-spends them automatically. The decision rules live in `internal/claudereset`.
+resets that clear only the Fable window. A grant may name further windows (the
+December 2026 full reset does); they are ignored, and only a grant that restores
+neither of these two windows is left alone as unsupported.
+`sdk/cliproxy/auth/claude_reset_controller.go` spends them automatically. The decision rules live in `internal/claudereset`.
 Anthropic lists the program only to Claude Code clients, so these calls identify
 as the Claude CLI.
 

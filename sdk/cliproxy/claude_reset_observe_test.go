@@ -2,6 +2,8 @@ package cliproxy
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,5 +70,83 @@ func TestClaudeResetObservationFromUsage(t *testing.T) {
 	}
 	if session.Class != claudereset.ClassUnsupported || !session.Blocked {
 		t.Fatalf("session = %+v", session)
+	}
+}
+
+// decemberUsage is the live usage response of 2026-12-25 (identifiers removed):
+// the December full reset also names two scoped weekly windows.
+func decemberUsage(t *testing.T, weekly float64, renews string) *claudeauth.Usage {
+	t.Helper()
+	raw := fmt.Sprintf(`{
+ "five_hour": null,
+ "seven_day": {"utilization": %[1]v, "resets_at": %[2]q},
+ "limits": [
+  {"kind": "weekly_all", "percent": %[1]v, "resets_at": %[2]q, "scope": null},
+  {"kind": "weekly_scoped", "percent": 0, "resets_at": %[2]q, "scope": {"model": {"id": null, "display_name": "Fable"}}}
+ ],
+ "cedar_ember": {
+  "eligible": true, "ineligible_reason": null, "at_limit": false, "exhausted": [],
+  "grants": [
+   {"id": "full-reset-2612", "label": "One full limit reset (December 2026)", "resets_total": 1, "resets_left": 1,
+    "starts_at": "2026-12-21T19:00:00+00:00", "ends_at": "2026-12-25T07:59:00+00:00",
+    "clears": ["seven_day", "seven_day_overage_included", "seven_day_oauth_apps", "seven_day_cowork"],
+    "paused": false, "usable_now": true, "use_requires_limit": false,
+    "percent_used": {"seven_day": %[1]v, "seven_day_overage_included": 0}, "blocking": [], "arm": null,
+    "type": "weekly", "unavailable_reason": null, "gives_back_weekly": false}
+  ],
+  "next_grant_id": "full-reset-2612", "weekly_resets_at": %[2]q, "cooldown_until": null
+ }
+}`, weekly, renews)
+	var usage claudeauth.Usage
+	if err := json.Unmarshal([]byte(raw), &usage); err != nil {
+		t.Fatal(err)
+	}
+	return &usage
+}
+
+// TestDecember2026FullResetIsSpent follows the December reset from the raw
+// provider answer to the decision on the live fleet of 2026-12-25: it waits
+// while allowance is open, goes at once when the whole fleet is used up, and
+// otherwise goes on every account in the last call.
+func TestDecember2026FullResetIsSpent(t *testing.T) {
+	decide := func(now string, weekly map[string]float64) (string, claudereset.Input) {
+		at, err := time.Parse(time.RFC3339, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := claudereset.Input{Now: at}
+		for _, a := range []struct{ id, renews string }{
+			{"a", "2026-12-30T14:00:00+00:00"},
+			{"b", "2027-01-01T03:00:00+00:00"},
+			{"c", "2026-12-25T15:00:00+00:00"},
+		} {
+			obs := claudeResetObservation(decemberUsage(t, weekly[a.id], a.renews), at.Add(-time.Minute))
+			g := obs.Grants[0]
+			if g.Class != claudereset.ClassWeekly || !g.ClearsWeek || !g.ClearsFable || g.RequiresLimit || g.Blocked {
+				t.Fatalf("grant = %+v, want a usable weekly reset", g)
+			}
+			in.Accounts = append(in.Accounts, claudereset.Account{ID: a.id, Healthy: true, Observation: obs})
+		}
+		plan := claudereset.Decide(in)
+		if plan.Claim == nil {
+			return "wait", in
+		}
+		return plan.Claim.AccountID + "/" + plan.Claim.GrantID + "/" + plan.Claim.Trigger, in
+	}
+	open := map[string]float64{"a": 1, "b": 0, "c": 65}
+	if got, _ := decide("2026-12-25T05:00:00Z", open); got != "wait" {
+		t.Fatalf("allowance open: %s, want wait", got)
+	}
+	used := map[string]float64{"a": 100, "b": 100, "c": 100}
+	if got, _ := decide("2026-12-25T05:00:00Z", used); got != "c/full-reset-2612/exhausted" {
+		t.Fatalf("fleet used up: %s, want c, which renews first, at once", got)
+	}
+	_, in := decide("2026-12-25T07:40:00Z", open)
+	var last []string
+	for _, claim := range claudereset.LastCallClaims(in) {
+		last = append(last, claim.AccountID+"/"+claim.GrantID)
+	}
+	if got := strings.Join(last, ", "); got != "a/full-reset-2612, b/full-reset-2612, c/full-reset-2612" {
+		t.Fatalf("last call = %s, want every account", got)
 	}
 }

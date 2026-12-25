@@ -329,7 +329,15 @@ func TestClassOf(t *testing.T) {
 		{[]string{WindowWeekly}, ClassWeekly, true, false},
 		{[]string{WindowFable}, ClassFable, false, true},
 		{[]string{"five_hour"}, ClassUnsupported, false, false},
-		{[]string{WindowWeekly, "five_hour"}, ClassUnsupported, false, false},
+		// Names the decision does not track never make a grant unusable. The
+		// December 2026 full reset came with two of them.
+		{[]string{WindowWeekly, WindowFable, "seven_day_oauth_apps", "seven_day_cowork"}, ClassWeekly, true, true},
+		{[]string{"seven_day_cowork", WindowWeekly}, ClassWeekly, true, false},
+		{[]string{WindowWeekly, "five_hour"}, ClassWeekly, true, false},
+		{[]string{WindowFable, "seven_day_cowork"}, ClassFable, false, true},
+		// A grant that restores neither tracked window stays unsupported.
+		{[]string{"seven_day_cowork"}, ClassUnsupported, false, false},
+		{[]string{"seven_days", ""}, ClassUnsupported, false, false},
 		{nil, ClassUnsupported, false, false},
 	}
 	for _, c := range cases {
