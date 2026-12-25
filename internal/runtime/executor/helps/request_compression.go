@@ -19,6 +19,11 @@ import (
 // rejected it. Without a pause every request would be uploaded twice.
 const requestCompressionPause = 10 * time.Minute
 
+// requestCompressionSlot lets one body be compressed at a time, for all
+// encodings together, so that compression never takes more than one core. A
+// body takes 10-14 ms per MB, far less than its upload, so waiting costs little.
+var requestCompressionSlot sync.Mutex
+
 // RequestCompressor compresses finished upstream request bodies with one
 // Content-Encoding.
 type RequestCompressor struct {
@@ -114,8 +119,7 @@ func (c *RequestCompressor) compressRequest(req *http.Request, body []byte) (*ht
 	if len(body) < c.minBytes || hasContentEncodingHeader(req.Header) || time.Now().UnixNano() < c.pausedUntil.Load() {
 		return nil, nil
 	}
-	// Bodies shrink to 40-55%, so this rarely has to grow.
-	compressed := c.compress(make([]byte, 0, len(body)/8*5), body)
+	compressed := c.compressInSlot(body)
 	if compressed == nil || len(compressed) >= len(body) {
 		return nil, nil
 	}
@@ -131,6 +135,13 @@ func (c *RequestCompressor) compressRequest(req *http.Request, body []byte) (*ht
 	}
 	clone.Header.Set("Content-Encoding", c.encoding)
 	return clone, sent
+}
+
+func (c *RequestCompressor) compressInSlot(body []byte) []byte {
+	requestCompressionSlot.Lock()
+	defer requestCompressionSlot.Unlock()
+	// Bodies shrink to 40-55%, so this rarely has to grow.
+	return c.compress(make([]byte, 0, len(body)/8*5), body)
 }
 
 // compressedRequestBody frees the compressed bytes once they are sent. The

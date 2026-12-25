@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -327,5 +329,41 @@ func TestClaudeRequestGzipHeaderOrderOnWire(t *testing.T) {
 	})
 	if want := strings.Replace(plain, "Authorization ", "Authorization Content-Encoding ", 1); compressed != want || compressed == plain {
 		t.Fatalf("header order\n got %s\nwant %s", compressed, want)
+	}
+}
+
+// All encodings share one slot, so compression never takes more than one core.
+func TestRequestCompressionRunsOneBodyAtATime(t *testing.T) {
+	var running, peak atomic.Int32
+	compress := func(dst, body []byte) []byte {
+		if now := running.Add(1); now > peak.Load() {
+			peak.Store(now)
+		}
+		for range 100 {
+			runtime.Gosched()
+		}
+		running.Add(-1)
+		return append(dst, body[:len(body)/2]...)
+	}
+	compressors := []*RequestCompressor{
+		{encoding: "gzip", minBytes: 1, compress: compress},
+		{encoding: "zstd", minBytes: 1, compress: compress},
+	}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			req, errNew := http.NewRequest(http.MethodPost, "http://127.0.0.1/", nil)
+			if errNew != nil {
+				t.Error(errNew)
+				return
+			}
+			if compressed, _ := compressors[i%2].compressRequest(req, make([]byte, 64)); compressed == nil {
+				t.Error("body was not compressed")
+			}
+		})
+	}
+	wg.Wait()
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("bodies compressed at the same time = %d, want 1", got)
 	}
 }
