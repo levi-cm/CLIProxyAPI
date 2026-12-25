@@ -40,7 +40,7 @@ def validate_timing(candidate,rollback,stop,budget=40,recovery_total=None,rollba
 # An operator-authorized interrupting cutover may use a longer outage budget.
 # The first start after a long uptime can import rotated legacy usage logs, and a
 # rollback started mid-import repeats that work, so a fixed reserve is kept for it.
-INTERRUPT_MAX_BUDGET=90
+INTERRUPT_MAX_BUDGET=150
 INTERRUPT_ROLLBACK_RESERVE=35
 
 

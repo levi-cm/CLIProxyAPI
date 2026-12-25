@@ -169,15 +169,20 @@ fixture rehearsals exercise the same client freeze and `ss -K` path.
 
 The first start after a long uptime imports legacy usage logs rotated since the
 last start, which can take tens of seconds. The operator may then pin a longer
-outage budget during preparation with `--outage-budget SECONDS` (at most 90).
+outage budget during preparation with `--outage-budget SECONDS` (at most 150).
 Such a release keeps a fixed 35-second rollback reserve, waits that long for a
 recovering original, measures rehearsal startups up to 45 seconds, and can only
 be deployed by this interrupt controller; the idle and maintenance modes reject
 any budget above 40 seconds. Its full fixture cutover cycle gives the candidate
-the same window this controller grants (`validate_interrupt_timing`, 55 seconds
-at budget 90), gives a recovering original the same wait as the real rollback
-(`rollback_wait`, 31 seconds), and requires a fixture interruption below the budget minus 10
-seconds; the idle modes keep the fixed 15-second window and 30-second limit.
+the same window this controller grants (`validate_interrupt_timing`), gives a
+recovering original the same wait as the real rollback, and requires a fixture
+interruption below the budget minus 10 seconds; the idle modes keep the fixed
+15-second window and 30-second limit.
+
+Each `docker stop`, `start` and `rename` may take up to `DOCKER_TIMEOUT` (30
+seconds): on a busy disk Docker records a state change seconds after the process
+exited. The watchdog still bounds the whole outage, and its unit restarts until
+one version serves, so a timed-out Docker call never ends a rollback.
 
 The serving router saves its open history segment indexes only on a clean stop,
 which the cutover performs before the candidate starts. The fixture is copied

@@ -14,7 +14,7 @@ from gates import Gates
 from backend import Backend,DrainConnection
 from core import Cutover,IdleWindow
 
-from common import ROOT,STATE_DIR,LOCKS,RUNNER_SUFFIXES,atomic,compose_leftovers,digest,inspect,key,lock_available,owners,preserve_owners,probe,run,single_flight_held,write_in_place,writers
+from common import DOCKER_TIMEOUT,ROOT,STATE_DIR,LOCKS,RUNNER_SUFFIXES,atomic,compose_leftovers,digest,inspect,key,lock_available,owners,preserve_owners,probe,run,single_flight_held,write_in_place,writers
 from backend import create_stopped
 from core import INTERRUPT_MAX_BUDGET,INTERRUPT_ROLLBACK_RESERVE,validate_interrupt_timing,validate_timing
 
@@ -117,7 +117,7 @@ def fixture_container(fixture,name,image,command=None):
 
 
 def startup(container,commit,limit=16):
-    start=time.monotonic();run(['docker','start',container],timeout=4)
+    start=time.monotonic();run(['docker','start',container],timeout=DOCKER_TIMEOUT)
     while time.monotonic()-start<limit:
         info=inspect(container)
         if not info['State']['Running']:raise RuntimeError('isolated candidate exited')
@@ -129,7 +129,7 @@ def startup(container,commit,limit=16):
 
 
 def stop(container,state):
-    start=time.monotonic();run(['docker','stop','--time','2',container],timeout=4)
+    start=time.monotonic();run(['docker','stop','--time','2',container],timeout=DOCKER_TIMEOUT)
     if inspect(container)['State']['Running']:raise RuntimeError('fixture writer did not stop')
     for name in LOCKS:
         if not lock_available(state/name):raise RuntimeError('fixture ownership lock was not released')
@@ -258,7 +258,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
         # Force an unsuccessful candidate start, then recover original against
         # candidate-written fixture state. No production state is mounted.
         failed=fixture_container(fixture,'cliproxy-idle-fixture-'+token+'-failed',image_id,['/bin/false']);created.append(failed)
-        run(['docker','start',failed]);run(['docker','wait',failed],timeout=4)
+        run(['docker','start',failed],timeout=DOCKER_TIMEOUT);run(['docker','wait',failed],timeout=DOCKER_TIMEOUT)
         recovery=fixture_container(fixture,'cliproxy-idle-fixture-'+token+'-recovery',old['Image']);created.append(recovery)
         forced_start=time.monotonic();elapsed,_=startup(recovery,old_commit,limit)
         preserve_owners(before,fixture/'account-policy-state');max_stop=max(max_stop,stop(recovery,fixture/'account-policy-state'))
@@ -274,7 +274,7 @@ def prepare(image,commit,retire_idle_clients=False,outage_budget=40,config=None)
     # An interrupting cutover rehearses the candidate window the real cutover
     # grants (interrupt.py); the idle modes keep the fixed 15-second window.
     cycle_budget=candidate_budget if interrupt_budget else 15
-    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10,startup_limit=limit,rollback_wait=timing.get('rollback_wait'))
+    cycles=full_cycles(directory,fixture,token,image_id,commit,old['Image'],old_commit,retire_idle_clients=retire_idle_clients,staged=staged,original=original_config,candidate_budget=cycle_budget,interruption_limit=outage_budget-10,startup_limit=limit,rollback_wait=max(timing['rollback']*1.5+2,timing['rollback_wait']) if interrupt_budget else None)
     timing['recovery_total']=cycles['recovery_seconds']
     check(**timing)
     compose=compose_path(directory,token,old['Image'],image_id,original_config,staged)

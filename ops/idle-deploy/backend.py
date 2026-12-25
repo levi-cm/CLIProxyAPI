@@ -11,7 +11,7 @@ import subprocess
 import time
 import uuid
 
-from common import ROOT,STATE_DIR,LOCKS,activity,api,atomic,compose_leftovers,connections,digest,host_ready,inspect,key,lock_available,owners,preserve_owners,prefix_digest,probe,run,write_in_place,writers
+from common import DOCKER_TIMEOUT,ROOT,STATE_DIR,LOCKS,activity,api,atomic,compose_leftovers,connections,digest,host_ready,inspect,key,lock_available,owners,preserve_owners,prefix_digest,probe,run,write_in_place,writers
 from core import validate_timing,TERMINAL_OUTCOMES,DeploymentBlocked
 from gates import Gates
 
@@ -203,7 +203,7 @@ class Backend:
         self.phase('checkpointed')
 
     def stop_old(self):
-        self.phase('stopping_old');run(['docker','stop','--time','2',self.m['old_id']],timeout=4)
+        self.phase('stopping_old');run(['docker','stop','--time','2',self.m['old_id']],timeout=DOCKER_TIMEOUT)
         if inspect(self.m['old_id'])['State']['Running']:raise RuntimeError('original writer did not exit')
         self.phase('old_stopped')
 
@@ -218,10 +218,10 @@ class Backend:
     def start_candidate(self):
         old=inspect(self.m['old_id']);candidate=inspect(self.m['candidate_id'])
         if old['State']['Running'] or candidate['State']['Running']:raise RuntimeError('writer fence failed')
-        run(['docker','rename',self.m['old_id'],self.service+'-rollback-'+self.token],timeout=2)
-        run(['docker','rename',self.m['candidate_id'],self.service],timeout=2)
+        run(['docker','rename',self.m['old_id'],self.service+'-rollback-'+self.token],timeout=DOCKER_TIMEOUT)
+        run(['docker','rename',self.m['candidate_id'],self.service],timeout=DOCKER_TIMEOUT)
         self.apply_config()
-        self.phase('starting_candidate');run(['docker','start',self.m['candidate_id']],timeout=3)
+        self.phase('starting_candidate');run(['docker','start',self.m['candidate_id']],timeout=DOCKER_TIMEOUT)
 
     def apply_config(self):
         # A staged config.yaml is written only while no writer runs; recover()
@@ -299,12 +299,12 @@ class Backend:
         self.phase('recovering')
         # Once stop was issued, settle that Docker operation before starting the
         # original. Running alone is not evidence that a pending stop is gone.
-        if old['State']['Running']:run(['docker','stop','--time','2',old['Id']],timeout=4)
-        if candidate and candidate['State']['Running']:run(['docker','stop','--time','2',candidate['Id']],timeout=4)
-        if candidate and candidate['Name']=='/'+self.service:run(['docker','rename',candidate['Id'],self.service+'-failed-'+self.token],timeout=2)
+        if old['State']['Running']:run(['docker','stop','--time','2',old['Id']],timeout=DOCKER_TIMEOUT)
+        if candidate and candidate['State']['Running']:run(['docker','stop','--time','2',candidate['Id']],timeout=DOCKER_TIMEOUT)
+        if candidate and candidate['Name']=='/'+self.service:run(['docker','rename',candidate['Id'],self.service+'-failed-'+self.token],timeout=DOCKER_TIMEOUT)
         self.assert_no_writers()
         old=inspect(self.m['old_id'])
-        if old['Name']!='/'+self.service:run(['docker','rename',old['Id'],self.service],timeout=2)
+        if old['Name']!='/'+self.service:run(['docker','rename',old['Id'],self.service],timeout=DOCKER_TIMEOUT)
         # Restore only our exact image-pointer update, never credentials or durable state.
         before=(self.dir/'env.before').read_bytes();p=self.repo/'.env'
         journal=json.loads(self.journal.read_text())
@@ -314,7 +314,7 @@ class Backend:
         config=self.repo/'config.yaml'
         if journal.get('config_after_sha256') and digest(config)==journal['config_after_sha256']:
             write_in_place(config,(self.dir/'config.before').read_bytes())
-        run(['docker','start',old['Id']],timeout=3)
+        run(['docker','start',old['Id']],timeout=DOCKER_TIMEOUT)
         deadline=time.monotonic()+max(5,self.m['timing']['rollback']*1.5+2,self.m['timing'].get('rollback_wait') or 0)
         while time.monotonic()<deadline:
             info=inspect(old['Id'])

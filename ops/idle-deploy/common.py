@@ -108,6 +108,12 @@ def launch_controller(release,unit,command,launch_lock=None,watcher_lock=None,**
     return True
 
 
+# Docker records every container state change with an fsync, which takes seconds
+# on a busy disk although the process is long gone. This bounds one Docker call
+# only: the watchdog and the outage budget still bound the whole cutover.
+DOCKER_TIMEOUT=30
+
+
 def run(args,timeout=8,check=True):
     r=subprocess.run([str(a) for a in args],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
     if check and r.returncode: raise RuntimeError(str(args[0])+' failed with exit '+str(r.returncode))

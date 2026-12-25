@@ -63,7 +63,9 @@ class IdleTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_timing(*values)
     def test_interrupt_budget_is_capped_and_reserves_rollback(self):
         self.assertEqual(validate_interrupt_timing(30,5,2,90),90-35)
-        for values in [(40,5,2,90),(10,5,2,91),(10,30,2,60)]:
+        # Measured on the loaded production host: 27 s starts, 5 s stops.
+        self.assertGreater(validate_interrupt_timing(27,27,5,150,recovery_total=40),0)
+        for values in [(40,5,2,90),(10,5,2,151),(10,30,2,60)]:
             with self.assertRaises(ValueError):validate_interrupt_timing(*values)
 
 
