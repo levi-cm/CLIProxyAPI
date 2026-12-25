@@ -738,7 +738,67 @@
     if (hours < 48) return number(Math.round(hours * 10) / 10) + " h";
     return number(Math.round(hours / 2.4) / 10) + " days";
   }
+  const lentReasons = {
+    lent_paused: "No new conversations. Running ones may finish.",
+    lent_usage_unknown:
+      "No new conversations: its current usage is not known yet.",
+    lent_kept_share:
+      "No new conversations: the kept share is reached. Running ones may continue.",
+    lent_floor:
+      "Closed until the weekly reset: only the floor is left. Running conversations need a new thread.",
+    lent_five_hour_share:
+      "No new conversations: this 5-hour window is used up to the free share.",
+    lent_five_hour_floor: "Closed until the 5-hour window ends.",
+    lent_parallel: "Busy: the limit of requests at the same time is reached.",
+  };
+  // Plain lines about an account that another person also uses.
+  function lentView(status, absolute) {
+    if (!status) return [];
+    const share = (s) =>
+      "kept now " +
+      number(Math.round(s.kept_percent * 10) / 10) +
+      "%, still usable " +
+      (s.reset_at
+        ? number(Math.floor(s.usable_percent * 10) / 10) + "%"
+        : "unknown");
+    const lines = ["Weekly allowance: " + share(status)];
+    if (status.release_at && !status.use_more_until)
+      lines[0] += ", kept share released " + absolute(status.release_at);
+    if (status.fable) lines.push("Fable: " + share(status.fable));
+    if (status.max_parallel)
+      lines.push(
+        "Requests at the same time: " +
+          number(status.active_requests) +
+          " of " +
+          number(status.max_parallel),
+      );
+    if (status.paused_until)
+      lines.push("Paused until " + absolute(status.paused_until));
+    if (status.use_more_until)
+      lines.push(
+        "Uses more until " +
+          absolute(status.use_more_until) +
+          ": only the floor is kept",
+      );
+    const reason = status.reason || status.fable?.reason;
+    lines.push(
+      !reason
+        ? "Open for new conversations."
+        : (status.reason ? "" : "Fable: ") +
+            (lentReasons[reason] || "No new conversations: " + reason) +
+            (status.five_hour_reset_at && reason.startsWith("lent_five_hour")
+              ? " It ends " + absolute(status.five_hour_reset_at) + "."
+              : ""),
+    );
+    return lines;
+  }
+  function maskEmail(email) {
+    const at = email.lastIndexOf("@");
+    return at < 1 ? "***" : email.slice(0, Math.min(2, at)) + "***" + email.slice(at);
+  }
   const helpers = {
+    lentView,
+    maskEmail,
     creditSettings,
     creditView,
     fleetCredits,

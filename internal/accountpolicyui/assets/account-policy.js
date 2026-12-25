@@ -584,6 +584,7 @@
         state.observations = data.snapshots.accounts.accounts || [];
         state.settings = data.snapshots.accounts.settings || {};
         state.creditStatus = data.snapshots.accounts.credit_status || {};
+        state.lent = data.snapshots.accounts.lent || {};
         state.operations = data.snapshots.resets.operations || [];
         state.schedules = data.snapshots.resets.schedules || [];
         state.decisions = data.snapshots.decisions.decisions || [];
@@ -691,6 +692,7 @@
       schedules: resets.schedules || [],
       decisions: decisions.decisions || [],
       creditStatus: accounts.credit_status || {},
+      lent: accounts.lent || {},
     };
     telemetry = data;
     state.accounts = dashboard
@@ -717,7 +719,61 @@
     poller.start();
     return true;
   }
+  const lentFields = {
+    "lent-always": "always_percent",
+    "lent-workday": "per_workday_percent",
+    "lent-floor": "floor_percent",
+    "lent-release": "release_hours",
+    "lent-five-hour": "five_hour_percent",
+    "lent-parallel": "max_parallel",
+  };
+  let lentDirty = false;
+  function lentOptions(selected) {
+    return Object.keys(state.lent?.profiles || {})
+      .sort()
+      .map(
+        (name) =>
+          '<option value="' +
+          attr(name) +
+          '"' +
+          (name === selected ? " selected" : "") +
+          ">" +
+          escape(name) +
+          "</option>",
+      )
+      .join("");
+  }
+  function lentForms() {
+    const profiles = state.lent?.profiles || {};
+    for (const id of ["lent-profile", "lent-email-profile"]) {
+      const names = Object.keys(profiles).sort().join("\n");
+      if ($(id).dataset.names === names) continue;
+      const selected = $(id).value;
+      $(id).innerHTML = lentOptions(selected);
+      $(id).dataset.names = names;
+    }
+    const profile = profiles[$("lent-profile").value];
+    if (profile && !lentDirty)
+      for (const [id, field] of Object.entries(lentFields))
+        $(id).value = profile[field];
+    replaceMarkup(
+      "lent-emails",
+      Object.entries(state.settings.lent_emails || {})
+        .map(
+          ([email, name]) =>
+            '<div class="history-row"><div>' +
+            escape(dashboard.maskEmail(email)) +
+            " · " +
+            escape(name) +
+            '</div><button type="button" class="secondary" data-lent-email="' +
+            attr(email) +
+            '">Remove</button></div>',
+        )
+        .join(""),
+    );
+  }
   function settingsForm() {
+    lentForms();
     const s = state.settings;
     const locked = !!s.automation_required;
     $("automation-lock-notice").hidden = !locked;
@@ -849,10 +905,51 @@
       "</div>"
     );
   }
+  // Controls for an account that another person also uses. The profile applies
+  // as soon as it is picked.
+  function renderLent(id) {
+    const status = (state.lent?.accounts || {})[id],
+      timed = !!(status?.paused_until || status?.use_more_until);
+    return (
+      '<div class="lent"><div class="account-controls"><label>Also used by someone else<select class="lent-pick"><option value="">No, only by me</option>' +
+      lentOptions(status?.profile) +
+      "</select></label>" +
+      (!status
+        ? ""
+        : timed
+          ? '<button type="button" class="secondary" data-action="lent-clear">' +
+            (status.paused_until ? "End pause" : "Stop using more") +
+            "</button>"
+          : '<label>Pause or use more for<select class="lent-hours">' +
+            [
+              [1, "1 hour"],
+              [4, "4 hours"],
+              [12, "12 hours"],
+              [24, "1 day"],
+              [72, "3 days"],
+              [168, "7 days"],
+              [336, "14 days"],
+            ]
+              .map(
+                ([hours, label]) =>
+                  '<option value="' + hours + '">' + label + "</option>",
+              )
+              .join("") +
+            '</select></label><button type="button" class="secondary" data-action="lent-pause">Pause</button><button type="button" class="secondary" data-action="lent-more">Use more</button>') +
+      "</div>" +
+      (status
+        ? '<p class="time">' +
+          dashboard.lentView(status, absolute).map(escape).join("<br>") +
+          "</p>"
+        : "") +
+      "</div>"
+    );
+  }
   function renderAccount(a, first) {
     const now = Date.now(),
       id = a.identity.credential_id,
       controls = (state.settings.accounts || {})[id] || {},
+      lent = (state.lent?.accounts || {})[id],
       p = decisionFor(a, state.decisions),
       pending = state.operations.find(
         (o) =>
@@ -889,7 +986,9 @@
         activityBadge +
         '</div><div class="account-meta">Active requests <span data-runtime-count>' +
         escape(dashboard.number(a.active_requests)) +
-        '</span></div><p class="field-help">Quota, plan and reset expiry are unavailable until supported provider observations are collected. Local activity is independent of deadline routing.</p></article>'
+        '</span></div><p class="field-help">Quota, plan and reset expiry are unavailable until supported provider observations are collected. Local activity is independent of deadline routing.</p>' +
+        renderLent(id) +
+        "</article>"
       );
     const quota = dashboard.quotaView(a, state.settings, now);
     const quotaSummary =
@@ -972,7 +1071,9 @@
       (a.inventory_complete
         ? "Complete"
         : "Incomplete: some credit details unavailable") +
-      '</p><details class="account-details"><summary>Quota, saved resets &amp; account controls</summary>' +
+      "</p>" +
+      renderLent(id) +
+      '<details class="account-details"><summary>Quota, saved resets &amp; account controls</summary>' +
       (a.last_error
         ? '<p class="error time">Observation error: ' +
           escape(a.last_error) +
@@ -996,7 +1097,9 @@
       escape(
         controls.hold
           ? "Held; excluded from new routing"
-          : "Reserve " + (controls.reserve_percent || 0) + "%",
+          : lent
+            ? "Profile " + lent.profile
+            : "Reserve " + (controls.reserve_percent || 0) + "%",
       ) +
       "<br>Requested model eligibility: " +
       escape(
@@ -1152,7 +1255,13 @@
       (controls.hold ? "checked" : "") +
       '> Hold this account<span class="field-help">Exclude from new deadline-policy routing, without interrupting active requests.</span></label><label>Allowance reserve (%)<input class="reserve" type="number" min="0" max="100" step="0.1" value="' +
       attr(controls.reserve_percent || 0) +
-      '" required><span class="field-help">Percentage to keep unused. Not the number of saved reset credits.</span></label><button class="secondary" type="submit">Save account controls</button><button type="button" class="quiet" data-action="cooldown">Clear local cooldown</button></form></details></article>'
+      '" required' +
+      (lent ? " disabled" : "") +
+      '><span class="field-help">' +
+      (lent
+        ? "Not used: the profile " + escape(lent.profile) + " applies."
+        : "Percentage to keep unused. Not the number of saved reset credits.") +
+      '</span></label><button class="secondary" type="submit">Save account controls</button><button type="button" class="quiet" data-action="cooldown">Clear local cooldown</button></form></details></article>'
     );
   }
   function bucketLabel(b) {
@@ -1450,6 +1559,9 @@
     };
     telemetry = {};
     settingsDirty = false;
+    lentDirty = false;
+    $("lent-email-form").reset();
+    $("lent-emails").replaceChildren();
     $("unsaved").hidden = true;
     clearTimeout(timer);
     $("workspace").hidden = true;
@@ -1631,6 +1743,61 @@
       notice("Policy settings saved.");
     });
   });
+  $("lent-profile").addEventListener("change", () => {
+    lentDirty = false;
+    lentForms();
+  });
+  $("lent-profile-form").addEventListener("input", (e) => {
+    if (e.target.id in lentFields) lentDirty = true;
+  });
+  $("lent-profile-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    run(async () => {
+      const name = $("lent-profile").value,
+        values = {};
+      for (const [id, field] of Object.entries(lentFields))
+        values[field] = Number($(id).value);
+      if (values.floor_percent > values.always_percent)
+        throw Error("The floor cannot be higher than the share always kept.");
+      await request("/settings", "PATCH", { lent_profiles: { [name]: values } });
+      lentDirty = false;
+      await load();
+      notice("Profile " + name + " saved for every account that uses it.");
+    });
+  });
+  $("lent-email-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    run(async () => {
+      const email = $("lent-email").value.trim();
+      await request("/settings", "PATCH", {
+        lent_emails: { [email]: $("lent-email-profile").value },
+      });
+      $("lent-email").value = "";
+      await load();
+      notice(dashboard.maskEmail(email) + " prepared.");
+    });
+  });
+  $("lent-emails").addEventListener("click", (e) => {
+    const email = e.target.closest("[data-lent-email]")?.dataset.lentEmail;
+    if (!email) return;
+    run(async () => {
+      if (
+        !(await confirm(
+          "Remove " + dashboard.maskEmail(email) + "?",
+          "An account with this address becomes an ordinary account of yours, unless a profile was picked for it under Accounts.",
+          "Remove",
+        ))
+      )
+        return;
+      await request("/settings", "PATCH", { lent_emails: { [email]: "" } });
+      await load();
+      notice(dashboard.maskEmail(email) + " removed.");
+    });
+  });
+  async function saveAccount(id, control) {
+    await request("/settings", "PATCH", { accounts: { [id]: control } });
+    await load();
+  }
   $("accounts").addEventListener("click", (e) => {
     const button = e.target.closest("button[data-action]");
     if (!button) return;
@@ -1665,6 +1832,26 @@
           action === "credit-unlock"
             ? "Credit reserve unlocked until " + absolute(until) + "."
             : "Credit reserve locked.",
+        );
+      });
+      return;
+    }
+    if (action.startsWith("lent-")) {
+      run(async () => {
+        const past = new Date(0).toISOString(),
+          control = { paused_until: past, use_more_until: past },
+          hours = Number(article.querySelector(".lent-hours")?.value || 0),
+          until = new Date(Date.now() + hours * 3600000).toISOString();
+        if (action === "lent-pause") control.paused_until = until;
+        if (action === "lent-more") control.use_more_until = until;
+        await saveAccount(a.identity.credential_id, control);
+        notice(
+          alias(a) +
+            (action === "lent-pause"
+              ? ": paused until " + absolute(until) + "."
+              : action === "lent-more"
+                ? ": uses more until " + absolute(until) + "."
+                : ": back to its profile."),
         );
       });
       return;
@@ -1772,6 +1959,11 @@
     $("accounts").addEventListener(event, (e) => {
       const article = e.target.closest("[data-account]");
       if (!article) return;
+      if (e.target.closest(".lent")) {
+        if (event === "change" && e.target.matches(".lent-pick"))
+          pickLentProfile(article.dataset.account, e.target.value);
+        return;
+      }
       const draft = accountDrafts.get(article.dataset.account) || {};
       if (e.target.closest(".account-controls"))
         draft.controls = {
@@ -1787,6 +1979,36 @@
       draft.scheduleHidden = !!article.querySelector(".schedule-form")?.hidden;
       accountDrafts.set(article.dataset.account, draft);
     });
+  function pickLentProfile(id, name) {
+    if (busy) return renderAccountList();
+    run(async () => {
+      // "none" also overrules a profile prepared for the account's address.
+      const prepared = Object.keys(state.settings.lent_emails || {}).length > 0,
+        past = new Date(0).toISOString();
+      try {
+        await saveAccount(
+          id,
+          name
+            ? { lent_profile: name }
+            : {
+                lent_profile: prepared ? "none" : "",
+                paused_until: past,
+                use_more_until: past,
+              },
+        );
+      } catch (error) {
+        renderAccountList();
+        throw error;
+      }
+      const account = state.accounts.find(
+        (a) => a.identity.credential_id === id,
+      );
+      notice(
+        alias(account) +
+          (name ? ": profile " + name + " applies now." : ": ordinary account."),
+      );
+    });
+  }
   function clearAccountDraft(id, section) {
     const draft = accountDrafts.get(id);
     if (!draft) return;
@@ -1840,15 +2062,16 @@
           "Local redemption schedule saved. Provider expiry is unchanged.",
         );
       } else {
-        const accounts = {
-          ...(state.settings.accounts || {}),
-          [a.identity.credential_id]: {
-            hold: form.querySelector(".hold").checked,
-            reserve_percent: Number(form.querySelector(".reserve").value),
+        const id = a.identity.credential_id;
+        await request("/settings", "PATCH", {
+          accounts: {
+            [id]: {
+              hold: form.querySelector(".hold").checked,
+              reserve_percent: Number(form.querySelector(".reserve").value),
+            },
           },
-        };
-        await request("/settings", "PATCH", { accounts });
-        clearAccountDraft(a.identity.credential_id, "controls");
+        });
+        clearAccountDraft(id, "controls");
         await load();
         notice("Account hold and reserve saved.");
       }

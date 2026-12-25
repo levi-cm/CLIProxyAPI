@@ -212,7 +212,7 @@ func (f *fixture) handler() http.Handler {
 			write(w, 200, value)
 		case path == "/accounts" && r.Method == "GET":
 			f.snapshotRequests++
-			write(w, 200, map[string]any{"settings": f.settings, "accounts": f.accounts, "credit_status": f.creditStatus(), "fixture_only": true})
+			write(w, 200, map[string]any{"settings": f.settings, "accounts": f.observed(), "credit_status": f.creditStatus(), "lent": f.lent(), "fixture_only": true})
 		case path == "/decisions" && r.Method == "GET":
 			write(w, 200, map[string]any{"decisions": f.decisions})
 		case path == "/resets" && r.Method == "GET":
@@ -220,7 +220,7 @@ func (f *fixture) handler() http.Handler {
 		case path == "/diagnostics" && r.Method == "GET":
 			write(w, 200, map[string]any{"settings": f.settings, "accounts": f.accounts, "operations": f.operations, "schedules": f.schedules, "decisions": f.decisions, "fixture_only": true})
 		case path == "/settings" && r.Method == "PATCH":
-			if err := json.NewDecoder(r.Body).Decode(&f.settings); err != nil {
+			if err := f.patchSettings(r.Body); err != nil {
 				failure(w, 400, "invalid_json", err.Error())
 				return
 			}
@@ -377,6 +377,7 @@ func main() {
 	addr := flag.String("listen", "127.0.0.1:8318", "explicit loopback or Tailscale fixture listener")
 	fixedTime := flag.String("now", "", "fixed RFC3339 fixture time; empty uses the current time")
 	creditDemo := flag.Bool("credit-demo", false, "show account A serving on its credit balance")
+	lentDemo := flag.Bool("lent-demo", false, "show accounts that another person also uses")
 	flag.Parse()
 	if err := validateListen(*addr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -390,6 +391,9 @@ func main() {
 	}
 	if *creditDemo {
 		fixture.exhaustForCreditDemo()
+	}
+	if *lentDemo {
+		fixture.addLentDemo()
 	}
 	server := &http.Server{Addr: *addr, Handler: fixture.handler()}
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

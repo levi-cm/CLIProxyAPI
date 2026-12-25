@@ -1007,6 +1007,14 @@ summary:hover {
 .account-controls button {
   font-size: 12px;
 }
+.lent .time {
+  margin: 12px 0 0;
+}
+.lent-settings {
+  border-top: 1px solid var(--line);
+  margin-top: 20px;
+  padding: 18px 0;
+}
 .check {
   flex-direction: row;
   display: flex;

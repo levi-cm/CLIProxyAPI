@@ -373,6 +373,88 @@
               Waiting for shared routing state.
             </p>
           </div>
+          <div class="lent-settings" aria-labelledby="lent-title">
+            <h3 id="lent-title">Accounts also used by someone else</h3>
+            <p class="muted">
+              A profile keeps part of an account free for the other person. Pick
+              it per account under Accounts. Changing a profile changes every
+              account that uses it.
+            </p>
+            <form id="lent-profile-form">
+              <div class="settings-grid">
+              <label
+                >Profile<select id="lent-profile"></select
+              ></label>
+              <label
+                >Always kept (% of the week)<input
+                  id="lent-always"
+                  type="number"
+                  min="0" max="100" step="0.5"
+                  required
+                /><span class="field-help">Free for the other person until the last day before the weekly reset.</span></label
+              >
+              <label
+                >Extra per workday left (%)<input
+                  id="lent-workday"
+                  type="number"
+                  min="0" max="100" step="0.5"
+                  required
+                /><span class="field-help">Kept on top for every workday until the weekly reset. Bavarian holidays, 24 and 31 December are free days.</span></label
+              >
+              <label
+                >Floor (%)<input
+                  id="lent-floor"
+                  type="number"
+                  min="0" max="100" step="0.5"
+                  required
+                /><span class="field-help">Never used, not even by running conversations.</span></label
+              >
+              <label
+                >Release before the reset (hours)<input
+                  id="lent-release"
+                  type="number"
+                  min="0" max="24" step="0.5"
+                  required
+                /><span class="field-help">In the last day the kept share falls to the floor and is there this long before the weekly reset.</span></label
+              >
+              <label
+                >Free share of each 5-hour window (%)<input
+                  id="lent-five-hour"
+                  type="number"
+                  min="0" max="100" step="1"
+                  required
+                /><span class="field-help">0 means no rule.</span></label
+              >
+              <label
+                >Requests at the same time<input
+                  id="lent-parallel"
+                  type="number"
+                  min="0" max="1000" step="1"
+                  required
+                /><span class="field-help">0 means no limit.</span></label
+              >
+              </div>
+              <button type="submit" class="secondary">Save profile</button>
+            </form>
+            <form id="lent-email-form" class="override-controls">
+              <label
+                >Prepare an account by e-mail address<input
+                  id="lent-email"
+                  type="email"
+                  autocomplete="off"
+                  required
+              /></label>
+              <label
+                >Profile<select id="lent-email-profile"></select
+              ></label>
+              <button type="submit" class="secondary">Prepare address</button>
+            </form>
+            <p class="field-help">
+              The profile applies from the first request after the account is
+              added, and after every new login.
+            </p>
+            <div id="lent-emails"></div>
+          </div>
           <form id="settings-form">
             <p id="automation-lock-notice" class="field-help" role="status" hidden>
               Automatic reset redemption is permanently enabled and cannot be disabled.
@@ -639,7 +721,8 @@
                   A hold excludes the account from new deadline-policy routing
                   without interrupting active work. Allowance reserve is a
                   percentage to keep unused, unlike the saved-credit count
-                  reserve.
+                  reserve. An account also used by someone else follows its
+                  profile instead.
                 </dd>
                 <dt>Freshness and eligible credits</dt>
                 <dd>
