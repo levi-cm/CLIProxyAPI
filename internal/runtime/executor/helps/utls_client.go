@@ -256,11 +256,6 @@ func claudeCodeTLSClientHelloSpec() *tls.ClientHelloSpec {
 
 const claudeCodeRoundTripperCacheCapacity = 64
 
-// claudeCodeMaxIdleConnections keeps connections open between requests. Each
-// HTTP/1.1 connection carries one request at a time; with net/http's default of
-// two idle connections, every third request under load needs a new handshake.
-const claudeCodeMaxIdleConnections = 32
-
 var claudeCodeRoundTripperCache = internalcache.NewBoundedLRU[string, http.RoundTripper](
 	claudeCodeRoundTripperCacheCapacity,
 	func(_ string, roundTripper http.RoundTripper) {
@@ -358,8 +353,7 @@ func newClaudeCodeRoundTripperForDialerAndRoots(dialer proxy.Dialer, roots *x509
 	sessionCache := tls.NewLRUClientSessionCache(claudeCodeSessionCacheCapacity)
 
 	transport := &http.Transport{
-		ForceAttemptHTTP2:   false,
-		MaxIdleConnsPerHost: claudeCodeMaxIdleConnections,
+		ForceAttemptHTTP2: false,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			var (
 				conn net.Conn
